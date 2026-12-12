@@ -16,6 +16,7 @@ use std::os::windows::process::CommandExt;
 use eframe::egui;
 
 use crate::config::{IntegrationEntry, IntegrationsConfig};
+use crate::util::same_path;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -310,11 +311,6 @@ fn seven_zip_pair(entry: &IntegrationEntry) -> (Option<PathBuf>, Option<PathBuf>
 
 fn existing(path: PathBuf) -> Option<PathBuf> {
     path.is_file().then_some(path)
-}
-
-fn same_path(left: &Path, right: &Path) -> bool {
-    left.to_string_lossy()
-        .eq_ignore_ascii_case(&right.to_string_lossy())
 }
 
 fn extension_matches(path: &Path, extensions: &[&str]) -> bool {

@@ -1,0 +1,545 @@
+//! Iconos vectoriales dibujados con egui.
+
+use eframe::egui::{self, Color32, Sense, Stroke, Vec2};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ToolbarIcon {
+    Back,
+    Forward,
+    Up,
+    Reload,
+    Recursive,
+    Preview,
+    ViewMode,
+}
+
+pub(crate) fn icon_button(
+    ui: &mut egui::Ui,
+    icon: ToolbarIcon,
+    tooltip: &str,
+    label: &str,
+    enabled: bool,
+    active: bool,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), sense);
+    let visuals = ui.visuals();
+    let color = if !enabled {
+        visuals.weak_text_color()
+    } else if active {
+        visuals.hyperlink_color
+    } else if response.hovered() {
+        visuals.strong_text_color()
+    } else {
+        visuals.text_color()
+    };
+
+    if active || (enabled && response.hovered()) {
+        let fill = if active {
+            visuals.widgets.active.weak_bg_fill
+        } else {
+            visuals.widgets.hovered.weak_bg_fill
+        };
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(5), fill);
+    }
+
+    let icon_rect = rect.shrink(4.0);
+    paint_toolbar_icon(
+        icon,
+        &ui.painter().with_clip_rect(icon_rect),
+        icon_rect,
+        color,
+    );
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    response.on_hover_text(tooltip)
+}
+
+pub(crate) fn paint_toolbar_icon(
+    icon: ToolbarIcon,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: Color32,
+) {
+    let stroke = Stroke::new(1.6, color);
+    let center = rect.center();
+    let r = rect.shrink(1.0);
+
+    match icon {
+        ToolbarIcon::Back | ToolbarIcon::Forward => {
+            let flip = if matches!(icon, ToolbarIcon::Back) {
+                1.0
+            } else {
+                -1.0
+            };
+            let tip = egui::pos2(center.x - flip * r.width() * 0.31, center.y);
+            let tail = egui::pos2(center.x + flip * r.width() * 0.31, center.y);
+            painter.line_segment([tail, tip], stroke);
+            painter.line_segment([tip, tip + Vec2::new(flip * 5.0, -4.5)], stroke);
+            painter.line_segment([tip, tip + Vec2::new(flip * 5.0, 4.5)], stroke);
+        }
+        ToolbarIcon::Up => {
+            let tip = egui::pos2(center.x, center.y - r.height() * 0.34);
+            let tail = egui::pos2(center.x, center.y + r.height() * 0.34);
+            painter.line_segment([tail, tip], stroke);
+            painter.line_segment([tip, tip + Vec2::new(-4.5, 5.0)], stroke);
+            painter.line_segment([tip, tip + Vec2::new(4.5, 5.0)], stroke);
+        }
+        ToolbarIcon::Reload => {
+            let radius = r.width().min(r.height()) * 0.34;
+            let start = -std::f32::consts::FRAC_PI_2;
+            let sweep = std::f32::consts::TAU * 0.82;
+            let mut points = Vec::with_capacity(25);
+            for step in 0..=24 {
+                let angle = start + sweep * step as f32 / 24.0;
+                points.push(center + Vec2::new(angle.cos(), angle.sin()) * radius);
+            }
+            painter.add(egui::Shape::line(points, stroke));
+
+            let tip = center + Vec2::new(start.cos(), start.sin()) * radius;
+            let tangent = Vec2::new(-start.sin(), start.cos());
+            let normal = Vec2::new(start.cos(), start.sin());
+            painter.line_segment([tip, tip - tangent * 5.0 + normal * 3.4], stroke);
+            painter.line_segment([tip, tip - tangent * 5.0 - normal * 3.4], stroke);
+        }
+        ToolbarIcon::Recursive => {
+            let lens_center = center + Vec2::new(-1.5, -1.5);
+            painter.circle_stroke(lens_center, 4.9, stroke);
+            painter.line_segment(
+                [
+                    lens_center + Vec2::new(3.4, 3.4),
+                    center + Vec2::new(5.6, 5.6),
+                ],
+                Stroke::new(2.0, color),
+            );
+            painter.line_segment(
+                [
+                    lens_center + Vec2::new(-2.3, 0.8),
+                    lens_center + Vec2::new(0.0, 0.8),
+                ],
+                Stroke::new(1.2, color),
+            );
+            painter.line_segment(
+                [
+                    lens_center + Vec2::new(0.0, 0.8),
+                    lens_center + Vec2::new(0.0, -1.8),
+                ],
+                Stroke::new(1.2, color),
+            );
+        }
+        ToolbarIcon::Preview => {
+            let eye_width = r.width() * 0.82;
+            let eye_height = r.height() * 0.28;
+            let mut outline = Vec::with_capacity(34);
+            for step in 0..=16 {
+                let t = step as f32 / 16.0;
+                outline.push(egui::pos2(
+                    center.x - eye_width / 2.0 + eye_width * t,
+                    center.y - (std::f32::consts::PI * t).sin() * eye_height,
+                ));
+            }
+            for step in (0..=16).rev() {
+                let t = step as f32 / 16.0;
+                outline.push(egui::pos2(
+                    center.x - eye_width / 2.0 + eye_width * t,
+                    center.y + (std::f32::consts::PI * t).sin() * eye_height,
+                ));
+            }
+            painter.add(egui::Shape::closed_line(outline, stroke));
+            painter.circle_filled(center, 1.7, color);
+        }
+        ToolbarIcon::ViewMode => {
+            let size = 5.4;
+            let gap = 2.2;
+            let origin = center - Vec2::splat((size * 2.0 + gap) / 2.0);
+            for row in 0..2 {
+                for column in 0..2 {
+                    let min =
+                        origin + Vec2::new(column as f32 * (size + gap), row as f32 * (size + gap));
+                    painter.rect_stroke(
+                        egui::Rect::from_min_size(min, Vec2::splat(size)),
+                        egui::CornerRadius::same(1),
+                        Stroke::new(1.1, color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn settings_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
+    let color = if response.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Ajustes"));
+
+    if response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(4),
+            ui.visuals().widgets.hovered.weak_bg_fill,
+        );
+    }
+
+    let center = rect.center();
+    let painter = ui.painter().with_clip_rect(rect);
+    let radius = 6.0;
+    let stroke = Stroke::new(1.4, color);
+    painter.circle_stroke(center, radius, stroke);
+    painter.circle_stroke(center, 2.2, stroke);
+
+    for tooth in 0..8 {
+        let angle = std::f32::consts::TAU * tooth as f32 / 8.0;
+        let inner = center + Vec2::new(angle.cos(), angle.sin()) * (radius + 0.2);
+        let outer = center + Vec2::new(angle.cos(), angle.sin()) * (radius + 2.6);
+        painter.line_segment([inner, outer], stroke);
+    }
+
+    response
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LinkIcon {
+    Home,
+    Desktop,
+    Downloads,
+    Documents,
+    Pictures,
+    Music,
+    Videos,
+    Favorite,
+    Drive,
+}
+
+pub(crate) fn paint_link_icon(
+    icon: LinkIcon,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: Color32,
+) {
+    let r = rect.shrink(1.0);
+    let center = r.center();
+    let stroke = Stroke::new(1.5, color);
+
+    match icon {
+        LinkIcon::Home => {
+            let roof = vec![
+                egui::pos2(center.x, r.top()),
+                egui::pos2(r.right(), r.top() + r.height() * 0.45),
+                egui::pos2(r.left(), r.top() + r.height() * 0.45),
+            ];
+            painter.add(egui::Shape::convex_polygon(roof, color, Stroke::NONE));
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(r.left() + 3.0, r.top() + r.height() * 0.45),
+                    egui::pos2(r.right() - 3.0, r.bottom()),
+                ),
+                egui::CornerRadius::same(1),
+                color,
+            );
+        }
+        LinkIcon::Desktop => {
+            let screen = egui::Rect::from_min_max(
+                egui::pos2(r.left() + 1.0, r.top() + 2.0),
+                egui::pos2(r.right() - 1.0, r.bottom() - 4.0),
+            );
+            painter.rect_stroke(
+                screen,
+                egui::CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x, screen.bottom()),
+                    egui::pos2(center.x, r.bottom() - 1.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - 4.0, r.bottom() - 1.0),
+                    egui::pos2(center.x + 4.0, r.bottom() - 1.0),
+                ],
+                stroke,
+            );
+        }
+        LinkIcon::Downloads => {
+            let top = r.top() + 1.0;
+            let bottom = r.bottom() - 3.0;
+            painter.line_segment(
+                [egui::pos2(center.x, top), egui::pos2(center.x, bottom)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - 3.5, bottom - 3.5),
+                    egui::pos2(center.x, bottom),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x + 3.5, bottom - 3.5),
+                    egui::pos2(center.x, bottom),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(r.left() + 2.0, r.bottom()),
+                    egui::pos2(r.right() - 2.0, r.bottom()),
+                ],
+                stroke,
+            );
+        }
+        LinkIcon::Documents => {
+            let page = egui::Rect::from_min_max(
+                egui::pos2(r.left() + 4.0, r.top() + 1.0),
+                egui::pos2(r.right() - 4.0, r.bottom()),
+            );
+            painter.rect_stroke(
+                page,
+                egui::CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            for offset in [4.0, 7.0, 10.0] {
+                painter.line_segment(
+                    [
+                        egui::pos2(page.left() + 2.0, page.top() + offset),
+                        egui::pos2(page.right() - 2.0, page.top() + offset),
+                    ],
+                    Stroke::new(1.0, color),
+                );
+            }
+        }
+        LinkIcon::Pictures => {
+            let picture = r.shrink(2.0);
+            painter.rect_stroke(
+                picture,
+                egui::CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(
+                egui::pos2(picture.right() - 4.0, picture.top() + 4.0),
+                1.3,
+                color,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(picture.left() + 2.0, picture.bottom() - 2.0),
+                    egui::pos2(picture.center().x, picture.center().y + 1.0),
+                ],
+                Stroke::new(1.0, color),
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(picture.center().x, picture.center().y + 1.0),
+                    egui::pos2(picture.right() - 2.0, picture.bottom() - 2.0),
+                ],
+                Stroke::new(1.0, color),
+            );
+        }
+        LinkIcon::Music => {
+            painter.circle_filled(egui::pos2(r.left() + 5.0, r.bottom() - 4.0), 2.2, color);
+            painter.line_segment(
+                [
+                    egui::pos2(r.left() + 7.0, r.bottom() - 4.0),
+                    egui::pos2(r.left() + 7.0, r.top() + 2.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(r.left() + 7.0, r.top() + 2.0),
+                    egui::pos2(r.right() - 2.0, r.top() + 4.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(r.right() - 2.0, r.top() + 4.0),
+                    egui::pos2(r.right() - 2.0, r.top() + 8.0),
+                ],
+                stroke,
+            );
+        }
+        LinkIcon::Videos => {
+            let play = vec![
+                egui::pos2(r.left() + 4.0, r.top() + 2.0),
+                egui::pos2(r.right() - 3.0, center.y),
+                egui::pos2(r.left() + 4.0, r.bottom() - 2.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(play, color, Stroke::NONE));
+        }
+        LinkIcon::Favorite => {
+            let points = vec![
+                egui::pos2(center.x, r.top() + 1.0),
+                egui::pos2(r.right() - 1.0, center.y),
+                egui::pos2(center.x, r.bottom() - 1.0),
+                egui::pos2(r.left() + 1.0, center.y),
+            ];
+            painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+        }
+        LinkIcon::Drive => {
+            let body = egui::Rect::from_min_max(
+                egui::pos2(r.left() + 1.0, r.top() + 4.0),
+                egui::pos2(r.right() - 1.0, r.bottom() - 4.0),
+            );
+            painter.rect_stroke(
+                body,
+                egui::CornerRadius::same(2),
+                Stroke::new(1.3, color),
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(egui::pos2(body.right() - 3.0, body.center().y), 1.2, color);
+            painter.line_segment(
+                [
+                    egui::pos2(body.left() + 2.5, body.center().y),
+                    egui::pos2(body.right() - 6.0, body.center().y),
+                ],
+                Stroke::new(1.0, color),
+            );
+        }
+    }
+}
+
+pub(crate) fn paint_file_icon(ui: &mut egui::Ui, is_dir: bool, name: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+    paint_entry_icon(ui.painter(), rect, is_dir, name, ui.visuals().dark_mode);
+}
+
+pub(crate) fn paint_entry_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    is_dir: bool,
+    name: &str,
+    dark_mode: bool,
+) {
+    if is_dir {
+        let color = if dark_mode {
+            Color32::from_rgb(224, 178, 96)
+        } else {
+            Color32::from_rgb(190, 136, 40)
+        };
+        let body = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 1.0, rect.top() + 4.0),
+            egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 1.0, rect.top() + 2.0),
+                egui::pos2(rect.left() + 8.0, rect.top() + 5.0),
+            ),
+            egui::CornerRadius::same(1),
+            color,
+        );
+        painter.rect_filled(body, egui::CornerRadius::same(2), color);
+    } else {
+        let outline = if dark_mode {
+            Color32::from_rgb(176, 182, 192)
+        } else {
+            Color32::from_rgb(96, 103, 114)
+        };
+        let accent = file_accent_color(name, dark_mode);
+        let page = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 3.0, rect.top() + 1.0),
+            egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
+        );
+        painter.rect_stroke(
+            page,
+            egui::CornerRadius::same(1),
+            Stroke::new(1.0, outline),
+            egui::StrokeKind::Inside,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(page.right() - 4.0, page.top()),
+                egui::pos2(page.right() - 4.0, page.top() + 4.0),
+            ],
+            Stroke::new(1.0, outline),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(page.right() - 4.0, page.top() + 4.0),
+                egui::pos2(page.right(), page.top() + 4.0),
+            ],
+            Stroke::new(1.0, outline),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(page.left() + 2.0, page.bottom() - 3.0),
+                egui::pos2(page.right() - 2.0, page.bottom() - 3.0),
+            ],
+            Stroke::new(2.0, accent),
+        );
+    }
+}
+
+pub(crate) fn file_accent_color(name: &str, dark_mode: bool) -> Color32 {
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return muted_file_color(dark_mode);
+    };
+
+    if extension_in(
+        extension,
+        &[
+            "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "ico", "avif", "tif", "tiff",
+        ],
+    ) {
+        Color32::from_rgb(76, 190, 174)
+    } else if extension_in(
+        extension,
+        &[
+            "rs", "py", "js", "ts", "jsx", "tsx", "html", "htm", "css", "json", "toml", "yaml",
+            "yml", "xml", "md", "c", "h", "cpp", "hpp", "java", "cs", "go", "php", "sh", "bat",
+            "ps1", "sql",
+        ],
+    ) {
+        Color32::from_rgb(104, 158, 242)
+    } else if extension_in(
+        extension,
+        &["mp4", "mkv", "avi", "mov", "webm", "wmv", "m4v"],
+    ) {
+        Color32::from_rgb(174, 132, 242)
+    } else if extension_in(
+        extension,
+        &["mp3", "wav", "flac", "ogg", "m4a", "aac", "wma"],
+    ) {
+        Color32::from_rgb(112, 198, 130)
+    } else if extension_in(
+        extension,
+        &["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso"],
+    ) {
+        Color32::from_rgb(226, 160, 82)
+    } else if extension_in(extension, &["exe", "msi", "com", "bat"]) {
+        Color32::from_rgb(235, 112, 104)
+    } else {
+        muted_file_color(dark_mode)
+    }
+}
+
+pub(crate) fn muted_file_color(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(160, 166, 176)
+    } else {
+        Color32::from_rgb(118, 125, 136)
+    }
+}
+
+fn extension_in(extension: &str, candidates: &[&str]) -> bool {
+    candidates
+        .iter()
+        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+}

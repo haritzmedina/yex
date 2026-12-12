@@ -15,6 +15,8 @@ use eframe::egui;
 use sysinfo::Disks;
 use walkdir::WalkDir;
 
+use crate::util::same_path;
+
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
@@ -207,7 +209,7 @@ pub fn spawn_load_drives(ctx: egui::Context, tx: Sender<FsMessage>) {
                     .and_then(|disks| {
                         disks
                             .iter()
-                            .find(|disk| paths_equal(disk.mount_point(), &path))
+                            .find(|disk| same_path(disk.mount_point(), &path))
                             .map(|disk| disk.name().to_string_lossy().trim().to_owned())
                     })
                     .filter(|label| !label.is_empty())
@@ -567,7 +569,7 @@ fn run_transfer(
         if mode == TransferMode::Move
             && source
                 .parent()
-                .is_some_and(|parent| paths_equal(parent, &target_dir))
+                .is_some_and(|parent| same_path(parent, &target_dir))
         {
             skipped += 1;
             progress.advance(items);
@@ -1124,10 +1126,6 @@ fn target_is_inside_source(target_dir: &Path, source: &Path) -> bool {
     target.starts_with(&source)
 }
 
-fn paths_equal(left: &Path, right: &Path) -> bool {
-    path_key(left).eq_ignore_ascii_case(&path_key(right))
-}
-
 #[cfg(windows)]
 fn volume_label_from_api(path: &Path) -> Option<String> {
     let mut root: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -1164,14 +1162,8 @@ fn volume_label_from_api(_path: &Path) -> Option<String> {
     None
 }
 
-fn path_key(path: &Path) -> String {
-    path.to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_owned()
-}
-
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
-    if !paths.iter().any(|existing| paths_equal(existing, &path)) {
+    if !paths.iter().any(|existing| same_path(existing, &path)) {
         paths.push(path);
     }
 }

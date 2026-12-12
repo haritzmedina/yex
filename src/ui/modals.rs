@@ -1,0 +1,861 @@
+//! Diálogos y ventanas modales de la aplicación.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use eframe::egui::{self, Align, Key, Layout, RichText, TextStyle, Vec2};
+
+use crate::app::HexplorerApp;
+use crate::config::{ThemeMode, ViewMode};
+use crate::fs_ops::{self, PropertiesData};
+use crate::ui::theme::{apply_theme, detect_system_dark, effective_dark, text_edit_bg};
+use crate::util::{
+    count_elements, count_noun, format_full_datetime, format_size, path_kind_label, same_path,
+};
+
+pub(crate) struct PropertiesState {
+    pub(crate) request_id: u64,
+    pub(crate) path: PathBuf,
+    pub(crate) loading: bool,
+    pub(crate) data: Option<PropertiesData>,
+    pub(crate) error: Option<String>,
+    pub(crate) cancel: Arc<AtomicBool>,
+}
+
+pub(crate) struct DefenderResultState {
+    pub(crate) path: PathBuf,
+    pub(crate) result: Result<String, String>,
+}
+
+pub(crate) enum Dialog {
+    Rename {
+        path: PathBuf,
+        input: String,
+        error: Option<String>,
+        focus: bool,
+    },
+    NewFolder {
+        parent: PathBuf,
+        input: String,
+        error: Option<String>,
+        focus: bool,
+    },
+    ConfirmDelete {
+        paths: Vec<PathBuf>,
+    },
+}
+
+pub(crate) enum DialogSubmit {
+    Rename { path: PathBuf, new_name: String },
+    NewFolder { parent: PathBuf, name: String },
+    ConfirmDelete { paths: Vec<PathBuf> },
+}
+
+fn integration_path_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    hint: &str,
+    enabled: &mut bool,
+    path: &mut String,
+    dark_mode: bool,
+) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.checkbox(enabled, RichText::new(title).strong());
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Ruta:").weak());
+        ui.add_sized(
+            Vec2::new(440.0, 24.0),
+            egui::TextEdit::singleline(path)
+                .font(TextStyle::Monospace)
+                .hint_text("Ruta del ejecutable")
+                .background_color(text_edit_bg(dark_mode)),
+        );
+    });
+    ui.label(RichText::new(hint).weak().size(10.5));
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "Sí" } else { "No" }
+}
+
+impl HexplorerApp {
+    pub(crate) fn show_dialog(&mut self) {
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+
+        let mut submit: Option<DialogSubmit> = None;
+        let mut cancel = false;
+        let dark_mode = self.dark_mode;
+        let edit_background = text_edit_bg(dark_mode);
+
+        let modal = egui::Modal::new(egui::Id::unique("hexplorer_dialog")).show(
+            &self.ctx,
+            |ui| {
+                ui.set_width(470.0);
+
+                match &mut dialog {
+                    Dialog::Rename {
+                        path,
+                        input,
+                        error,
+                        focus,
+                    } => {
+                        ui.heading("Renombrar");
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(path.display().to_string())
+                                    .monospace()
+                                    .weak(),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_space(8.0);
+
+                        let response = ui.add(
+                            egui::TextEdit::singleline(input)
+                                .id_salt("hexplorer_rename_input")
+                                .desired_width(f32::INFINITY)
+                                .background_color(edit_background),
+                        );
+                        if *focus {
+                            response.request_focus();
+                            *focus = false;
+                        }
+                        if let Some(error) = error {
+                            ui.add_space(4.0);
+                            let color = ui.visuals().error_fg_color;
+                            ui.label(RichText::new(error.as_str()).color(color));
+                        }
+
+                        let enter = ui.input(|input| input.key_pressed(Key::Enter));
+                        let mut do_submit = false;
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Renombrar").clicked() {
+                                do_submit = true;
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                cancel = true;
+                            }
+                        });
+
+                        if enter || do_submit {
+                            match fs_ops::validate_entry_name(input) {
+                                Ok(()) => {
+                                    submit = Some(DialogSubmit::Rename {
+                                        path: path.clone(),
+                                        new_name: input.clone(),
+                                    });
+                                }
+                                Err(message) => {
+                                    *error = Some(message);
+                                    response.request_focus();
+                                }
+                            }
+                        }
+                    }
+                    Dialog::NewFolder {
+                        parent,
+                        input,
+                        error,
+                        focus,
+                    } => {
+                        ui.heading("Nueva carpeta");
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("Se creará en:").weak());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(parent.display().to_string())
+                                    .monospace()
+                                    .weak(),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_space(8.0);
+
+                        let response = ui.add(
+                            egui::TextEdit::singleline(input)
+                                .id_salt("hexplorer_new_folder_input")
+                                .desired_width(f32::INFINITY)
+                                .background_color(edit_background),
+                        );
+                        if *focus {
+                            response.request_focus();
+                            *focus = false;
+                        }
+                        if let Some(error) = error {
+                            ui.add_space(4.0);
+                            let color = ui.visuals().error_fg_color;
+                            ui.label(RichText::new(error.as_str()).color(color));
+                        }
+
+                        let enter = ui.input(|input| input.key_pressed(Key::Enter));
+                        let mut do_submit = false;
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Crear carpeta").clicked() {
+                                do_submit = true;
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                cancel = true;
+                            }
+                        });
+
+                        if enter || do_submit {
+                            match fs_ops::validate_entry_name(input) {
+                                Ok(()) => {
+                                    submit = Some(DialogSubmit::NewFolder {
+                                        parent: parent.clone(),
+                                        name: input.clone(),
+                                    });
+                                }
+                                Err(message) => {
+                                    *error = Some(message);
+                                    response.request_focus();
+                                }
+                            }
+                        }
+                    }
+                    Dialog::ConfirmDelete { paths } => {
+                        let error_color = ui.visuals().error_fg_color;
+                        ui.heading("Eliminar permanentemente");
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Esta acción no se puede deshacer. Los elementos no se enviarán a la Papelera.",
+                            )
+                            .color(error_color),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(count_elements(paths.len())).strong());
+                        ui.add_space(4.0);
+
+                        for path in paths.iter().take(6) {
+                            let name = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            ui.add(egui::Label::new(RichText::new(format!("· {name}")).weak()).truncate());
+                        }
+                        if paths.len() > 6 {
+                            ui.label(
+                                RichText::new(format!("… y {} más", paths.len() - 6)).weak(),
+                            );
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(egui::Button::new(
+                                    RichText::new("Eliminar permanentemente")
+                                        .color(error_color),
+                                ))
+                                .clicked()
+                            {
+                                submit = Some(DialogSubmit::ConfirmDelete {
+                                    paths: paths.clone(),
+                                });
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    }
+                }
+            },
+        );
+
+        if modal.should_close() {
+            cancel = true;
+        }
+
+        if let Some(submit) = submit {
+            self.execute_dialog_submit(submit);
+        } else if !cancel {
+            self.dialog = Some(dialog);
+        }
+    }
+
+    pub(crate) fn execute_dialog_submit(&mut self, submit: DialogSubmit) {
+        match submit {
+            DialogSubmit::Rename { path, new_name } => {
+                self.execute_rename(path, new_name);
+            }
+            DialogSubmit::NewFolder { parent, name } => {
+                self.execute_create_folder(parent, name);
+            }
+            DialogSubmit::ConfirmDelete { paths } => {
+                self.execute_permanent_delete(paths);
+            }
+        }
+    }
+
+    pub(crate) fn show_settings(&mut self) {
+        if !self.settings_open {
+            return;
+        }
+
+        let mut close = false;
+        let dark_mode = self.dark_mode;
+        let mut theme = self.config.theme;
+        let mut show_hidden = self.config.show_hidden;
+        let mut show_system = self.config.show_system;
+        let mut hide_known_extensions = self.config.hide_known_extensions;
+        let mut view_mode = self.config.view_mode;
+        let mut columns = self.config.columns;
+        let mut integrations = self.config.integrations.clone();
+        let mut seven_zip_path = integrations.seven_zip.path.display().to_string();
+        let mut notepad_path = integrations.notepad_plus_plus.path.display().to_string();
+        let mut vlc_path = integrations.vlc.path.display().to_string();
+        let mut defender_path = integrations.windows_defender.path.display().to_string();
+        let mut vscode_path = integrations.vscode.path.display().to_string();
+        let mut detect_integrations = false;
+        let mut import_pins = false;
+        let current_dir = self.active().current_dir.clone();
+        let pinned_before = self.config.favorites.clone();
+        let mut pin_current = false;
+        let mut remove_pin: Option<PathBuf> = None;
+        let current_is_pinned = self
+            .config
+            .favorites
+            .iter()
+            .any(|path| same_path(path, &current_dir));
+
+        let modal =
+            egui::Modal::new(egui::Id::unique("hexplorer_settings")).show(&self.ctx, |ui| {
+                ui.set_width(560.0);
+                let scroll_height = (ui.ctx().content_rect().height() - 150.0).max(320.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("hexplorer_settings_scroll")
+                    .max_height(scroll_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                ui.heading("Ajustes");
+                ui.add_space(8.0);
+
+                ui.label(RichText::new("Tema").strong());
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut theme, ThemeMode::System, "Sistema");
+                    ui.radio_value(&mut theme, ThemeMode::Light, "Claro");
+                    ui.radio_value(&mut theme, ThemeMode::Dark, "Oscuro");
+                });
+                if theme == ThemeMode::System {
+                    ui.label(
+                        RichText::new(
+                            "Usa el tema claro u oscuro configurado actualmente en Windows.",
+                        )
+                        .weak()
+                        .size(10.5),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Visibilidad en Windows").strong());
+                ui.checkbox(&mut show_hidden, "Mostrar archivos ocultos");
+                ui.checkbox(&mut show_system, "Mostrar archivos protegidos del sistema");
+                ui.checkbox(&mut hide_known_extensions, "Ocultar extensiones conocidas");
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Vista y columnas").strong());
+                ui.horizontal(|ui| {
+                    ui.label("Modo de vista:");
+                    egui::ComboBox::from_id_salt("hexplorer_settings_view_mode")
+                        .width(150.0)
+                        .selected_text(view_mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in ViewMode::ALL {
+                                ui.selectable_value(&mut view_mode, mode, mode.label());
+                            }
+                        });
+                });
+                ui.label(
+                    RichText::new("Columnas en modo Detalles")
+                        .size(11.0)
+                        .weak(),
+                );
+                ui.checkbox(&mut columns.size, "Tamaño");
+                ui.checkbox(&mut columns.modified, "Fecha de modificación");
+                ui.checkbox(&mut columns.created, "Fecha de creación");
+                ui.checkbox(&mut columns.kind, "Tipo");
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Integraciones").strong());
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.detecting_integrations,
+                            egui::Button::new("Detectar programas"),
+                        )
+                        .clicked()
+                    {
+                        detect_integrations = true;
+                    }
+                    if self.detecting_integrations {
+                        ui.spinner();
+                        ui.label(RichText::new("Buscando programas instalados…").weak());
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Se buscan rutas estándar, Program Files, LocalAppData y PATH. \
+                         Solo se muestran en el menú contextual las integraciones activas \
+                         cuyo ejecutable existe.",
+                    )
+                    .weak()
+                    .size(10.5),
+                );
+
+                integration_path_row(
+                    ui,
+                    "7-Zip",
+                    "Ruta a 7zFM.exe o 7zG.exe. Se usa el otro ejecutable del mismo directorio.",
+                    &mut integrations.seven_zip.enabled,
+                    &mut seven_zip_path,
+                    dark_mode,
+                );
+                integration_path_row(
+                    ui,
+                    "Notepad++",
+                    "Ruta a notepad++.exe.",
+                    &mut integrations.notepad_plus_plus.enabled,
+                    &mut notepad_path,
+                    dark_mode,
+                );
+                integration_path_row(
+                    ui,
+                    "VLC",
+                    "Ruta a vlc.exe.",
+                    &mut integrations.vlc.enabled,
+                    &mut vlc_path,
+                    dark_mode,
+                );
+                integration_path_row(
+                    ui,
+                    "Windows Defender",
+                    "Ruta a MpCmdRun.exe.",
+                    &mut integrations.windows_defender.enabled,
+                    &mut defender_path,
+                    dark_mode,
+                );
+                integration_path_row(
+                    ui,
+                    "Visual Studio Code",
+                    "Ruta a Code.exe o code.cmd.",
+                    &mut integrations.vscode.enabled,
+                    &mut vscode_path,
+                    dark_mode,
+                );
+                ui.checkbox(
+                    &mut integrations.terminal,
+                    "Terminal de Windows (CMD y PowerShell)",
+                );
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Accesos rápidos").strong());
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.importing_pins,
+                            egui::Button::new(if self.importing_pins {
+                                "Importando…"
+                            } else {
+                                "Importar de Windows"
+                            }),
+                        )
+                        .on_hover_text(
+                            "Lee una vez los accesos fijados en el Explorador de Windows",
+                        )
+                        .clicked()
+                    {
+                        import_pins = true;
+                    }
+                    if self.importing_pins {
+                        ui.spinner();
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new("Carpetas fijadas").size(11.0).weak());
+                if pinned_before.is_empty() {
+                    ui.label(RichText::new("Todavía no hay carpetas fijadas.").weak());
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("hexplorer_settings_pins")
+                        .max_height(150.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for path in &pinned_before {
+                                ui.horizontal(|ui| {
+                                    let label = path
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .filter(|name| !name.is_empty())
+                                        .unwrap_or_else(|| path.display().to_string());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(label).monospace().size(10.5),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(path.display().to_string());
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Quitar").clicked() {
+                                                remove_pin = Some(path.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                }
+                if ui
+                    .add_enabled(
+                        !current_is_pinned,
+                        egui::Button::new("Fijar carpeta actual"),
+                    )
+                    .on_hover_text(current_dir.display().to_string())
+                    .clicked()
+                {
+                    pin_current = true;
+                }
+                ui.label(
+                    RichText::new(
+                        "También puedes fijar o desfijar carpetas desde el menú contextual de la lista.",
+                    )
+                    .weak()
+                    .size(10.5),
+                );
+                if let Some(notice) = &self.notice {
+                    ui.add_space(4.0);
+                    let color = if notice.is_error {
+                        ui.visuals().error_fg_color
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.add(egui::Label::new(RichText::new(&notice.text).color(color)).wrap());
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                if ui.button("Cerrar").clicked() {
+                    close = true;
+                }
+                    });
+            });
+
+        if modal.should_close() {
+            close = true;
+        }
+
+        integrations.seven_zip.path = PathBuf::from(seven_zip_path.trim());
+        integrations.notepad_plus_plus.path = PathBuf::from(notepad_path.trim());
+        integrations.vlc.path = PathBuf::from(vlc_path.trim());
+        integrations.windows_defender.path = PathBuf::from(defender_path.trim());
+        integrations.vscode.path = PathBuf::from(vscode_path.trim());
+
+        let mut changed = false;
+
+        if theme != self.config.theme {
+            self.config.theme = theme;
+            if theme == ThemeMode::System {
+                self.system_dark = detect_system_dark();
+            }
+            self.dark_mode = effective_dark(self.config.theme, self.system_dark);
+            apply_theme(&self.ctx, self.dark_mode);
+            changed = true;
+        }
+
+        if hide_known_extensions != self.config.hide_known_extensions {
+            self.config.hide_known_extensions = hide_known_extensions;
+            changed = true;
+        }
+
+        if view_mode != self.config.view_mode {
+            self.config.view_mode = view_mode;
+            changed = true;
+        }
+
+        if columns != self.config.columns {
+            self.config.columns = columns;
+            changed = true;
+        }
+
+        if integrations != self.config.integrations {
+            self.config.integrations = integrations;
+            self.refresh_available_integrations();
+            changed = true;
+        }
+
+        if show_hidden != self.config.show_hidden || show_system != self.config.show_system {
+            self.config.show_hidden = show_hidden;
+            self.config.show_system = show_system;
+            changed = true;
+            self.reload_all_tabs_for_visibility();
+        }
+
+        if changed {
+            self.config.save_async();
+        }
+
+        if import_pins {
+            self.import_windows_pins();
+        }
+
+        if detect_integrations {
+            self.start_integration_detection(true);
+        }
+
+        if let Some(path) = remove_pin
+            && self
+                .config
+                .favorites
+                .iter()
+                .any(|pinned| same_path(pinned, &path))
+        {
+            self.toggle_pin(path);
+        }
+
+        if pin_current
+            && !self
+                .config
+                .favorites
+                .iter()
+                .any(|pinned| same_path(pinned, &current_dir))
+        {
+            self.toggle_pin(current_dir);
+        }
+
+        if close {
+            self.settings_open = false;
+        }
+    }
+
+    pub(crate) fn show_properties(&mut self) {
+        let Some(properties) = &self.properties else {
+            return;
+        };
+
+        let mut close = false;
+        let mut copy_path = false;
+        let name = properties
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| properties.path.display().to_string());
+
+        let modal =
+            egui::Modal::new(egui::Id::unique("hexplorer_properties")).show(&self.ctx, |ui| {
+                ui.set_width(610.0);
+                ui.heading("Propiedades");
+                ui.add_space(4.0);
+                ui.label(RichText::new(name).size(15.0).strong());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(properties.path.display().to_string())
+                            .monospace()
+                            .size(10.5)
+                            .weak(),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(properties.path.display().to_string());
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                if properties.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Calculando propiedades y tamaño…").weak());
+                    });
+                } else if let Some(error) = &properties.error {
+                    ui.label(
+                        RichText::new(error)
+                            .color(ui.visuals().error_fg_color)
+                            .strong(),
+                    );
+                } else if let Some(data) = &properties.data {
+                    egui::Grid::new("hexplorer_properties_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 7.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Tipo").strong());
+                            ui.label(path_kind_label(&data.path, data.is_dir));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Tamaño exacto").strong());
+                            ui.label(format!("{} bytes ({})", data.size, format_size(data.size)));
+                            ui.end_row();
+
+                            if data.is_dir {
+                                ui.label(RichText::new("Contenido").strong());
+                                ui.label(format!(
+                                    "{} · {}",
+                                    count_noun(data.files, "archivo", "archivos"),
+                                    count_noun(data.folders, "carpeta", "carpetas")
+                                ));
+                                ui.end_row();
+                            }
+
+                            ui.label(RichText::new("Creado").strong());
+                            ui.label(format_full_datetime(data.created));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Modificado").strong());
+                            ui.label(format_full_datetime(data.modified));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Accedido").strong());
+                            ui.label(format_full_datetime(data.accessed));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Solo lectura").strong());
+                            ui.label(yes_no(data.readonly));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Oculto").strong());
+                            ui.label(yes_no(data.hidden));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Sistema").strong());
+                            ui.label(yes_no(data.system));
+                            ui.end_row();
+                        });
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Copiar ruta").clicked() {
+                        copy_path = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Cerrar").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+
+        if modal.should_close() {
+            close = true;
+        }
+        if copy_path {
+            let path = properties.path.clone();
+            self.copy_paths_text(vec![path]);
+        }
+        if close {
+            self.close_properties();
+        }
+    }
+
+    pub(crate) fn show_defender_result(&mut self) {
+        if self.defender_scanning
+            || self.settings_open
+            || self.properties.is_some()
+            || self.dialog.is_some()
+        {
+            return;
+        }
+        let Some(state) = &self.defender_result else {
+            return;
+        };
+
+        let mut close = false;
+        let modal =
+            egui::Modal::new(egui::Id::unique("hexplorer_defender_result")).show(&self.ctx, |ui| {
+                ui.set_width(580.0);
+                ui.heading("Windows Defender");
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(state.path.display().to_string())
+                            .monospace()
+                            .size(10.5)
+                            .weak(),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(state.path.display().to_string());
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                match &state.result {
+                    Ok(output) => {
+                        ui.label(
+                            RichText::new("Análisis completado sin errores.")
+                                .strong()
+                                .color(ui.visuals().hyperlink_color),
+                        );
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("hexplorer_defender_output")
+                            .max_height(260.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(output).monospace().size(11.0))
+                                        .wrap(),
+                                );
+                            });
+                    }
+                    Err(error) => {
+                        ui.label(
+                            RichText::new("El análisis no terminó correctamente.")
+                                .strong()
+                                .color(ui.visuals().error_fg_color),
+                        );
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("hexplorer_defender_error")
+                            .max_height(260.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(error)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(ui.visuals().error_fg_color),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                if ui.button("Cerrar").clicked() {
+                    close = true;
+                }
+            });
+
+        if modal.should_close() {
+            close = true;
+        }
+        if close {
+            self.defender_result = None;
+        }
+    }
+}

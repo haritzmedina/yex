@@ -6,7 +6,10 @@ mod fs_ops;
 mod integrations;
 mod preview;
 mod search;
+mod state;
 mod thumbnails;
+mod ui;
+mod util;
 
 use app::HexplorerApp;
 

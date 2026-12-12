@@ -9,6 +9,8 @@ use std::time::SystemTime;
 
 use eframe::egui;
 
+use crate::util::format_size;
+
 const TEXT_LIMIT: usize = 64 * 1024;
 const IMAGE_FILE_LIMIT: u64 = 64 * 1024 * 1024;
 const IMAGE_MAX_DIMENSION: u32 = 1600;
@@ -266,23 +268,6 @@ fn is_binary_extension(extension: &str) -> bool {
             | "woff"
             | "woff2"
     )
-}
-
-fn format_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-
-    let value = bytes as f64;
-    if value < KB {
-        format!("{bytes} B")
-    } else if value < MB {
-        format!("{:.1} KB", value / KB)
-    } else if value < GB {
-        format!("{:.1} MB", value / MB)
-    } else {
-        format!("{:.1} GB", value / GB)
-    }
 }
 
 #[cfg(test)]

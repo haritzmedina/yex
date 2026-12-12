@@ -1,0 +1,151 @@
+//! Utilidades compartidas por varios módulos.
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use chrono::{DateTime, Local};
+
+/// Clave de comparación de rutas de Windows: elimina separadores finales.
+pub fn path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_owned()
+}
+
+/// Compara rutas sin distinguir mayúsculas ni separadores finales.
+pub fn same_path(left: &Path, right: &Path) -> bool {
+    path_key(left).eq_ignore_ascii_case(&path_key(right))
+}
+
+/// Carpeta personal del usuario, con `USERPROFILE` como respaldo.
+pub fn user_home() -> Option<PathBuf> {
+    dirs::home_dir()
+        .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+/// Formatea un tamaño binario con la unidad más adecuada.
+pub fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+
+    let value = bytes as f64;
+    if value < KB {
+        format!("{bytes} B")
+    } else if value < MB {
+        format!("{:.1} KB", value / KB)
+    } else if value < GB {
+        format!("{:.1} MB", value / MB)
+    } else if value < TB {
+        format!("{:.1} GB", value / GB)
+    } else {
+        format!("{:.1} TB", value / TB)
+    }
+}
+
+pub fn format_optional_datetime(value: Option<SystemTime>) -> String {
+    value
+        .map(|time| {
+            let local: DateTime<Local> = DateTime::from(time);
+            local.format("%d/%m/%Y %H:%M").to_string()
+        })
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+pub fn format_full_datetime(value: Option<SystemTime>) -> String {
+    value
+        .map(|time| {
+            let local: DateTime<Local> = DateTime::from(time);
+            local.format("%d/%m/%Y %H:%M:%S").to_string()
+        })
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+pub fn format_modified(modified: Option<SystemTime>) -> String {
+    format_optional_datetime(modified)
+}
+
+pub fn path_kind_label(path: &Path, is_dir: bool) -> String {
+    if is_dir {
+        return "Carpeta".to_owned();
+    }
+
+    match path.extension() {
+        Some(extension) if !extension.is_empty() => {
+            format!("Archivo .{}", extension.to_string_lossy().to_uppercase())
+        }
+        _ => "Archivo".to_owned(),
+    }
+}
+
+pub fn count_elements(count: usize) -> String {
+    if count == 1 {
+        "1 elemento".to_owned()
+    } else {
+        format!("{count} elementos")
+    }
+}
+
+pub fn count_selected(count: usize) -> String {
+    if count == 1 {
+        "1 seleccionado".to_owned()
+    } else {
+        format!("{count} seleccionados")
+    }
+}
+
+pub fn count_paths(count: usize) -> String {
+    if count == 1 {
+        "1 ruta".to_owned()
+    } else {
+        format!("{count} rutas")
+    }
+}
+
+pub fn count_noun(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+pub fn paths_as_text(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+pub fn path_is_within(path: &Path, root: &Path) -> bool {
+    let path = path_key(path).to_lowercase();
+    let root = path_key(root).to_lowercase();
+
+    path == root || path.starts_with(&(root.clone() + "\\")) || path.starts_with(&(root + "/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_ignore_case_and_trailing_separators() {
+        assert!(same_path(
+            Path::new(r"C:\Users\Demo\Carpeta\"),
+            Path::new(r"c:\users\demo\carpeta")
+        ));
+        assert!(!same_path(Path::new(r"C:\A"), Path::new(r"C:\B")));
+        assert_eq!(path_key(Path::new(r"C:\A\")), r"C:\A");
+    }
+
+    #[test]
+    fn size_formats_use_binary_units() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(1024 * 1024), "1.0 MB");
+    }
+}
