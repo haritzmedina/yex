@@ -1,0 +1,239 @@
+//! Configuración persistente en `%APPDATA%\hexplorer\config.toml`.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    System,
+    Light,
+    #[default]
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMode {
+    #[default]
+    Details,
+    List,
+    SmallIcons,
+    LargeIcons,
+}
+
+impl ViewMode {
+    pub const ALL: [Self; 4] = [
+        Self::Details,
+        Self::List,
+        Self::SmallIcons,
+        Self::LargeIcons,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Details => "Detalles",
+            Self::List => "Lista",
+            Self::SmallIcons => "Iconos pequeños",
+            Self::LargeIcons => "Iconos grandes",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnSettings {
+    pub size: bool,
+    pub modified: bool,
+    pub created: bool,
+    pub kind: bool,
+}
+
+impl Default for ColumnSettings {
+    fn default() -> Self {
+        Self {
+            size: true,
+            modified: true,
+            created: false,
+            kind: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrationEntry {
+    pub enabled: bool,
+    /// Ruta al ejecutable configurado manualmente o detectado automáticamente.
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrationsConfig {
+    pub seven_zip: IntegrationEntry,
+    pub notepad_plus_plus: IntegrationEntry,
+    pub vlc: IntegrationEntry,
+    pub windows_defender: IntegrationEntry,
+    pub vscode: IntegrationEntry,
+    /// El terminal de Windows no necesita ruta, pero puede desactivarse.
+    pub terminal: bool,
+}
+
+impl Default for IntegrationsConfig {
+    fn default() -> Self {
+        Self {
+            seven_zip: IntegrationEntry::default(),
+            notepad_plus_plus: IntegrationEntry::default(),
+            vlc: IntegrationEntry::default(),
+            windows_defender: IntegrationEntry::default(),
+            vscode: IntegrationEntry::default(),
+            terminal: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub theme: ThemeMode,
+    /// Carpetas fijadas manualmente o importadas desde Windows.
+    pub favorites: Vec<PathBuf>,
+    pub show_hidden: bool,
+    pub show_system: bool,
+    pub hide_known_extensions: bool,
+    pub view_mode: ViewMode,
+    pub columns: ColumnSettings,
+    pub integrations: IntegrationsConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            favorites: Vec::new(),
+            show_hidden: false,
+            show_system: false,
+            hide_known_extensions: false,
+            view_mode: ViewMode::Details,
+            columns: ColumnSettings::default(),
+            integrations: IntegrationsConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let path = config_path();
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+
+        match toml::from_str(&text) {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!(
+                    "hexplorer: no se pudo leer «{}»: {err}. Se usarán los valores por defecto.",
+                    path.display()
+                );
+                Self::default()
+            }
+        }
+    }
+
+    /// Guarda sin bloquear el hilo de la UI. Es un archivo minúsculo y se hace
+    /// únicamente al cambiar opciones, nunca en cada frame.
+    pub fn save_async(&self) {
+        let config = self.clone();
+        let path = config_path();
+
+        thread::spawn(move || {
+            if let Some(parent) = path.parent()
+                && let Err(err) = fs::create_dir_all(parent)
+            {
+                eprintln!("hexplorer: no se pudo crear «{}»: {err}", parent.display());
+                return;
+            }
+
+            match toml::to_string_pretty(&config) {
+                Ok(text) => {
+                    if let Err(err) = fs::write(&path, text) {
+                        eprintln!("hexplorer: no se pudo guardar «{}»: {err}", path.display());
+                    }
+                }
+                Err(err) => {
+                    eprintln!("hexplorer: no se pudo serializar la configuración: {err}");
+                }
+            }
+        });
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    let base = env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    base.join("hexplorer").join("config.toml")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_toml_roundtrip_with_windows_paths() {
+        let config = Config {
+            theme: ThemeMode::System,
+            favorites: vec![
+                PathBuf::from(r"C:\Users\demo\Descargas"),
+                PathBuf::from(r"\\servidor\equipo\recurso"),
+            ],
+            show_hidden: true,
+            show_system: false,
+            hide_known_extensions: true,
+            view_mode: ViewMode::LargeIcons,
+            columns: ColumnSettings {
+                size: true,
+                modified: false,
+                created: true,
+                kind: true,
+            },
+            integrations: IntegrationsConfig {
+                seven_zip: IntegrationEntry {
+                    enabled: true,
+                    path: PathBuf::from(r"C:\Program Files\7-Zip\7zFM.exe"),
+                },
+                notepad_plus_plus: IntegrationEntry::default(),
+                vlc: IntegrationEntry::default(),
+                windows_defender: IntegrationEntry::default(),
+                vscode: IntegrationEntry::default(),
+                terminal: false,
+            },
+        };
+
+        let text = toml::to_string_pretty(&config).expect("serializar configuración");
+        let loaded: Config = toml::from_str(&text).expect("deserializar configuración");
+
+        assert_eq!(loaded.theme, config.theme);
+        assert_eq!(loaded.favorites, config.favorites);
+        assert!(loaded.show_hidden);
+        assert!(!loaded.show_system);
+        assert!(loaded.hide_known_extensions);
+        assert_eq!(loaded.view_mode, ViewMode::LargeIcons);
+        assert!(loaded.columns.created);
+        assert!(loaded.columns.kind);
+        assert!(!loaded.columns.modified);
+        assert!(loaded.integrations.seven_zip.enabled);
+        assert_eq!(
+            loaded.integrations.seven_zip.path,
+            config.integrations.seven_zip.path
+        );
+        assert!(!loaded.integrations.terminal);
+    }
+}

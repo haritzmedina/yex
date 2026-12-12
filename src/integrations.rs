@@ -1,0 +1,652 @@
+//! Integraciones con programas instalados en Windows.
+//!
+//! La detección, el lanzamiento de procesos y los análisis de Defender se
+//! ejecutan siempre fuera del hilo de la UI.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::Sender;
+use std::thread;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use eframe::egui;
+
+use crate::config::{IntegrationEntry, IntegrationsConfig};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+#[derive(Clone, Debug, Default)]
+pub struct DetectedIntegrations {
+    pub seven_zip: Option<PathBuf>,
+    pub notepad_plus_plus: Option<PathBuf>,
+    pub vlc: Option<PathBuf>,
+    pub windows_defender: Option<PathBuf>,
+    pub vscode: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub enum IntegrationMessage {
+    Detected {
+        detected: DetectedIntegrations,
+    },
+    Notice {
+        text: String,
+        is_error: bool,
+    },
+    DefenderFinished {
+        path: PathBuf,
+        result: Result<String, String>,
+    },
+}
+
+/// Rutas disponibles después de aplicar la configuración y comprobar que los
+/// ejecutables siguen existiendo.
+#[derive(Clone, Debug, Default)]
+pub struct AvailableIntegrations {
+    pub seven_zip_fm: Option<PathBuf>,
+    pub seven_zip_g: Option<PathBuf>,
+    pub notepad_plus_plus: Option<PathBuf>,
+    pub vlc: Option<PathBuf>,
+    pub windows_defender: Option<PathBuf>,
+    pub vscode: Option<PathBuf>,
+    pub terminal: bool,
+}
+
+impl AvailableIntegrations {
+    pub fn from_config(config: &IntegrationsConfig) -> Self {
+        let (seven_zip_fm, seven_zip_g) = seven_zip_pair(&config.seven_zip);
+
+        Self {
+            seven_zip_fm,
+            seven_zip_g,
+            notepad_plus_plus: active_path(&config.notepad_plus_plus),
+            vlc: active_path(&config.vlc),
+            windows_defender: active_path(&config.windows_defender),
+            vscode: active_path(&config.vscode),
+            terminal: config.terminal,
+        }
+    }
+
+    pub fn seven_zip_available(&self) -> bool {
+        self.seven_zip_fm.is_some() || self.seven_zip_g.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalShell {
+    Cmd,
+    PowerShell,
+    CmdAdmin,
+    PowerShellAdmin,
+}
+
+#[derive(Clone, Debug)]
+pub enum IntegrationAction {
+    SevenZipOpen {
+        exe: PathBuf,
+        archive: PathBuf,
+    },
+    SevenZipExtractHere {
+        exe: PathBuf,
+        archive: PathBuf,
+        destination: PathBuf,
+    },
+    SevenZipExtractTo {
+        exe: PathBuf,
+        archive: PathBuf,
+        destination: PathBuf,
+    },
+    SevenZipAdd {
+        exe: PathBuf,
+        archive: PathBuf,
+        source: PathBuf,
+    },
+    SevenZipAddWizard {
+        exe: PathBuf,
+        source: PathBuf,
+    },
+    NotepadPlusPlus {
+        exe: PathBuf,
+        file: PathBuf,
+    },
+    VlcPlay {
+        exe: PathBuf,
+        target: PathBuf,
+    },
+    VlcEnqueue {
+        exe: PathBuf,
+        target: PathBuf,
+    },
+    VsCode {
+        exe: PathBuf,
+        target: PathBuf,
+    },
+    Terminal {
+        shell: TerminalShell,
+        dir: PathBuf,
+    },
+    DefenderScan {
+        exe: PathBuf,
+        path: PathBuf,
+    },
+}
+
+pub fn is_archive(path: &Path) -> bool {
+    extension_matches(path, &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "iso"])
+}
+
+pub fn is_media(path: &Path) -> bool {
+    extension_matches(
+        path,
+        &[
+            "mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "mp4", "mkv", "avi", "mov",
+            "webm", "wmv", "m4v", "mpg", "mpeg", "ts", "m2ts",
+        ],
+    )
+}
+
+pub fn archive_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "archivo".to_owned())
+}
+
+pub fn archive_name(path: &Path) -> String {
+    let name = if path.is_dir() {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    } else {
+        path.file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+    .filter(|name| !name.is_empty())
+    .unwrap_or_else(|| "archivo".to_owned());
+
+    format!("{name}.7z")
+}
+
+/// Lanza la detección en segundo plano. Se consulta al arrancar y también desde
+/// el botón «Detectar programas».
+pub fn spawn_detect_integrations(ctx: egui::Context, tx: Sender<IntegrationMessage>) {
+    thread::spawn(move || {
+        let detected = detect_integrations();
+        let _ = tx.send(IntegrationMessage::Detected { detected });
+        ctx.request_repaint();
+    });
+}
+
+fn detect_integrations() -> DetectedIntegrations {
+    let roots = standard_roots();
+
+    DetectedIntegrations {
+        seven_zip: find_standard(&roots, &[r"7-Zip\7zFM.exe", r"7-Zip\7zG.exe"])
+            .or_else(|| find_in_path(&["7zFM.exe", "7zG.exe"])),
+        notepad_plus_plus: find_standard(&roots, &[r"Notepad++\notepad++.exe"])
+            .or_else(|| find_in_path(&["notepad++.exe"])),
+        vlc: find_standard(&roots, &[r"VideoLAN\VLC\vlc.exe"])
+            .or_else(|| find_in_path(&["vlc.exe"])),
+        windows_defender: find_standard(&roots, &[r"Windows Defender\MpCmdRun.exe"])
+            .or_else(find_defender_platform),
+        vscode: find_standard(
+            &roots,
+            &[
+                r"Microsoft VS Code\Code.exe",
+                r"Programs\Microsoft VS Code\Code.exe",
+                r"Microsoft VS Code\bin\code.cmd",
+            ],
+        )
+        .or_else(|| find_in_path(&["Code.exe", "code.cmd"])),
+    }
+}
+
+fn standard_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for variable in [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "LOCALAPPDATA",
+        "ProgramData",
+    ] {
+        if let Some(value) = env::var_os(variable) {
+            let path = PathBuf::from(value);
+            if path.is_dir() && !roots.iter().any(|root| same_path(root, &path)) {
+                roots.push(path);
+            }
+        }
+    }
+    roots
+}
+
+fn find_standard(roots: &[PathBuf], candidates: &[&str]) -> Option<PathBuf> {
+    for root in roots {
+        for candidate in candidates {
+            let path = root.join(candidate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    for directory in env::split_paths(&path) {
+        for name in names {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn find_defender_platform() -> Option<PathBuf> {
+    let root = PathBuf::from(env::var_os("ProgramData")?)
+        .join("Microsoft")
+        .join("Windows Defender")
+        .join("Platform");
+    let mut directories: Vec<PathBuf> = fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    directories.sort();
+    directories.reverse();
+
+    directories
+        .into_iter()
+        .map(|directory| directory.join("MpCmdRun.exe"))
+        .find(|candidate| candidate.is_file())
+}
+
+fn active_path(entry: &IntegrationEntry) -> Option<PathBuf> {
+    if !entry.enabled || !entry.path.is_file() {
+        return None;
+    }
+    Some(entry.path.clone())
+}
+
+fn seven_zip_pair(entry: &IntegrationEntry) -> (Option<PathBuf>, Option<PathBuf>) {
+    if !entry.enabled || entry.path.as_os_str().is_empty() {
+        return (None, None);
+    }
+
+    if entry.path.is_dir() {
+        let fm = existing(entry.path.join("7zFM.exe"));
+        let g = existing(entry.path.join("7zG.exe"));
+        return (fm, g);
+    }
+    if !entry.path.is_file() {
+        return (None, None);
+    }
+
+    let parent = entry.path.parent();
+    let configured_is_g = entry
+        .path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("7zG.exe"));
+    let fm = if configured_is_g {
+        parent.and_then(|parent| existing(parent.join("7zFM.exe")))
+    } else {
+        Some(entry.path.clone())
+    };
+    let g = if configured_is_g {
+        Some(entry.path.clone())
+    } else {
+        parent.and_then(|parent| existing(parent.join("7zG.exe")))
+    };
+
+    (fm, g)
+}
+
+fn existing(path: PathBuf) -> Option<PathBuf> {
+    path.is_file().then_some(path)
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
+}
+
+fn extension_matches(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().is_some_and(|extension| {
+        let extension = extension.to_string_lossy();
+        extensions
+            .iter()
+            .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+    })
+}
+
+/// Ejecuta una acción de integración. Los errores se envían a la UI como aviso.
+pub fn spawn_action(ctx: egui::Context, tx: Sender<IntegrationMessage>, action: IntegrationAction) {
+    thread::spawn(move || {
+        if let IntegrationAction::DefenderScan { exe, path } = &action {
+            let result = run_defender_scan(exe, path);
+            let _ = tx.send(IntegrationMessage::DefenderFinished {
+                path: path.clone(),
+                result,
+            });
+            ctx.request_repaint();
+            return;
+        }
+
+        if let Err(text) = run_action(&action) {
+            let _ = tx.send(IntegrationMessage::Notice {
+                text,
+                is_error: true,
+            });
+            ctx.request_repaint();
+        }
+    });
+}
+
+fn run_action(action: &IntegrationAction) -> Result<(), String> {
+    match action {
+        IntegrationAction::SevenZipOpen { exe, archive } => spawn_command(exe, |command| {
+            command.arg(archive);
+        }),
+        IntegrationAction::SevenZipExtractHere {
+            exe,
+            archive,
+            destination,
+        }
+        | IntegrationAction::SevenZipExtractTo {
+            exe,
+            archive,
+            destination,
+        } => spawn_command(exe, |command| {
+            command
+                .arg("x")
+                .arg(archive)
+                .arg(format!("-o{}", destination.display()));
+        }),
+        IntegrationAction::SevenZipAdd {
+            exe,
+            archive,
+            source,
+        } => spawn_command(exe, |command| {
+            command.arg("a").arg(archive).arg(source);
+        }),
+        IntegrationAction::SevenZipAddWizard { exe, source } => spawn_command(exe, |command| {
+            command.arg("a").arg("-ad").arg(source);
+        }),
+        IntegrationAction::NotepadPlusPlus { exe, file } => spawn_command(exe, |command| {
+            command.arg(file);
+        }),
+        IntegrationAction::VlcPlay { exe, target } => spawn_command(exe, |command| {
+            command.arg(target);
+        }),
+        IntegrationAction::VlcEnqueue { exe, target } => spawn_command(exe, |command| {
+            command.arg("--playlist-enqueue").arg(target);
+        }),
+        IntegrationAction::VsCode { exe, target } => spawn_vscode(exe, target),
+        IntegrationAction::Terminal { shell, dir } => spawn_terminal(*shell, dir),
+        IntegrationAction::DefenderScan { .. } => unreachable!("Defender se ejecuta aparte"),
+    }
+}
+
+fn spawn_command(exe: &Path, configure: impl FnOnce(&mut Command)) -> Result<(), String> {
+    let mut command = Command::new(exe);
+    configure(&mut command);
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("No se pudo iniciar «{}»: {err}", exe.display()))
+}
+
+fn spawn_vscode(exe: &Path, target: &Path) -> Result<(), String> {
+    let is_script = exe.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    });
+
+    let mut command = if is_script {
+        let mut command = Command::new("cmd.exe");
+        command.arg("/C").arg(exe);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    } else {
+        Command::new(exe)
+    };
+    command.arg(target);
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("No se pudo iniciar VS Code: {err}"))
+}
+
+fn spawn_terminal(shell: TerminalShell, dir: &Path) -> Result<(), String> {
+    match shell {
+        TerminalShell::Cmd => {
+            let mut command = Command::new("cmd.exe");
+            command.arg("/K").current_dir(dir);
+            #[cfg(windows)]
+            command.creation_flags(CREATE_NEW_CONSOLE);
+            command
+                .spawn()
+                .map(|_| ())
+                .map_err(|err| format!("No se pudo abrir CMD: {err}"))
+        }
+        TerminalShell::PowerShell => {
+            let script = format!(
+                "Set-Location -LiteralPath {}",
+                ps_quote(&dir.to_string_lossy())
+            );
+            let mut command = Command::new("powershell.exe");
+            command.args(["-NoExit", "-Command", &script]);
+            #[cfg(windows)]
+            command.creation_flags(CREATE_NEW_CONSOLE);
+            command
+                .spawn()
+                .map(|_| ())
+                .map_err(|err| format!("No se pudo abrir PowerShell: {err}"))
+        }
+        TerminalShell::CmdAdmin => {
+            let arguments = format!("/K cd /d \"{}\"", dir.display());
+            let script = format!(
+                "Start-Process -FilePath 'cmd.exe' -ArgumentList {} -Verb RunAs",
+                ps_quote(&arguments)
+            );
+            run_elevated(&script)
+        }
+        TerminalShell::PowerShellAdmin => {
+            let directory = ps_quote(&dir.to_string_lossy());
+            let arguments = format!("-NoExit -Command \"Set-Location -LiteralPath {directory}\"");
+            let script = format!(
+                "Start-Process -FilePath 'powershell.exe' -ArgumentList {} -Verb RunAs",
+                ps_quote(&arguments)
+            );
+            run_elevated(&script)
+        }
+    }
+}
+
+fn run_elevated(script: &str) -> Result<(), String> {
+    let mut command = Command::new("powershell.exe");
+    command.args(["-NoProfile", "-Command", script]);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+
+    let output = command
+        .output()
+        .map_err(|err| format!("No se pudo solicitar elevación: {err}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let detail = output_text(&output.stderr);
+    Err(if detail.is_empty() {
+        "La elevación se canceló o no se pudo completar.".to_owned()
+    } else {
+        format!("La elevación no se pudo completar: {detail}")
+    })
+}
+
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn run_defender_scan(exe: &Path, path: &Path) -> Result<String, String> {
+    let mut command = Command::new(exe);
+    command.args(["-Scan", "-ScanType", "3", "-File"]).arg(path);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+
+    let output = command
+        .output()
+        .map_err(|err| format!("No se pudo ejecutar Windows Defender: {err}"))?;
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
+    let detail = if !stdout.is_empty() {
+        stdout
+    } else if !stderr.is_empty() {
+        stderr
+    } else if output.status.success() {
+        "El análisis terminó sin mensajes adicionales.".to_owned()
+    } else {
+        format!("MpCmdRun terminó con el código {code}.")
+    };
+
+    if output.status.success() {
+        Ok(detail)
+    } else {
+        Err(format!(
+            "Windows Defender terminó con el código {code}.\n\n{detail}"
+        ))
+    }
+}
+
+fn output_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .replace('\0', "")
+        .trim()
+        .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::IntegrationsConfig;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("reloj")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "hexplorer_integration_test_{label}_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        fs::create_dir_all(&path).expect("crear temporal");
+        path
+    }
+
+    #[test]
+    fn recognises_archives_and_media() {
+        assert!(is_archive(Path::new("copia.ZIP")));
+        assert!(is_archive(Path::new("datos.tar.gz")));
+        assert!(!is_archive(Path::new("nota.txt")));
+        assert!(is_media(Path::new("video.MKV")));
+        assert!(is_media(Path::new("audio.mp3")));
+        assert!(!is_media(Path::new("imagen.png")));
+    }
+
+    #[test]
+    fn archive_names_use_the_file_stem_or_folder_name() {
+        assert_eq!(
+            archive_name(Path::new(r"C:\docs\informe.txt")),
+            "informe.7z"
+        );
+        assert_eq!(archive_name(Path::new(r"C:\docs\carpeta")), "carpeta.7z");
+        assert_eq!(
+            archive_stem(Path::new(r"C:\docs\backup.tar.gz")),
+            "backup.tar"
+        );
+    }
+
+    #[test]
+    fn launches_cmd_wrappers_for_vscode() {
+        let root = temp_dir("vscode-script");
+        let script = root.join("fake-code.cmd");
+        let output = root.join("argumento.txt");
+        fs::write(&script, format!("@echo %~1>\"{}\"\r\n", output.display())).expect("script");
+
+        spawn_vscode(&script, &root).expect("lanzar script");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !output.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+
+        let written = fs::read_to_string(&output).unwrap_or_default();
+        assert!(
+            written.trim().eq_ignore_ascii_case(&root.to_string_lossy()),
+            "argumento inesperado: {written:?}"
+        );
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn available_integrations_require_enabled_existing_paths() {
+        let root = temp_dir("available");
+        let seven_fm = root.join("7zFM.exe");
+        let seven_g = root.join("7zG.exe");
+        let code = root.join("Code.exe");
+        fs::write(&seven_fm, b"x").expect("7zFM");
+        fs::write(&seven_g, b"x").expect("7zG");
+        fs::write(&code, b"x").expect("Code");
+
+        let config = IntegrationsConfig {
+            seven_zip: IntegrationEntry {
+                enabled: true,
+                path: seven_fm.clone(),
+            },
+            vscode: IntegrationEntry {
+                enabled: true,
+                path: code.clone(),
+            },
+            terminal: false,
+            ..IntegrationsConfig::default()
+        };
+        let available = AvailableIntegrations::from_config(&config);
+
+        assert_eq!(available.seven_zip_fm.as_deref(), Some(seven_fm.as_path()));
+        assert_eq!(available.seven_zip_g.as_deref(), Some(seven_g.as_path()));
+        assert_eq!(available.vscode.as_deref(), Some(code.as_path()));
+        assert!(!available.terminal);
+
+        let from_g = IntegrationsConfig {
+            seven_zip: IntegrationEntry {
+                enabled: true,
+                path: seven_g.clone(),
+            },
+            ..IntegrationsConfig::default()
+        };
+        let available = AvailableIntegrations::from_config(&from_g);
+        assert!(available.seven_zip_fm.is_some());
+        assert_eq!(available.seven_zip_g.as_deref(), Some(seven_g.as_path()));
+
+        let disabled = IntegrationsConfig {
+            seven_zip: IntegrationEntry {
+                enabled: false,
+                path: seven_fm,
+            },
+            ..IntegrationsConfig::default()
+        };
+        let available = AvailableIntegrations::from_config(&disabled);
+        assert!(!available.seven_zip_available());
+
+        fs::remove_dir_all(root).ok();
+    }
+}
