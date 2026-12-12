@@ -27,6 +27,9 @@ globset = "0.4"
 sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
 dark-light = { version = "3.0", default-features = false }
 walkdir = "2.5"
+notify-debouncer-mini = "0.8"
+clipboard-win = { version = "5.5", features = ["std"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 [profile.release]
 lto = "thin"

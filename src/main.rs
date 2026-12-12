@@ -4,12 +4,14 @@ mod app;
 mod config;
 mod fs_ops;
 mod integrations;
+mod native_clipboard;
 mod preview;
 mod search;
 mod state;
 mod thumbnails;
 mod ui;
 mod util;
+mod watcher;
 
 use app::HexplorerApp;
 

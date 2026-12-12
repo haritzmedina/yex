@@ -18,6 +18,18 @@ pub fn same_path(left: &Path, right: &Path) -> bool {
     path_key(left).eq_ignore_ascii_case(&path_key(right))
 }
 
+/// Indica si dos rutas pertenecen a la misma unidad o recurso de red.
+pub fn same_volume(left: &Path, right: &Path) -> bool {
+    match (left.components().next(), right.components().next()) {
+        (Some(std::path::Component::Prefix(left)), Some(std::path::Component::Prefix(right))) => {
+            left.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+        }
+        _ => false,
+    }
+}
+
 /// Carpeta personal del usuario, con `USERPROFILE` como respaldo.
 pub fn user_home() -> Option<PathBuf> {
     dirs::home_dir()
@@ -147,5 +159,15 @@ mod tests {
         assert_eq!(format_size(0), "0 B");
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(1024 * 1024), "1.0 MB");
+    }
+
+    #[test]
+    fn volume_comparison_is_case_insensitive_and_prefix_based() {
+        assert!(same_volume(
+            Path::new(r"C:\Users\Demo\a.txt"),
+            Path::new(r"c:\Users\Demo\destino")
+        ));
+        assert!(!same_volume(Path::new(r"C:\a"), Path::new(r"D:\b")));
+        assert!(!same_volume(Path::new(r"relativo\a"), Path::new(r"C:\b")));
     }
 }

@@ -3,7 +3,7 @@
 Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 `eframe`/`egui`.
 
-## Estado actual: Fase 5C completada
+## Estado actual: Fase 6C completada
 
 ### Navegación
 
@@ -13,6 +13,11 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
   (sin distinguir mayúsculas y minúsculas).
 - Vista de **doble panel** independiente con `F3`; `F6` cambia el panel activo.
 - Cada panel puede mostrar una pestaña distinta y navegar por su cuenta.
+- Los paneles visibles se vigilan con `notify` (debounce de 300 ms) y se
+  recargan automáticamente cuando cambian sus carpetas.
+- En doble panel se pueden arrastrar elementos entre paneles o sobre una carpeta
+  del otro panel. Se mueven dentro de la misma unidad y se copian entre
+  unidades o manteniendo `Ctrl`.
 - Accesos rápidos de Windows (Inicio, Escritorio, Descargas, Documentos,
   Imágenes, Música y Vídeos) y unidades con su etiqueta de volumen real.
 - Carpetas fijadas en `FIJADOS`, con opción de fijar o desfijar desde el menú
@@ -37,7 +42,10 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 - Crear carpeta con `Ctrl+Shift+N`.
 - Enviar a la Papelera de reciclaje con `Supr` (`trash::delete_all`).
 - Borrado permanente con `Shift+Supr`, siempre mediante confirmación explícita.
-- Portapapeles de archivos interno y copia de rutas como texto con `arboard`.
+- Portapapeles nativo de Windows como `CF_HDROP` (`Ctrl+C` / `Ctrl+X`), con
+  `Preferred DropEffect` para distinguir copiar de mover. `Ctrl+V` lee primero
+  el portapapeles nativo y usa el interno como respaldo.
+- Copia de rutas como texto con `arboard`.
 - Menú contextual con Abrir, Copiar, Cortar, Pegar, Renombrar, Copiar ruta,
   integraciones de Windows, Propiedades y Eliminar.
 - Barra inferior con progreso, número de elementos procesados y avisos de error.
@@ -102,12 +110,13 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 - Navegación por teclado fluida: flechas, `Home`/`End`, `Enter`, `Backspace`,
   historial y operaciones de archivos.
 
-Toda la E/S (lectura de directorios, etiquetas de volumen, detección de
-programas, importación de accesos de Windows, búsqueda, miniaturas, cálculo del
-tamaño de carpetas, análisis de Defender, copia/movimiento recursivo, papelera,
-borrado, renombrado, previsualizaciones, apertura de archivos y portapapeles) se
-ejecuta en hilos de trabajo. La UI solo recibe mensajes y repinta cuando llegan
-resultados.
+Toda la E/S (lectura de directorios, observación del sistema de archivos,
+etiquetas de volumen, detección de programas, importación de accesos de Windows,
+búsqueda, miniaturas, cálculo del tamaño de carpetas, análisis de Defender,
+copia/movimiento recursivo, drag & drop, papelera, borrado, renombrado,
+previsualizaciones, apertura de archivos y portapapeles) se ejecuta en hilos de
+trabajo. La configuración se guarda de forma atómica mediante un escritor
+dedicado. La UI solo recibe mensajes y repinta cuando llegan resultados.
 
 ## Atajos
 
@@ -126,6 +135,8 @@ resultados.
 | `Shift+Supr` | Eliminar permanentemente |
 | `F3` | Activar/desactivar doble panel |
 | `F6` | Cambiar el panel activo |
+| Arrastrar entre paneles | Mover en la misma unidad / copiar entre unidades |
+| `Ctrl` + arrastrar | Copiar siempre |
 | `Ctrl+Shift+F` | Activar/desactivar búsqueda recursiva |
 | `Alt+P` | Mostrar/ocultar vista previa |
 | `Ctrl+L` / `Alt+D` | Enfocar la barra de ruta |
@@ -154,11 +165,21 @@ El ejecutable final queda en `target\release\hexplorer.exe`.
 ## Estructura
 
 - `src/main.rs`: entrada y opciones de ventana.
-- `src/app.rs`: estado, pestañas, paneles, diálogos y bucle de UI.
-- `src/fs_ops.rs`: operaciones de sistema de archivos en segundo plano y motor de
-  copia/movimiento/borrado.
+- `src/app.rs`: coordinación general, navegación, mensajes y atajos.
+- `src/state/tab.rs`: estado, ordenación, filtros y selección de pestañas.
+- `src/state/clipboard.rs`: portapapeles interno y operaciones de copiar/pegar.
+- `src/ui/icons.rs`: iconos vectoriales.
+- `src/ui/theme.rs`: temas, colores y estilos.
+- `src/ui/toolbar.rs`: barra superior, pestañas y navegación.
+- `src/ui/sidebar.rs`: accesos rápidos, fijados y unidades.
+- `src/ui/views.rs`: vistas Detalles/Lista/Iconos, drag & drop y menús.
+- `src/ui/modals.rs`: Ajustes, diálogos y Propiedades.
+- `src/util.rs`: utilidades compartidas de rutas, volúmenes y formato.
+- `src/fs_ops.rs`: operaciones de sistema de archivos en segundo plano.
+- `src/watcher.rs`: observador `notify` con debounce.
+- `src/native_clipboard.rs`: integración `CF_HDROP` con Windows.
 - `src/search.rs`: búsqueda recursiva cancelable con `ignore`.
 - `src/preview.rs`: previsualizaciones asíncronas de texto e imágenes.
 - `src/thumbnails.rs`: miniaturas asíncronas con caché LRU acotada.
 - `src/integrations.rs`: detección y ejecución de programas instalados.
-- `src/config.rs`: configuración TOML persistente.
+- `src/config.rs`: configuración TOML persistente con escritura atómica.

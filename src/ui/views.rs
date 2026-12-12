@@ -16,10 +16,34 @@ use crate::state::tab::{ContextAction, Marquee, SortColumn, Tab, TabAction, TabU
 use crate::thumbnails::{self, ThumbnailCache};
 use crate::ui::icons::{paint_entry_icon, paint_file_icon};
 use crate::ui::theme::{content_bg, pane_frame};
-use crate::util::{format_optional_datetime, format_size, path_key, path_kind_label};
+use crate::util::{format_optional_datetime, format_size, path_key, path_kind_label, same_volume};
 
 const ROW_HEIGHT: f32 = 24.0;
 const HEADER_HEIGHT: f32 = 26.0;
+
+struct DragPayload {
+    source_tab_id: u64,
+    paths: Vec<PathBuf>,
+}
+
+fn drop_is_copy(ctx: &egui::Context, paths: &[PathBuf], target_dir: &Path) -> bool {
+    ctx.input(|input| input.modifiers.ctrl)
+        || paths.iter().any(|path| !same_volume(path, target_dir))
+}
+
+fn paint_drop_target(painter: &egui::Painter, rect: egui::Rect) {
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(64, 132, 235, 38),
+    );
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(4),
+        Stroke::new(1.5, Color32::from_rgb(74, 144, 240)),
+        egui::StrokeKind::Inside,
+    );
+}
 
 impl HexplorerApp {
     pub(crate) fn show_central(&mut self, ui: &mut egui::Ui) {
@@ -120,6 +144,7 @@ impl HexplorerApp {
             return None;
         }
 
+        let pane_rect = ui.available_rect_before_wrap();
         if show_header {
             let title = self.tabs[tab_index].title();
             let path = self.tabs[tab_index].current_dir.display().to_string();
@@ -142,8 +167,54 @@ impl HexplorerApp {
             ui.add_space(2.0);
         }
 
-        let tab = &mut self.tabs[tab_index];
-        tab.show(ui, options, &mut self.thumbnails)
+        let action = {
+            let tab = &mut self.tabs[tab_index];
+            tab.show(ui, options, &mut self.thumbnails)
+        };
+        if action.is_some() {
+            return action;
+        }
+
+        let tab_id = self.tabs[tab_index].id;
+        let current_dir = self.tabs[tab_index].current_dir.clone();
+        if egui::DragAndDrop::has_payload_of_type::<DragPayload>(ui.ctx()) {
+            let pane_response = ui.interact(
+                pane_rect,
+                ui.scope_id().with(("hexplorer_pane_drop", tab_index)),
+                Sense::hover(),
+            );
+            if let Some(payload) = egui::DragAndDrop::payload::<DragPayload>(ui.ctx())
+                && payload.source_tab_id != tab_id
+                && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+                && pane_rect.contains(pos)
+            {
+                let painter = ui.painter();
+                painter.rect_filled(
+                    pane_rect.shrink(2.0),
+                    egui::CornerRadius::same(6),
+                    Color32::from_rgba_unmultiplied(64, 132, 235, 22),
+                );
+                painter.rect_stroke(
+                    pane_rect.shrink(2.0),
+                    egui::CornerRadius::same(6),
+                    Stroke::new(2.0, Color32::from_rgb(74, 144, 240)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if let Some(payload) = pane_response.dnd_release_payload::<DragPayload>()
+                && payload.source_tab_id != tab_id
+            {
+                let copy = drop_is_copy(ui.ctx(), &payload.paths, &current_dir);
+                return Some(TabAction::Drop {
+                    source_tab_id: payload.source_tab_id,
+                    paths: payload.paths.clone(),
+                    target_dir: current_dir,
+                    copy,
+                });
+            }
+        }
+
+        None
     }
 }
 
@@ -372,6 +443,7 @@ impl Tab {
         let mut row_click: Option<(usize, bool, Modifiers)> = None;
         let mut context_click: Option<(usize, bool)> = None;
         let mut context_action: Option<ContextAction> = None;
+        let mut drop_action: Option<TabAction> = None;
         let modifiers = ui.input(|input| input.modifiers);
         let compact = ui.available_width() < 620.0;
 
@@ -416,7 +488,7 @@ impl Tab {
             ))
             .striped(true)
             .resizable(true)
-            .sense(Sense::click())
+            .sense(Sense::click_and_drag())
             .cell_layout(Layout::left_to_right(Align::Center))
             .cell_margin(Margin::symmetric(7, 3))
             .auto_shrink([false, false])
@@ -637,6 +709,38 @@ impl Tab {
                     }
 
                     let row_is_selected = selected.contains(&entry.path);
+                    if response.drag_started() {
+                        let paths = if row_is_selected {
+                            selected.iter().cloned().collect()
+                        } else {
+                            vec![entry.path.clone()]
+                        };
+                        response.dnd_set_drag_payload(DragPayload {
+                            source_tab_id: self.id,
+                            paths,
+                        });
+                    }
+                    if entry.is_dir {
+                        if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
+                            && payload.source_tab_id != self.id
+                        {
+                            paint_drop_target(
+                                &response.ctx.layer_painter(response.layer_id),
+                                response.rect,
+                            );
+                        }
+                        if let Some(payload) = response.dnd_release_payload::<DragPayload>()
+                            && payload.source_tab_id != self.id
+                        {
+                            let copy = drop_is_copy(&response.ctx, &payload.paths, &entry.path);
+                            drop_action = Some(TabAction::Drop {
+                                source_tab_id: payload.source_tab_id,
+                                paths: payload.paths.clone(),
+                                target_dir: entry.path.clone(),
+                                copy,
+                            });
+                        }
+                    }
                     if response.secondary_clicked() {
                         context_click = Some((visible_position, row_is_selected));
                     }
@@ -665,6 +769,9 @@ impl Tab {
             content_rect.top() + HEADER_HEIGHT + 2.0,
         );
 
+        if let Some(action) = drop_action {
+            return Some(action);
+        }
         if let Some(column) = sort_click {
             self.set_sort(column);
         }
@@ -701,6 +808,7 @@ impl Tab {
         let mut row_click: Option<(usize, bool, Modifiers)> = None;
         let mut context_click: Option<(usize, bool)> = None;
         let mut context_action: Option<ContextAction> = None;
+        let mut drop_action: Option<TabAction> = None;
         let modifiers = ui.input(|input| input.modifiers);
         let current_dir = self.current_dir.clone();
         let selected = &self.selected;
@@ -732,7 +840,7 @@ impl Tab {
                 };
                 let (rect, response) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), ROW_HEIGHT),
-                    Sense::click(),
+                    Sense::click_and_drag(),
                 );
                 let is_selected = selected.contains(&entry.path);
                 let visuals = ui.visuals();
@@ -834,6 +942,35 @@ impl Tab {
                 } else if response.clicked() {
                     row_click = Some((position, false, modifiers));
                 }
+                if response.drag_started() {
+                    let paths = if row_is_selected {
+                        selected.iter().cloned().collect()
+                    } else {
+                        vec![entry.path.clone()]
+                    };
+                    response.dnd_set_drag_payload(DragPayload {
+                        source_tab_id: self.id,
+                        paths,
+                    });
+                }
+                if entry.is_dir {
+                    if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
+                        && payload.source_tab_id != self.id
+                    {
+                        paint_drop_target(ui.painter(), rect);
+                    }
+                    if let Some(payload) = response.dnd_release_payload::<DragPayload>()
+                        && payload.source_tab_id != self.id
+                    {
+                        let copy = drop_is_copy(ui.ctx(), &payload.paths, &entry.path);
+                        drop_action = Some(TabAction::Drop {
+                            source_tab_id: payload.source_tab_id,
+                            paths: payload.paths.clone(),
+                            target_dir: entry.path.clone(),
+                            copy,
+                        });
+                    }
+                }
                 if response.secondary_clicked() {
                     context_click = Some((position, row_is_selected));
                 }
@@ -858,6 +995,9 @@ impl Tab {
         self.scroll_to_selected = false;
         self.handle_marquee(ui, content_rect, &item_rects, content_rect.top());
 
+        if let Some(action) = drop_action {
+            return Some(action);
+        }
         if let Some((position, was_selected)) = context_click
             && !was_selected
         {
@@ -886,6 +1026,7 @@ impl Tab {
         let mut row_click: Option<(usize, bool, Modifiers)> = None;
         let mut context_click: Option<(usize, bool)> = None;
         let mut context_action: Option<ContextAction> = None;
+        let mut drop_action: Option<TabAction> = None;
         let modifiers = ui.input(|input| input.modifiers);
         let current_dir = self.current_dir.clone();
         let selected = &self.selected;
@@ -940,7 +1081,7 @@ impl Tab {
                         };
                         let (rect, response) = ui.allocate_exact_size(
                             Vec2::new(cell_width, cell_height),
-                            Sense::click(),
+                            Sense::click_and_drag(),
                         );
                         if !ui.is_rect_visible(rect) {
                             continue;
@@ -1075,6 +1216,35 @@ impl Tab {
                         response
                             .clone()
                             .on_hover_text(entry.path.display().to_string());
+                        if response.drag_started() {
+                            let paths = if row_is_selected {
+                                selected.iter().cloned().collect()
+                            } else {
+                                vec![entry.path.clone()]
+                            };
+                            response.dnd_set_drag_payload(DragPayload {
+                                source_tab_id: self.id,
+                                paths,
+                            });
+                        }
+                        if entry.is_dir {
+                            if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
+                                && payload.source_tab_id != self.id
+                            {
+                                paint_drop_target(ui.painter(), rect);
+                            }
+                            if let Some(payload) = response.dnd_release_payload::<DragPayload>()
+                                && payload.source_tab_id != self.id
+                            {
+                                let copy = drop_is_copy(ui.ctx(), &payload.paths, &entry.path);
+                                drop_action = Some(TabAction::Drop {
+                                    source_tab_id: payload.source_tab_id,
+                                    paths: payload.paths.clone(),
+                                    target_dir: entry.path.clone(),
+                                    copy,
+                                });
+                            }
+                        }
                         if response.double_clicked() {
                             row_click = Some((position, true, modifiers));
                         } else if response.clicked() {
@@ -1106,6 +1276,9 @@ impl Tab {
         self.scroll_to_selected = false;
         self.handle_marquee(ui, content_rect, &item_rects, content_rect.top());
 
+        if let Some(action) = drop_action {
+            return Some(action);
+        }
         if let Some((position, was_selected)) = context_click
             && !was_selected
         {

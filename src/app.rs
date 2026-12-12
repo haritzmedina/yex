@@ -9,10 +9,13 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Color32, Key, Layout, Margin, Modifiers, RichText, Vec2};
 
 use crate::config::{Config, IntegrationEntry};
-use crate::fs_ops::{self, DriveInfo, FsMessage, OperationOutcome, VisibilityOptions};
+use crate::fs_ops::{
+    self, DriveInfo, FsMessage, OperationOutcome, TransferMode, VisibilityOptions,
+};
 use crate::integrations::{
     self, AvailableIntegrations, DetectedIntegrations, IntegrationAction, IntegrationMessage,
 };
+use crate::native_clipboard;
 use crate::preview::{self, PreviewContent, PreviewData, PreviewMessage};
 use crate::search::{self, SearchMessage, SearchTask};
 use crate::state::clipboard::{ClipboardShortcut, FileClipboard, clipboard_shortcut_from_events};
@@ -27,6 +30,7 @@ use crate::util::{
     count_elements, count_selected, format_modified, format_size, path_is_within, same_path,
     user_home,
 };
+use crate::watcher::FileWatcher;
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
@@ -46,6 +50,8 @@ pub struct HexplorerApp {
     pub(crate) fs_rx: Receiver<FsMessage>,
     pub(crate) drives: Vec<DriveInfo>,
     pub(crate) drives_loading: bool,
+    pub(crate) file_watcher: Option<FileWatcher>,
+    pub(crate) native_paste_down: bool,
     pub(crate) quick_links: Vec<QuickLink>,
     pub(crate) favorites: Vec<QuickLink>,
     pub(crate) notice: Option<Notice>,
@@ -78,6 +84,7 @@ pub struct HexplorerApp {
 impl HexplorerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = cc.egui_ctx.clone();
+        let file_watcher = FileWatcher::new(&ctx).ok();
         let config = Config::load();
         let system_dark = detect_system_dark();
         let dark_mode = effective_dark(config.theme, system_dark);
@@ -104,6 +111,8 @@ impl HexplorerApp {
             fs_rx,
             drives: Vec::new(),
             drives_loading: false,
+            file_watcher,
+            native_paste_down: false,
             quick_links: default_quick_links(),
             favorites,
             notice: None,
@@ -559,6 +568,10 @@ impl HexplorerApp {
                         if operation.clear_clipboard_on_success {
                             self.file_clipboard = None;
                         }
+                        if operation.clear_native_file_list_on_success {
+                            native_clipboard::clear_file_list_if_present();
+                            self.file_clipboard = None;
+                        }
                         if !operation.prune_clipboard_paths.is_empty()
                             && let Some(clipboard) = &mut self.file_clipboard
                         {
@@ -720,6 +733,7 @@ impl HexplorerApp {
             done: 0,
             total: 0,
             clear_clipboard_on_success,
+            clear_native_file_list_on_success: false,
             prune_clipboard_paths,
         });
         Some(op_id)
@@ -753,6 +767,64 @@ impl HexplorerApp {
         }
         for index in restart_searches {
             self.restart_search_for_tab(index);
+        }
+    }
+
+    pub(crate) fn poll_file_watcher(&mut self) {
+        let Some(watcher) = &mut self.file_watcher else {
+            return;
+        };
+        let affected = watcher.poll();
+        if affected.is_empty() {
+            return;
+        }
+
+        let (left, right) = self.pane_tabs();
+        let mut reloads = Vec::new();
+        for index in [left, right] {
+            if reloads.contains(&index) {
+                continue;
+            }
+            let tab = &self.tabs[index];
+            if affected
+                .iter()
+                .any(|directory| same_path(directory, &tab.current_dir))
+            {
+                reloads.push(index);
+            }
+        }
+
+        if reloads.is_empty() {
+            return;
+        }
+
+        self.ctx.request_repaint();
+        for index in reloads {
+            if self.tabs[index].search.active {
+                self.restart_search_for_tab(index);
+            } else {
+                self.reload_tab(index);
+            }
+        }
+    }
+
+    pub(crate) fn sync_file_watcher(&mut self) {
+        if self.file_watcher.is_none() {
+            return;
+        }
+        let (left, right) = self.pane_tabs();
+        let mut paths = Vec::new();
+        for index in [left, right] {
+            if let Some(tab) = self.tabs.get(index)
+                && !paths
+                    .iter()
+                    .any(|existing: &PathBuf| same_path(existing, &tab.current_dir))
+            {
+                paths.push(tab.current_dir.clone());
+            }
+        }
+        if let Some(watcher) = &mut self.file_watcher {
+            watcher.update_paths(&paths);
         }
     }
 
@@ -1241,11 +1313,66 @@ impl HexplorerApp {
                     self.config.save_async();
                 }
             }
+            TabAction::Drop {
+                source_tab_id,
+                paths,
+                target_dir,
+                copy,
+            } => {
+                if source_tab_id != self.tabs[tab_index].id {
+                    self.drop_paths(paths, target_dir, copy, false);
+                }
+            }
         }
     }
 
+    pub(crate) fn drop_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        target_dir: PathBuf,
+        copy: bool,
+        from_native_move: bool,
+    ) {
+        if paths.is_empty() || !target_dir.is_dir() {
+            return;
+        }
+
+        let mode = if copy {
+            TransferMode::Copy
+        } else {
+            TransferMode::Move
+        };
+        let title = if copy {
+            "Copiando elementos…"
+        } else {
+            "Moviendo elementos…"
+        };
+        let Some(op_id) = self.begin_operation(title, false, Vec::new()) else {
+            return;
+        };
+        if from_native_move
+            && let Some(operation) = &mut self.active_operation
+            && operation.id == op_id
+        {
+            operation.clear_native_file_list_on_success = true;
+        }
+        fs_ops::spawn_copy_move(
+            self.ctx.clone(),
+            self.fs_tx.clone(),
+            op_id,
+            paths,
+            target_dir,
+            mode,
+        );
+    }
+
     pub(crate) fn handle_shortcuts(&mut self) {
-        let clipboard_shortcut = self
+        let ctrl_v_down =
+            self.ctx.input(|input| input.focused) && native_clipboard::ctrl_v_is_down();
+        let native_paste_edge = ctrl_v_down && !self.native_paste_down;
+        self.native_paste_down = ctrl_v_down;
+
+        let mut clipboard_shortcut = self
             .ctx
             .input(|input| clipboard_shortcut_from_events(&input.events, input.modifiers.shift));
 
@@ -1324,6 +1451,14 @@ impl HexplorerApp {
         let popup_open = egui::Popup::is_any_open(&ctx);
 
         if !text_focus && !popup_open {
+            let ctrl_v_consumed = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::V));
+            if clipboard_shortcut.is_none()
+                && (native_paste_edge || ctrl_v_consumed)
+                && native_clipboard::is_file_list_available()
+            {
+                clipboard_shortcut = Some(ClipboardShortcut::Paste);
+            }
+
             let back = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowLeft));
             let forward = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowRight));
             let up = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowUp));
@@ -1911,6 +2046,7 @@ impl eframe::App for HexplorerApp {
         self.poll_preview_messages();
         self.poll_integration_messages();
         self.thumbnails.poll(&self.ctx);
+        self.poll_file_watcher();
         self.handle_shortcuts();
 
         self.show_top_bar(ui);
@@ -1924,6 +2060,7 @@ impl eframe::App for HexplorerApp {
         self.show_settings();
         self.show_properties();
         self.show_defender_result();
+        self.sync_file_watcher();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1937,6 +2074,7 @@ pub(crate) struct OperationState {
     pub(crate) done: usize,
     pub(crate) total: usize,
     pub(crate) clear_clipboard_on_success: bool,
+    pub(crate) clear_native_file_list_on_success: bool,
     pub(crate) prune_clipboard_paths: Vec<PathBuf>,
 }
 

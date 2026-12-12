@@ -6,6 +6,7 @@ use eframe::egui;
 
 use crate::app::HexplorerApp;
 use crate::fs_ops::{self, TransferMode};
+use crate::native_clipboard;
 use crate::util::{count_elements, count_paths, paths_as_text};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +76,12 @@ impl HexplorerApp {
             paths: paths.clone(),
         });
 
-        fs_ops::spawn_copy_text(self.ctx.clone(), self.fs_tx.clone(), paths_as_text(&paths));
+        native_clipboard::spawn_set_file_list(
+            self.ctx.clone(),
+            self.fs_tx.clone(),
+            paths.clone(),
+            cut,
+        );
 
         let text = if cut {
             format!(
@@ -105,6 +111,11 @@ impl HexplorerApp {
     }
 
     pub(crate) fn paste_into(&mut self, target_dir: PathBuf) {
+        if let Some((paths, move_effect)) = native_clipboard::read_file_list() {
+            self.drop_paths(paths, target_dir, !move_effect, move_effect);
+            return;
+        }
+
         let Some(clipboard) = self.file_clipboard.clone() else {
             self.set_error("El portapapeles de archivos está vacío.");
             return;

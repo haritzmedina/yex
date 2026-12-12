@@ -17,10 +17,19 @@ use crate::search;
 
 #[derive(Debug)]
 pub(crate) enum TabAction {
-    Open { path: PathBuf, is_dir: bool },
+    Open {
+        path: PathBuf,
+        is_dir: bool,
+    },
     Retry,
     Context(ContextAction),
     SetColumns(ColumnSettings),
+    Drop {
+        source_tab_id: u64,
+        paths: Vec<PathBuf>,
+        target_dir: PathBuf,
+        copy: bool,
+    },
 }
 
 #[derive(Debug)]
