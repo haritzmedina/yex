@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, Key, Layout, Margin, Modifiers, RichText, Vec2};
 
@@ -26,6 +27,10 @@ use crate::util::{
     count_elements, count_selected, format_modified, format_size, path_is_within, same_path,
     user_home,
 };
+
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
+const DEBOUNCE_REPAINT: Duration = Duration::from_millis(50);
 
 pub struct HexplorerApp {
     pub(crate) ctx: egui::Context,
@@ -762,6 +767,7 @@ impl HexplorerApp {
             let tab = &mut self.tabs[index];
             let needs_reset = !tab.search.started_query.is_empty()
                 || tab.search.loading
+                || tab.search.pending_since.is_some()
                 || !tab.search.results.is_empty()
                 || tab.search.request_id.is_some()
                 || tab.search.error.is_some();
@@ -781,7 +787,37 @@ impl HexplorerApp {
             return;
         }
 
-        if self.tabs[index].search.started_query == query {
+        let mut waiting = false;
+        {
+            let tab = &mut self.tabs[index];
+            if tab.search.started_query == query && tab.search.pending_since.is_none() {
+                return;
+            }
+
+            if tab.search.pending_query.as_deref() != Some(query.as_str()) {
+                tab.cancel_search();
+                tab.search.request_id = None;
+                tab.search.started_query.clear();
+                tab.search.pending_query = Some(query.clone());
+                tab.search.pending_since = Some(Instant::now());
+                tab.search.loading = true;
+            }
+
+            if tab
+                .search
+                .pending_since
+                .is_some_and(|since| since.elapsed() >= SEARCH_DEBOUNCE)
+            {
+                tab.search.pending_query = None;
+                tab.search.pending_since = None;
+                tab.search.loading = false;
+            } else {
+                waiting = true;
+            }
+        }
+
+        if waiting {
+            self.ctx.request_repaint_after(DEBOUNCE_REPAINT);
             return;
         }
 
@@ -904,24 +940,45 @@ impl HexplorerApp {
 
     pub(crate) fn sync_preview(&mut self) {
         if !self.preview.visible {
+            self.preview.pending_path = None;
+            self.preview.pending_since = None;
             return;
         }
 
-        match self.active().single_selection_path() {
-            Some(path) => {
-                if self.preview.requested_path.as_deref() != Some(path.as_path()) {
-                    self.start_preview(path);
-                }
+        let Some(path) = self.active().single_selection_path() else {
+            self.preview.pending_path = None;
+            self.preview.pending_since = None;
+            if self.preview.requested_path.is_some()
+                || self.preview.loading
+                || self.preview.data.is_some()
+                || self.preview.error.is_some()
+            {
+                self.clear_preview();
             }
-            None => {
-                if self.preview.requested_path.is_some()
-                    || self.preview.loading
-                    || self.preview.data.is_some()
-                    || self.preview.error.is_some()
-                {
-                    self.clear_preview();
-                }
-            }
+            return;
+        };
+
+        if self.preview.requested_path.as_deref() == Some(path.as_path()) {
+            self.preview.pending_path = None;
+            self.preview.pending_since = None;
+            return;
+        }
+
+        if self.preview.pending_path.as_deref() != Some(path.as_path()) {
+            self.preview.pending_path = Some(path.clone());
+            self.preview.pending_since = Some(Instant::now());
+        }
+
+        if self
+            .preview
+            .pending_since
+            .is_some_and(|since| since.elapsed() >= PREVIEW_DEBOUNCE)
+        {
+            self.preview.pending_path = None;
+            self.preview.pending_since = None;
+            self.start_preview(path);
+        } else {
+            self.ctx.request_repaint_after(DEBOUNCE_REPAINT);
         }
     }
 
@@ -935,6 +992,8 @@ impl HexplorerApp {
         self.preview.data = None;
         self.preview.texture = None;
         self.preview.error = None;
+        self.preview.pending_path = None;
+        self.preview.pending_since = None;
 
         preview::spawn_preview(self.ctx.clone(), self.preview_tx.clone(), request_id, path);
     }
@@ -946,6 +1005,8 @@ impl HexplorerApp {
         self.preview.data = None;
         self.preview.texture = None;
         self.preview.error = None;
+        self.preview.pending_path = None;
+        self.preview.pending_since = None;
     }
 
     pub(crate) fn poll_preview_messages(&mut self) {
@@ -1888,6 +1949,8 @@ pub(crate) struct PreviewState {
     pub(crate) data: Option<PreviewData>,
     pub(crate) texture: Option<egui::TextureHandle>,
     pub(crate) error: Option<String>,
+    pub(crate) pending_path: Option<PathBuf>,
+    pub(crate) pending_since: Option<Instant>,
 }
 
 #[derive(Debug)]

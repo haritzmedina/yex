@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use eframe::egui::{self, Modifiers};
 use globset::GlobMatcher;
@@ -70,6 +70,8 @@ pub(crate) struct SearchState {
     pub(crate) error: Option<String>,
     pub(crate) request_id: Option<u64>,
     pub(crate) started_query: String,
+    pub(crate) pending_query: Option<String>,
+    pub(crate) pending_since: Option<Instant>,
     pub(crate) cancel: Option<Arc<AtomicBool>>,
     pub(crate) results: Vec<EntryInfo>,
 }

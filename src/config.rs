@@ -1,8 +1,11 @@
 //! Configuración persistente en `%APPDATA%\hexplorer\config.toml`.
 
 use std::env;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
@@ -145,32 +148,71 @@ impl Config {
         }
     }
 
-    /// Guarda sin bloquear el hilo de la UI. Es un archivo minúsculo y se hace
-    /// únicamente al cambiar opciones, nunca en cada frame.
+    /// Encola un guardado. Un único hilo escritor serializa todas las
+    /// peticiones y reemplaza el archivo de forma atómica.
     pub fn save_async(&self) {
-        let config = self.clone();
-        let path = config_path();
-
-        thread::spawn(move || {
-            if let Some(parent) = path.parent()
-                && let Err(err) = fs::create_dir_all(parent)
-            {
-                eprintln!("hexplorer: no se pudo crear «{}»: {err}", parent.display());
-                return;
-            }
-
-            match toml::to_string_pretty(&config) {
-                Ok(text) => {
-                    if let Err(err) = fs::write(&path, text) {
-                        eprintln!("hexplorer: no se pudo guardar «{}»: {err}", path.display());
-                    }
-                }
-                Err(err) => {
-                    eprintln!("hexplorer: no se pudo serializar la configuración: {err}");
-                }
-            }
-        });
+        let Some(sender) = writer_sender() else {
+            return;
+        };
+        if let Err(err) = sender.send(self.clone()) {
+            eprintln!("hexplorer: el escritor de configuración no está disponible: {err}");
+        }
     }
+}
+
+static CONFIG_WRITER: OnceLock<Option<Sender<Config>>> = OnceLock::new();
+
+fn writer_sender() -> Option<&'static Sender<Config>> {
+    CONFIG_WRITER
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<Config>();
+            match thread::Builder::new()
+                .name("hexplorer-config-writer".to_owned())
+                .spawn(move || {
+                    while let Ok(config) = receiver.recv() {
+                        if let Err(err) = save_config(&config) {
+                            eprintln!("hexplorer: no se pudo guardar la configuración: {err}");
+                        }
+                    }
+                }) {
+                Ok(_) => Some(sender),
+                Err(err) => {
+                    eprintln!("hexplorer: no se pudo iniciar el escritor de configuración: {err}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn save_config(config: &Config) -> Result<(), String> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("no se pudo crear «{}»: {err}", parent.display()))?;
+    }
+
+    let text = toml::to_string_pretty(config)
+        .map_err(|err| format!("no se pudo serializar la configuración: {err}"))?;
+    write_atomic(&path, &text)
+}
+
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let temp = path.with_file_name("config.toml.tmp");
+    {
+        let mut file = File::create(&temp)
+            .map_err(|err| format!("no se pudo crear «{}»: {err}", temp.display()))?;
+        file.write_all(text.as_bytes())
+            .map_err(|err| format!("no se pudo escribir «{}»: {err}", temp.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("no se pudo sincronizar «{}»: {err}", temp.display()))?;
+    }
+
+    if let Err(err) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("no se pudo reemplazar «{}»: {err}", path.display()));
+    }
+    Ok(())
 }
 
 pub fn config_path() -> PathBuf {
@@ -185,6 +227,29 @@ pub fn config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn atomic_write_replaces_the_target_and_removes_the_temp_file() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("reloj")
+            .as_nanos();
+        let directory = env::temp_dir().join(format!(
+            "hexplorer_config_atomic_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        fs::create_dir_all(&directory).expect("crear temporal");
+        let path = directory.join("config.toml");
+        fs::write(&path, "anterior").expect("config inicial");
+
+        write_atomic(&path, "nuevo").expect("escritura atómica");
+
+        assert_eq!(fs::read_to_string(&path).expect("leer config"), "nuevo");
+        assert!(!directory.join("config.toml.tmp").exists());
+        fs::remove_dir_all(directory).ok();
+    }
 
     #[test]
     fn config_toml_roundtrip_with_windows_paths() {
