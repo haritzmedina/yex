@@ -5,12 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::Sender;
 
-use eframe::egui::{self, Align, Color32, Key, Layout, RichText, Vec2};
+use eframe::egui::{self, Align, Color32, Key, Layout, RichText, TextWrapMode, Vec2};
 
 use crate::app::HexplorerApp;
 use crate::config::{ThemeMode, ViewMode};
 use crate::fs_ops::{self, ConflictChoice, ConflictInfo, ConflictResponse, PropertiesData};
 use crate::network;
+use crate::ui::icons::{SettingsIcon, settings_close_button, settings_tab_button};
 use crate::ui::theme::{apply_theme, detect_system_dark, effective_dark, text_edit_bg};
 use crate::util::{
     count_elements, count_noun, format_full_datetime, format_size, path_kind_label, same_path,
@@ -553,15 +554,7 @@ impl HexplorerApp {
                 ui.horizontal(|ui| {
                     ui.heading("Ajustes");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("✕").size(14.0))
-                                    .frame(false)
-                                    .small(),
-                            )
-                            .on_hover_text("Cerrar ajustes (Esc)")
-                            .clicked()
-                        {
+                        if settings_close_button(ui).clicked() {
                             close = true;
                         }
                     });
@@ -576,20 +569,28 @@ impl HexplorerApp {
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             for (value, icon, label) in [
-                                (SettingsSection::Appearance, "◐", "Apariencia"),
-                                (SettingsSection::Files, "▤", "Archivos y vistas"),
-                                (SettingsSection::Integrations, "⚙", "Integraciones"),
-                                (SettingsSection::QuickAccess, "★", "Accesos rápidos"),
+                                (
+                                    SettingsSection::Appearance,
+                                    SettingsIcon::Appearance,
+                                    "Apariencia",
+                                ),
+                                (SettingsSection::Files, SettingsIcon::Files, "Archivos y vistas"),
+                                (
+                                    SettingsSection::Integrations,
+                                    SettingsIcon::Integrations,
+                                    "Integraciones",
+                                ),
+                                (
+                                    SettingsSection::QuickAccess,
+                                    SettingsIcon::QuickAccess,
+                                    "Accesos rápidos",
+                                ),
                             ] {
-                                let response = ui.add(
-                                    egui::Button::new(
-                                        RichText::new(format!("{icon}  {label}")).size(12.5),
-                                    )
-                                    .selected(section == value)
-                                    .frame(true)
-                                    .min_size(Vec2::new(145.0, 30.0)),
-                                );
-                                modal_focus.set_first(&response);
+                                let response =
+                                    settings_tab_button(ui, icon, label, section == value);
+                                if section == value {
+                                    modal_focus.set_first(&response);
+                                }
                                 if response.clicked() {
                                     section = value;
                                 }
@@ -611,10 +612,11 @@ impl HexplorerApp {
                                         SettingsSection::Appearance => {
                                             ui.label(RichText::new("Apariencia").strong().size(15.0));
                                             ui.add_space(4.0);
-                                            Self::settings_row(
+                                            Self::settings_row_with_control(
                                                 ui,
                                                 "Tema",
                                                 "Sistema usa el tema claro u oscuro configurado en Windows.",
+                                                248.0,
                                                 |ui| {
                                                     ui.horizontal(|ui| {
                                                         let system = ui.add(
@@ -649,10 +651,11 @@ impl HexplorerApp {
                                                     });
                                                 },
                                             );
-                                            Self::settings_row(
+                                            Self::settings_row_with_control(
                                                 ui,
                                                 "Modo de vista por defecto",
                                                 "Se aplica a las pestañas nuevas.",
+                                                160.0,
                                                 |ui| {
                                                     egui::ComboBox::from_id_salt(
                                                         "hexplorer_settings_view_mode",
@@ -1060,10 +1063,25 @@ impl HexplorerApp {
         description: &str,
         control: impl FnOnce(&mut egui::Ui),
     ) {
+        Self::settings_row_with_control(ui, title, description, 56.0, control);
+    }
+
+    fn settings_row_with_control(
+        ui: &mut egui::Ui,
+        title: &str,
+        description: &str,
+        control_width: f32,
+        control: impl FnOnce(&mut egui::Ui),
+    ) {
         ui.horizontal(|ui| {
+            let text_width = (ui.available_width() - control_width - 12.0).max(140.0);
             ui.vertical(|ui| {
+                ui.set_max_width(text_width);
                 ui.label(RichText::new(title).size(12.5).strong());
-                ui.label(RichText::new(description).weak().size(10.0));
+                ui.add(
+                    egui::Label::new(RichText::new(description).weak().size(10.0))
+                        .wrap_mode(TextWrapMode::Wrap),
+                );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 control(ui);
@@ -1083,9 +1101,14 @@ impl HexplorerApp {
         dark_mode: bool,
     ) {
         ui.horizontal(|ui| {
+            let text_width = (ui.available_width() - 150.0 - 12.0).max(140.0);
             ui.vertical(|ui| {
+                ui.set_max_width(text_width);
                 ui.label(RichText::new(title).size(12.5).strong());
-                ui.label(RichText::new(hint).weak().size(10.0));
+                ui.add(
+                    egui::Label::new(RichText::new(hint).weak().size(10.0))
+                        .wrap_mode(TextWrapMode::Wrap),
+                );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 Self::toggle_switch(ui, enabled);

@@ -207,6 +207,382 @@ pub(crate) fn settings_button(ui: &mut egui::Ui) -> egui::Response {
     response
 }
 
+/// Iconos vectoriales usados por el panel de transferencias y los ajustes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PanelIcon {
+    ChevronDown,
+    ChevronUp,
+    Minimize,
+    Pause,
+    Play,
+    Close,
+}
+
+pub(crate) fn paint_panel_icon(
+    icon: PanelIcon,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: Color32,
+) {
+    let stroke = Stroke::new(1.6, color);
+    let center = rect.center();
+    let r = rect.shrink(1.5);
+
+    match icon {
+        PanelIcon::ChevronDown | PanelIcon::ChevronUp => {
+            let direction = if matches!(icon, PanelIcon::ChevronDown) {
+                1.0
+            } else {
+                -1.0
+            };
+            let half_width = r.width() * 0.28;
+            let half_height = r.height() * 0.16;
+            let tip = center + Vec2::new(0.0, half_height * direction);
+            painter.line_segment(
+                [
+                    center + Vec2::new(-half_width, -half_height * direction),
+                    tip,
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    tip,
+                    center + Vec2::new(half_width, -half_height * direction),
+                ],
+                stroke,
+            );
+        }
+        PanelIcon::Minimize => {
+            let half_width = r.width() * 0.32;
+            painter.line_segment(
+                [
+                    center + Vec2::new(-half_width, 0.0),
+                    center + Vec2::new(half_width, 0.0),
+                ],
+                Stroke::new(1.8, color),
+            );
+        }
+        PanelIcon::Pause => {
+            let bar_width = (r.width() * 0.16).max(2.0);
+            let bar_height = r.height() * 0.58;
+            let gap = bar_width * 1.15;
+            for side in [-1.0_f32, 1.0] {
+                let x = center.x + side * (gap / 2.0 + bar_width / 2.0);
+                painter.rect_filled(
+                    egui::Rect::from_center_size(
+                        egui::pos2(x, center.y),
+                        Vec2::new(bar_width, bar_height),
+                    ),
+                    egui::CornerRadius::same(1),
+                    color,
+                );
+            }
+        }
+        PanelIcon::Play => {
+            let half_height = r.height() * 0.30;
+            let half_width = r.width() * 0.28;
+            let points = vec![
+                egui::pos2(center.x - half_width * 0.7, center.y - half_height),
+                egui::pos2(center.x + half_width, center.y),
+                egui::pos2(center.x - half_width * 0.7, center.y + half_height),
+            ];
+            painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+        }
+        PanelIcon::Close => {
+            let offset = r.width().min(r.height()) * 0.30;
+            painter.line_segment(
+                [
+                    center + Vec2::new(-offset, -offset),
+                    center + Vec2::new(offset, offset),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center + Vec2::new(-offset, offset),
+                    center + Vec2::new(offset, -offset),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
+pub(crate) fn panel_icon_button(
+    ui: &mut egui::Ui,
+    icon: PanelIcon,
+    tooltip: &str,
+    dark_mode: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let (base, hover, border) = panel_button_colors(dark_mode, false);
+    let accent = ui.visuals().hyperlink_color;
+    let highlighted = response.hovered() || response.has_focus();
+    let fill = if highlighted { hover } else { base };
+    let stroke = Stroke::new(1.0, if highlighted { accent } else { border });
+    let color = if highlighted {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(4), fill);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(4),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = rect.shrink(5.0);
+    paint_panel_icon(icon, &painter.with_clip_rect(icon_rect), icon_rect, color);
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
+    response.on_hover_text(tooltip)
+}
+
+pub(crate) fn panel_action_button(
+    ui: &mut egui::Ui,
+    icon: PanelIcon,
+    text: &str,
+    tooltip: &str,
+    danger: bool,
+    dark_mode: bool,
+) -> egui::Response {
+    let font = egui::FontId::proportional(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, ui.visuals().text_color());
+    let size = Vec2::new(galley.size().x + 30.0, 24.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let (base, hover, border) = panel_button_colors(dark_mode, danger);
+    let accent = ui.visuals().hyperlink_color;
+    let highlighted = response.hovered() || response.has_focus();
+    let fill = if highlighted { hover } else { base };
+    let stroke = Stroke::new(1.0, if highlighted { accent } else { border });
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(4), fill);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(4),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        Vec2::splat(12.0),
+    );
+    paint_panel_icon(
+        icon,
+        &painter.with_clip_rect(icon_rect),
+        icon_rect,
+        ui.visuals().text_color(),
+    );
+    painter.galley(
+        egui::pos2(rect.left() + 23.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        ui.visuals().text_color(),
+    );
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+    response.on_hover_text(tooltip)
+}
+
+fn panel_button_colors(dark_mode: bool, danger: bool) -> (Color32, Color32, Color32) {
+    let base = if danger {
+        if dark_mode {
+            Color32::from_rgb(58, 42, 45)
+        } else {
+            Color32::from_rgb(253, 238, 239)
+        }
+    } else if dark_mode {
+        Color32::from_rgb(48, 53, 62)
+    } else {
+        Color32::from_rgb(238, 241, 246)
+    };
+    let hover = if danger {
+        if dark_mode {
+            Color32::from_rgb(92, 48, 52)
+        } else {
+            Color32::from_rgb(250, 214, 217)
+        }
+    } else if dark_mode {
+        Color32::from_rgb(61, 68, 80)
+    } else {
+        Color32::from_rgb(226, 230, 238)
+    };
+    let border = if dark_mode {
+        Color32::from_rgb(75, 82, 94)
+    } else {
+        Color32::from_rgb(200, 205, 214)
+    };
+    (base, hover, border)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SettingsIcon {
+    Appearance,
+    Files,
+    Integrations,
+    QuickAccess,
+}
+
+pub(crate) fn settings_tab_button(
+    ui: &mut egui::Ui,
+    icon: SettingsIcon,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(145.0, 30.0), Sense::click());
+    let visuals = ui.visuals();
+    let accent = visuals.hyperlink_color;
+    let highlighted = response.hovered() || response.has_focus();
+
+    if selected {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34),
+        );
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 1.0, rect.top() + 5.0),
+                Vec2::new(2.5, rect.height() - 10.0),
+            ),
+            egui::CornerRadius::same(1),
+            accent,
+        );
+    } else if highlighted {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(6),
+            visuals.widgets.hovered.weak_bg_fill,
+        );
+    }
+
+    let color = if selected {
+        accent
+    } else {
+        visuals.text_color()
+    };
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 18.0, rect.center().y),
+        Vec2::splat(17.0),
+    );
+    let painter = ui.painter();
+    paint_settings_icon(icon, &painter.with_clip_rect(icon_rect), icon_rect, color);
+    painter.text(
+        egui::pos2(rect.left() + 33.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.5),
+        color,
+    );
+
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    response
+}
+
+pub(crate) fn settings_close_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(4),
+            ui.visuals().widgets.hovered.weak_bg_fill,
+        );
+    }
+    let icon_rect = rect.shrink(7.0);
+    paint_panel_icon(
+        PanelIcon::Close,
+        &ui.painter().with_clip_rect(icon_rect),
+        icon_rect,
+        ui.visuals().text_color(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Cerrar ajustes"));
+    response.on_hover_text("Cerrar ajustes (Esc)")
+}
+
+fn paint_settings_icon(
+    icon: SettingsIcon,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: Color32,
+) {
+    let stroke = Stroke::new(1.5, color);
+    let center = rect.center();
+    let r = rect.shrink(1.0);
+
+    match icon {
+        SettingsIcon::Appearance => {
+            let radius = r.width().min(r.height()) * 0.40;
+            painter.circle_stroke(center, radius, stroke);
+            let mut points = Vec::with_capacity(14);
+            for step in 0..=12 {
+                let angle =
+                    -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * step as f32 / 12.0;
+                points.push(center + Vec2::new(angle.cos(), angle.sin()) * (radius - 0.8));
+            }
+            painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+        }
+        SettingsIcon::Files => {
+            let page = egui::Rect::from_min_max(
+                egui::pos2(r.left() + 3.0, r.top() + 1.0),
+                egui::pos2(r.right() - 3.0, r.bottom() - 1.0),
+            );
+            painter.rect_stroke(
+                page,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            for offset in [4.5, 8.0] {
+                painter.line_segment(
+                    [
+                        egui::pos2(page.left() + 3.0, page.top() + offset),
+                        egui::pos2(page.right() - 3.0, page.top() + offset),
+                    ],
+                    Stroke::new(1.1, color),
+                );
+            }
+            painter.line_segment(
+                [
+                    egui::pos2(page.left() + 3.0, page.bottom() - 4.0),
+                    egui::pos2(page.center().x + 1.0, page.bottom() - 4.0),
+                ],
+                Stroke::new(1.1, color),
+            );
+        }
+        SettingsIcon::Integrations => {
+            let radius = r.width().min(r.height()) * 0.32;
+            painter.circle_stroke(center, radius, stroke);
+            painter.circle_stroke(center, radius * 0.38, stroke);
+            for tooth in 0..8 {
+                let angle = std::f32::consts::TAU * tooth as f32 / 8.0;
+                let inner = center + Vec2::new(angle.cos(), angle.sin()) * (radius + 0.3);
+                let outer = center + Vec2::new(angle.cos(), angle.sin()) * (radius + 2.3);
+                painter.line_segment([inner, outer], Stroke::new(1.4, color));
+            }
+        }
+        SettingsIcon::QuickAccess => {
+            let mut points = Vec::with_capacity(10);
+            for step in 0..10 {
+                let angle =
+                    -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * step as f32 / 10.0;
+                let radius = if step % 2 == 0 {
+                    r.width() * 0.44
+                } else {
+                    r.width() * 0.19
+                };
+                points.push(center + Vec2::new(angle.cos(), angle.sin()) * radius);
+            }
+            painter.add(egui::Shape::closed_line(points, stroke));
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LinkIcon {
     Home,

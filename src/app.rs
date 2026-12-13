@@ -2068,72 +2068,14 @@ impl HexplorerApp {
 
                 ui.horizontal(|ui| {
                     if self.defender_scanning {
-                        ui.label(RichText::new("● Analizando con Windows Defender…").weak());
+                        ui.label(RichText::new("• Analizando con Windows Defender…").weak());
                         ui.separator();
                     }
-                    if !self.transfer_active.is_empty() || !self.transfer_queue.is_empty() {
-                        let active = self.transfer_active.len();
-                        let queued = self.transfer_queue.len();
-                        let all_copy = self.transfer_active.iter().all(|operation| {
-                            operation
-                                .transfer
-                                .as_ref()
-                                .is_some_and(|info| info.mode == TransferMode::Copy)
-                        });
-                        let all_move = self.transfer_active.iter().all(|operation| {
-                            operation
-                                .transfer
-                                .as_ref()
-                                .is_some_and(|info| info.mode == TransferMode::Move)
-                        });
-                        let verb = if active == 0 {
-                            "Transferencias"
-                        } else if all_copy {
-                            "Copiando"
-                        } else if all_move {
-                            "Moviendo"
-                        } else {
-                            "Transfiriendo"
-                        };
-                        let summary = if queued > 0 {
-                            format!("{verb} {active} · {queued} en cola")
-                        } else {
-                            format!("{verb} {active}")
-                        };
-                        let response = ui
-                            .add(
-                                egui::Button::new(RichText::new(summary).strong().size(12.0))
-                                    .frame(false)
-                                    .small(),
-                            )
-                            .on_hover_text("Mostrar el panel de progreso");
-                        if response.clicked() {
-                            expand_transfer_panel = true;
-                        }
-                        let bytes_done: u64 = self
-                            .transfer_active
-                            .iter()
-                            .map(|operation| operation.bytes_done)
-                            .sum();
-                        let bytes_total: u64 = self
-                            .transfer_active
-                            .iter()
-                            .map(|operation| operation.bytes_total)
-                            .sum();
-                        if bytes_total > 0 {
-                            let fraction = bytes_done as f32 / bytes_total as f32;
-                            ui.add(egui::ProgressBar::new(fraction).desired_width(170.0).text(
-                                format!(
-                                    "{} / {}",
-                                    format_size(bytes_done.min(bytes_total)),
-                                    format_size(bytes_total)
-                                ),
-                            ));
-                        } else {
-                            ui.label(RichText::new("Preparando…").weak());
-                        }
-                    } else if let Some(operation) = &self.active_operation {
-                        ui.label(RichText::new("●").weak());
+                    if let Some(operation) = &self.active_operation
+                        && self.transfer_active.is_empty()
+                        && self.transfer_queue.is_empty()
+                    {
+                        ui.label(RichText::new("•").weak());
                         ui.label(RichText::new(&operation.title).strong());
                         if operation.total > 0 {
                             let fraction = operation.done as f32 / operation.total as f32;
@@ -2231,6 +2173,69 @@ impl HexplorerApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !self.transfer_active.is_empty() || !self.transfer_queue.is_empty() {
+                            let active = self.transfer_active.len();
+                            let queued = self.transfer_queue.len();
+                            let all_copy = self.transfer_active.iter().all(|operation| {
+                                operation
+                                    .transfer
+                                    .as_ref()
+                                    .is_some_and(|info| info.mode == TransferMode::Copy)
+                            });
+                            let all_move = self.transfer_active.iter().all(|operation| {
+                                operation
+                                    .transfer
+                                    .as_ref()
+                                    .is_some_and(|info| info.mode == TransferMode::Move)
+                            });
+                            let verb = if active == 0 {
+                                "Transferencias"
+                            } else if all_copy {
+                                "Copiando"
+                            } else if all_move {
+                                "Moviendo"
+                            } else {
+                                "Transfiriendo"
+                            };
+                            let summary = if queued > 0 {
+                                format!("{verb} {active} · {queued} en cola")
+                            } else {
+                                format!("{verb} {active}")
+                            };
+                            let bytes_done: u64 = self
+                                .transfer_active
+                                .iter()
+                                .map(|operation| operation.bytes_done)
+                                .sum();
+                            let bytes_total: u64 = self
+                                .transfer_active
+                                .iter()
+                                .map(|operation| operation.bytes_total)
+                                .sum();
+                            if bytes_total > 0 {
+                                let fraction = bytes_done as f32 / bytes_total as f32;
+                                ui.add(egui::ProgressBar::new(fraction).desired_width(150.0).text(
+                                    format!(
+                                        "{} / {}",
+                                        format_size(bytes_done.min(bytes_total)),
+                                        format_size(bytes_total)
+                                    ),
+                                ));
+                            } else {
+                                ui.label(RichText::new("Preparando…").weak());
+                            }
+                            let response = ui
+                                .add(
+                                    egui::Button::new(RichText::new(summary).strong().size(12.0))
+                                        .frame(false)
+                                        .small(),
+                                )
+                                .on_hover_text("Mostrar el panel de progreso");
+                            if response.clicked() {
+                                expand_transfer_panel = true;
+                            }
+                        }
+
                         if let Some(notice) = &self.notice {
                             if ui
                                 .add(
@@ -2250,15 +2255,16 @@ impl HexplorerApp {
                             } else {
                                 ui.visuals().weak_text_color()
                             };
-                            let width = ui.available_width();
+                            let width = ui.available_width().max(0.0);
                             ui.add_sized(
                                 Vec2::new(width, 18.0),
                                 egui::Label::new(RichText::new(&notice.text).color(color))
-                                    .truncate(),
+                                    .truncate()
+                                    .halign(Align::Center),
                             )
                             .on_hover_text(&notice.text);
                         } else {
-                            let width = ui.available_width();
+                            let width = ui.available_width().max(0.0);
                             ui.add_sized(
                                 Vec2::new(width, 18.0),
                                 egui::Label::new(
@@ -2266,7 +2272,8 @@ impl HexplorerApp {
                                         .monospace()
                                         .weak(),
                                 )
-                                .truncate(),
+                                .truncate()
+                                .halign(Align::Max),
                             )
                             .on_hover_text(tab.current_dir.display().to_string());
                         }

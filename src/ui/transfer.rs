@@ -7,6 +7,7 @@ use eframe::egui::{self, Align, Color32, Key, Layout, Margin, RichText, Sense, S
 
 use crate::app::HexplorerApp;
 use crate::fs_ops::TransferMode;
+use crate::ui::icons::{PanelIcon, panel_action_button, panel_icon_button};
 use crate::ui::theme::text_edit_bg;
 use crate::util::{count_elements, format_size};
 
@@ -64,9 +65,13 @@ impl HexplorerApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(title).strong());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_button(
+                            if panel_icon_button(
                                 ui,
-                                if details { "⌃" } else { "⌄" },
+                                if details {
+                                    PanelIcon::ChevronUp
+                                } else {
+                                    PanelIcon::ChevronDown
+                                },
                                 "Mostrar/ocultar detalles y gráfica",
                                 dark_mode,
                             )
@@ -74,8 +79,13 @@ impl HexplorerApp {
                             {
                                 details_clicked = true;
                             }
-                            if icon_button(ui, "—", "Minimizar a la barra inferior", dark_mode)
-                                .clicked()
+                            if panel_icon_button(
+                                ui,
+                                PanelIcon::Minimize,
+                                "Minimizar a la barra inferior",
+                                dark_mode,
+                            )
+                            .clicked()
                             {
                                 minimize_clicked = true;
                             }
@@ -89,6 +99,7 @@ impl HexplorerApp {
                         operation_card(
                             ui,
                             operation,
+                            active_count > 1,
                             details,
                             dark_mode,
                             &mut pause_toggles,
@@ -125,13 +136,23 @@ impl HexplorerApp {
                                     .truncate(),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if icon_button(ui, "✕", "Quitar de la cola", dark_mode)
-                                        .clicked()
+                                    if panel_icon_button(
+                                        ui,
+                                        PanelIcon::Close,
+                                        "Quitar de la cola",
+                                        dark_mode,
+                                    )
+                                    .clicked()
                                     {
                                         remove_actions.push(queued.id);
                                     }
-                                    if icon_button(ui, "▶", "Iniciar ahora en paralelo", dark_mode)
-                                        .clicked()
+                                    if panel_icon_button(
+                                        ui,
+                                        PanelIcon::Play,
+                                        "Iniciar ahora en paralelo",
+                                        dark_mode,
+                                    )
+                                    .clicked()
                                     {
                                         start_actions.push(queued.id);
                                     }
@@ -216,21 +237,30 @@ fn transfer_frame(dark_mode: bool) -> egui::Frame {
 fn operation_card(
     ui: &mut egui::Ui,
     operation: &crate::app::OperationState,
+    show_title: bool,
     details: bool,
     dark_mode: bool,
     pause_toggles: &mut Vec<u64>,
     cancel_actions: &mut Vec<u64>,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(&operation.title).size(12.0).strong());
-        if operation.pause.load(Ordering::Relaxed) {
-            ui.label(
-                RichText::new("Pausado")
-                    .size(10.0)
-                    .color(ui.visuals().hyperlink_color),
-            );
-        }
-    });
+    if show_title {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&operation.title).size(12.0).strong());
+            if operation.pause.load(Ordering::Relaxed) {
+                ui.label(
+                    RichText::new("Pausado")
+                        .size(10.0)
+                        .color(ui.visuals().hyperlink_color),
+                );
+            }
+        });
+    } else if operation.pause.load(Ordering::Relaxed) {
+        ui.label(
+            RichText::new("Pausado")
+                .size(10.0)
+                .color(ui.visuals().hyperlink_color),
+        );
+    }
 
     let current = operation
         .current_file
@@ -308,24 +338,18 @@ fn operation_card(
     let paused = operation.pause.load(Ordering::Relaxed);
     let cancelling = operation.cancel.load(Ordering::Relaxed);
     ui.horizontal(|ui| {
-        if action_button(
-            ui,
-            if paused { "▶ Reanudar" } else { "⏸ Pausar" },
-            if paused {
-                "Reanudar esta transferencia"
-            } else {
-                "Pausar esta transferencia"
-            },
-            false,
-            dark_mode,
-        )
-        .clicked()
-        {
+        let (icon, text, tooltip) = if paused {
+            (PanelIcon::Play, "Reanudar", "Reanudar esta transferencia")
+        } else {
+            (PanelIcon::Pause, "Pausar", "Pausar esta transferencia")
+        };
+        if panel_action_button(ui, icon, text, tooltip, false, dark_mode).clicked() {
             pause_toggles.push(operation.id);
         }
-        if action_button(
+        if panel_action_button(
             ui,
-            "✕ Cancelar",
+            PanelIcon::Close,
+            "Cancelar",
             "Cancelar esta transferencia",
             true,
             dark_mode,
@@ -338,93 +362,6 @@ fn operation_card(
             ui.label(RichText::new("Cancelando…").weak());
         }
     });
-}
-
-fn action_button(
-    ui: &mut egui::Ui,
-    text: &str,
-    tooltip: &str,
-    danger: bool,
-    dark_mode: bool,
-) -> egui::Response {
-    let base = if danger {
-        if dark_mode {
-            Color32::from_rgb(58, 42, 45)
-        } else {
-            Color32::from_rgb(253, 238, 239)
-        }
-    } else if dark_mode {
-        Color32::from_rgb(48, 53, 62)
-    } else {
-        Color32::from_rgb(238, 241, 246)
-    };
-    let hover = if danger {
-        if dark_mode {
-            Color32::from_rgb(92, 48, 52)
-        } else {
-            Color32::from_rgb(250, 214, 217)
-        }
-    } else if dark_mode {
-        Color32::from_rgb(61, 68, 80)
-    } else {
-        Color32::from_rgb(226, 230, 238)
-    };
-    let border = if dark_mode {
-        Color32::from_rgb(75, 82, 94)
-    } else {
-        Color32::from_rgb(200, 205, 214)
-    };
-    let accent = ui.visuals().hyperlink_color;
-
-    ui.scope(|ui| {
-        let widgets = &mut ui.style_mut().visuals.widgets;
-        widgets.inactive.weak_bg_fill = base;
-        widgets.inactive.bg_stroke = Stroke::new(1.0, border);
-        widgets.hovered.weak_bg_fill = hover;
-        widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
-        widgets.active.weak_bg_fill = hover;
-        ui.add(
-            egui::Button::new(RichText::new(text).size(11.0))
-                .corner_radius(4)
-                .min_size(Vec2::new(0.0, 24.0)),
-        )
-    })
-    .inner
-    .on_hover_text(tooltip)
-}
-
-fn icon_button(ui: &mut egui::Ui, icon: &str, tooltip: &str, dark_mode: bool) -> egui::Response {
-    let base = if dark_mode {
-        Color32::from_rgb(48, 53, 62)
-    } else {
-        Color32::from_rgb(238, 241, 246)
-    };
-    let hover = if dark_mode {
-        Color32::from_rgb(61, 68, 80)
-    } else {
-        Color32::from_rgb(226, 230, 238)
-    };
-    let border = if dark_mode {
-        Color32::from_rgb(75, 82, 94)
-    } else {
-        Color32::from_rgb(200, 205, 214)
-    };
-    let accent = ui.visuals().hyperlink_color;
-    ui.scope(|ui| {
-        let widgets = &mut ui.style_mut().visuals.widgets;
-        widgets.inactive.weak_bg_fill = base;
-        widgets.inactive.bg_stroke = Stroke::new(1.0, border);
-        widgets.hovered.weak_bg_fill = hover;
-        widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
-        widgets.active.weak_bg_fill = hover;
-        ui.add(
-            egui::Button::new(RichText::new(icon).size(13.0))
-                .corner_radius(4)
-                .min_size(Vec2::splat(24.0)),
-        )
-    })
-    .inner
-    .on_hover_text(tooltip)
 }
 
 fn paint_speed_graph(
