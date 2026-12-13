@@ -17,12 +17,13 @@ use crate::integrations::{
     self, AvailableIntegrations, DetectedIntegrations, IntegrationAction, IntegrationMessage,
 };
 use crate::native_clipboard;
+use crate::network;
 use crate::preview::{self, PreviewContent, PreviewData, PreviewMessage};
 use crate::search::{self, SearchMessage, SearchTask};
 use crate::state::clipboard::{ClipboardShortcut, FileClipboard, clipboard_shortcut_from_events};
 use crate::state::tab::{ContextAction, SearchState, Tab, TabAction};
 use crate::thumbnails::ThumbnailCache;
-use crate::ui::modals::{DefenderResultState, Dialog, PropertiesState};
+use crate::ui::modals::{DefenderResultState, Dialog, PropertiesState, SmbLoginState};
 use crate::ui::sidebar::{QuickLink, default_quick_links, favorites_from_config};
 use crate::ui::theme::{apply_theme, chrome_bg, content_bg, detect_system_dark, effective_dark};
 use crate::ui::toolbar::ToolbarAction;
@@ -83,6 +84,7 @@ pub struct HexplorerApp {
     pub(crate) available_integrations: AvailableIntegrations,
     pub(crate) defender_scanning: bool,
     pub(crate) defender_result: Option<DefenderResultState>,
+    pub(crate) smb_login: Option<SmbLoginState>,
 }
 
 impl HexplorerApp {
@@ -151,6 +153,7 @@ impl HexplorerApp {
             available_integrations,
             defender_scanning: false,
             defender_result: None,
+            smb_login: None,
         };
 
         let initial = initial_path.unwrap_or_else(initial_directory);
@@ -462,7 +465,7 @@ impl HexplorerApp {
     }
 
     pub(crate) fn go_up(&mut self) {
-        let Some(parent) = self.active().current_dir.parent().map(Path::to_path_buf) else {
+        let Some(parent) = network::parent_path(&self.active().current_dir) else {
             return;
         };
         self.navigate_active(parent);
@@ -554,28 +557,63 @@ impl HexplorerApp {
                     request_id,
                     result,
                 } => {
-                    let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+                    let mut auth_request = None;
+                    {
+                        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+                            continue;
+                        };
+                        if tab.pending_request != Some(request_id) {
+                            continue;
+                        }
+
+                        tab.pending_request = None;
+                        tab.loading = false;
+                        match result {
+                            Ok(entries) => {
+                                tab.error = None;
+                                tab.set_entries(entries);
+                                tab.select_pending();
+                            }
+                            Err(error) => {
+                                tab.entries.clear();
+                                tab.order.clear();
+                                tab.visible.clear();
+                                tab.selected.clear();
+                                tab.anchor = None;
+                                tab.error = Some(error.message);
+                                auth_request = error.auth;
+                            }
+                        }
+                    }
+
+                    if let Some(auth) = auth_request {
+                        self.open_smb_login(tab_id, auth);
+                    }
+                }
+                FsMessage::SmbConnectFinished {
+                    tab_id,
+                    target,
+                    result,
+                } => {
+                    let Some(mut state) = self.smb_login.take() else {
                         continue;
                     };
-                    if tab.pending_request != Some(request_id) {
+                    if state.tab_id != tab_id {
+                        self.smb_login = Some(state);
                         continue;
                     }
 
-                    tab.pending_request = None;
-                    tab.loading = false;
                     match result {
-                        Ok(entries) => {
-                            tab.error = None;
-                            tab.set_entries(entries);
-                            tab.select_pending();
+                        Ok(()) => {
+                            state.pending = false;
+                            if let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) {
+                                self.load_tab(index, target, false);
+                            }
                         }
                         Err(error) => {
-                            tab.entries.clear();
-                            tab.order.clear();
-                            tab.visible.clear();
-                            tab.selected.clear();
-                            tab.anchor = None;
-                            tab.error = Some(error);
+                            state.pending = false;
+                            state.error = Some(error);
+                            self.smb_login = Some(state);
                         }
                     }
                 }
@@ -1460,7 +1498,11 @@ impl HexplorerApp {
             .ctx
             .input(|input| clipboard_shortcut_from_events(&input.events, input.modifiers.shift));
 
-        if self.dialog.is_some() || self.settings_open || self.properties.is_some() {
+        if self.dialog.is_some()
+            || self.settings_open
+            || self.properties.is_some()
+            || self.smb_login.is_some()
+        {
             return;
         }
 
@@ -1702,6 +1744,36 @@ impl HexplorerApp {
 
     pub(crate) fn open_settings(&mut self) {
         self.settings_open = true;
+    }
+
+    pub(crate) fn open_network_dialog(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.dialog = Some(Dialog::ConnectNetwork {
+            input: r"\\".to_owned(),
+            save: true,
+            error: None,
+            focus: true,
+        });
+    }
+
+    pub(crate) fn open_smb_login(&mut self, tab_id: u64, auth: network::SmbAuthRequest) {
+        if self.smb_login.is_some() {
+            return;
+        }
+        self.smb_login = Some(SmbLoginState {
+            tab_id,
+            target: auth.target,
+            server: auth.server,
+            remote: auth.remote,
+            user: String::new(),
+            password: String::new(),
+            remember: true,
+            pending: false,
+            error: None,
+            focus: true,
+        });
     }
 
     pub(crate) fn show_status_bar(&mut self, ui: &mut egui::Ui) {
@@ -2233,6 +2305,7 @@ impl eframe::App for HexplorerApp {
         self.show_settings();
         self.show_properties();
         self.show_defender_result();
+        self.show_smb_login();
         self.maybe_start_native_drag(frame);
         self.sync_file_watcher();
     }

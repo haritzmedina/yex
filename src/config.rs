@@ -112,6 +112,8 @@ pub struct Config {
     pub view_mode: ViewMode,
     pub columns: ColumnSettings,
     pub integrations: IntegrationsConfig,
+    /// Enlaces de red guardados manualmente en la barra lateral.
+    pub network_links: Vec<PathBuf>,
 }
 
 impl Default for Config {
@@ -125,6 +127,7 @@ impl Default for Config {
             view_mode: ViewMode::Details,
             columns: ColumnSettings::default(),
             integrations: IntegrationsConfig::default(),
+            network_links: Vec::new(),
         }
     }
 }
@@ -290,6 +293,7 @@ mod tests {
                 vscode: IntegrationEntry::default(),
                 terminal: false,
             },
+            network_links: vec![PathBuf::from(r"\\servidor\recurso")],
         };
 
         let text = toml::to_string_pretty(&config).expect("serializar configuración");
@@ -310,5 +314,6 @@ mod tests {
             config.integrations.seven_zip.path
         );
         assert!(!loaded.integrations.terminal);
+        assert_eq!(loaded.network_links, config.network_links);
     }
 }

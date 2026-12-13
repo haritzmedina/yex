@@ -9,6 +9,7 @@ use eframe::egui::{
 
 use crate::app::{HexplorerApp, open_new_window};
 use crate::config::ViewMode;
+use crate::network;
 use crate::ui::icons::{ToolbarIcon, icon_button, settings_button};
 use crate::ui::theme::{chrome_bg, text_edit_bg};
 
@@ -134,7 +135,7 @@ impl HexplorerApp {
 
                     let can_back = tab.history_index > 0;
                     let can_forward = tab.history_index + 1 < tab.history.len();
-                    let can_up = tab.current_dir.parent().is_some();
+                    let can_up = network::parent_path(&tab.current_dir).is_some();
 
                     if icon_button(
                         ui,
@@ -511,6 +512,22 @@ fn tab_chip(
 fn breadcrumb_segments(path: &Path) -> Vec<(String, PathBuf)> {
     use std::path::Component;
 
+    if let Some(parts) = network::unc_parts(path) {
+        let mut segments: Vec<(String, PathBuf)> = Vec::with_capacity(parts.len());
+        let mut current = String::new();
+        for (index, part) in parts.iter().enumerate() {
+            if index == 0 {
+                current = format!(r"\\{part}");
+                segments.push((current.clone(), PathBuf::from(&current)));
+            } else {
+                current.push('\\');
+                current.push_str(part);
+                segments.push((part.clone(), PathBuf::from(&current)));
+            }
+        }
+        return segments;
+    }
+
     let mut segments: Vec<(String, PathBuf)> = Vec::new();
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -567,7 +584,16 @@ fn resolve_input_path(input: &str, current_dir: &Path) -> Option<PathBuf> {
     }
 
     let expanded = expand_environment_variables(trimmed);
-    let path = PathBuf::from(expanded);
+    let normalized = network::normalize_path_input(&expanded);
+    if normalized.is_empty() {
+        return None;
+    }
+
+    let path = PathBuf::from(&normalized);
+    if network::is_unc_path(&path) {
+        return Some(path);
+    }
+
     Some(if path.is_absolute() {
         path
     } else {
@@ -613,5 +639,31 @@ mod tests {
         assert_eq!(segments[0].1, PathBuf::from(r"C:\"));
         assert_eq!(segments[1].1, PathBuf::from(r"C:\Users"));
         assert_eq!(segments[2].1, PathBuf::from(r"C:\Users\Demo"));
+    }
+
+    #[test]
+    fn breadcrumbs_split_the_unc_server_and_share() {
+        let segments = breadcrumb_segments(Path::new(r"\\servidor\recurso\carpeta"));
+        let labels: Vec<&str> = segments.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, [r"\\servidor", "recurso", "carpeta"]);
+        assert_eq!(segments[0].1, PathBuf::from(r"\\servidor"));
+        assert_eq!(segments[1].1, PathBuf::from(r"\\servidor\recurso"));
+        assert_eq!(segments[2].1, PathBuf::from(r"\\servidor\recurso\carpeta"));
+    }
+
+    #[test]
+    fn address_input_normalizes_smb_urls_and_unc() {
+        assert_eq!(
+            resolve_input_path("smb://servidor/recurso", Path::new(r"C:\Users")),
+            Some(PathBuf::from(r"\\servidor\recurso"))
+        );
+        assert_eq!(
+            resolve_input_path(r"\\servidor", Path::new(r"C:\Users")),
+            Some(PathBuf::from(r"\\servidor"))
+        );
+        assert_eq!(
+            resolve_input_path("notas", Path::new(r"C:\Users")),
+            Some(PathBuf::from(r"C:\Users\notas"))
+        );
     }
 }

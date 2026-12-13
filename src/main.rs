@@ -2,11 +2,11 @@
 
 mod app;
 mod config;
-mod explorer_default;
 mod file_icons;
 mod fs_ops;
 mod integrations;
 mod native_clipboard;
+mod network;
 mod preview;
 mod search;
 mod shell;
@@ -50,7 +50,7 @@ fn main() -> eframe::Result {
     )
 }
 
-/// Interpreta una ruta o el formato de Explorer `/select,<ruta>`.
+/// Interpreta una ruta, una URL `smb://` o el formato de Explorer `/select,<ruta>`.
 fn launch_target_from_arg(argument: &str) -> Option<(PathBuf, Option<PathBuf>)> {
     let raw = argument.trim();
     if raw.is_empty() {
@@ -70,8 +70,13 @@ fn launch_target_from_arg(argument: &str) -> Option<(PathBuf, Option<PathBuf>)> 
         return None;
     }
 
-    let target = PathBuf::from(target);
-    let target = if target.is_absolute() {
+    let normalized = network::normalize_path_input(target);
+    if normalized.is_empty() {
+        return None;
+    }
+    let target = PathBuf::from(&normalized);
+    let is_unc = network::is_unc_path(&target);
+    let target = if is_unc || target.is_absolute() {
         target
     } else {
         std::env::current_dir().ok()?.join(target)
@@ -85,7 +90,11 @@ fn launch_target_from_arg(argument: &str) -> Option<(PathBuf, Option<PathBuf>)> 
         return None;
     }
 
-    target.is_dir().then_some((target, None))
+    if is_unc || target.is_dir() {
+        Some((target, None))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

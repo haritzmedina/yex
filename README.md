@@ -3,7 +3,7 @@
 Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 `eframe`/`egui`.
 
-## Estado actual: Fase 9 completada
+## Estado actual: Fase 10 completada
 
 ### Navegación
 
@@ -12,6 +12,20 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
   en un campo editable con la ruta completa seleccionada automáticamente.
 - `Ctrl+F` enfoca el filtro o la búsqueda y selecciona su contenido.
 - Barra de ruta editable con soporte de variables de entorno (`%USERPROFILE%`).
+- Rutas UNC (`\\servidor\recurso`) y URLs `smb://servidor/recurso`, normalizadas
+  automáticamente. Las raíces de servidor (`\\servidor`) enumeran sus recursos
+  compartidos en segundo plano con `NetShareEnum` y ocultan los recursos
+  administrativos terminados en `$` salvo que se muestren los elementos ocultos.
+- Breadcrumbs específicos para UNC (`\\servidor` → recurso → subcarpetas);
+  **Subir** y `Alt+Arriba` desde un recurso vuelven a la lista de recursos del
+  servidor. Las rutas UNC no se registran en `notify` y las miniaturas de red se
+  cargan con menos concurrencia.
+- Sección **RED** en la barra lateral, con **+ Conectar** para rutas UNC o
+  `smb://`, enlaces guardados en `%APPDATA%\hexplorer\config.toml` y menú
+  contextual para abrirlos o eliminarlos.
+- Si Windows devuelve un error de acceso o inicio de sesión (5, 86, 1326 o 1909),
+  se muestra un diálogo SMB con usuario, contraseña y opción de recordar las
+  credenciales en Windows (`WNetAddConnection2W`).
 - *Type-ahead*: escribe una letra o prefijo para seleccionar el primer elemento
   correspondiente; repetir la misma letra salta al siguiente.
 - Filtro rápido y búsqueda recursiva en subcarpetas, con comodines `*` y `?`
@@ -178,17 +192,19 @@ cargo run
 cargo run -- "E:\ruta\inicial"
 ```
 
-También acepta archivos y el formato de Explorer, abriendo la carpeta padre con
-el elemento seleccionado:
+También acepta archivos, rutas UNC, URLs `smb://` y el formato de Explorer,
+abriendo la carpeta padre con el elemento seleccionado:
 
 ```powershell
 hexplorer.exe "C:\ruta\archivo.txt"
 hexplorer.exe /select,"C:\ruta\archivo.txt"
+hexplorer.exe "\\servidor\recurso"
+hexplorer.exe "smb://servidor/recurso"
 ```
 
-En **Ajustes** se puede establecer hexplorer como explorador de carpetas del
-usuario actual o restaurar el Explorador de Windows; el cambio solo afecta a
-`HKCU` y es reversible.
+El instalador registra **Abrir en hexplorer** en el menú contextual de carpetas
+y del fondo de una carpeta, solo para el usuario actual (`HKCU`). No cambia la
+asociación predeterminada del Explorador de Windows.
 
 ## Compilar y verificar
 
@@ -235,8 +251,12 @@ También acepta un acceso directo opcional en el Escritorio y modo silencioso:
 
 El script copia el ejecutable a `%LOCALAPPDATA%\Programs\hexplorer\hexplorer.exe`
 y crea `%APPDATA%\Microsoft\Windows\Start Menu\Programs\hexplorer.lnk` con el
-atajo global **Ctrl + Alt + H**. Windows registra ese atajo desde el acceso
-directo del Menú Inicio, sin dejar ningún proceso en segundo plano.
+atajo global **Ctrl + Alt + H**. También registra las entradas de menú
+contextual **Abrir en hexplorer** para carpetas y para el fondo de una carpeta
+en `HKCU\Software\Classes\Directory\shell\` y
+`HKCU\Software\Classes\Directory\Background\shell\`. Windows registra el atajo
+desde el acceso directo del Menú Inicio, sin dejar ningún proceso en segundo
+plano.
 
 Para desinstalar:
 
@@ -244,8 +264,9 @@ Para desinstalar:
 powershell -ExecutionPolicy Bypass -File .\installer\uninstall.ps1
 ```
 
-Cierra `hexplorer.exe`, elimina los accesos directos y la carpeta de instalación.
-La configuración de `%APPDATA%\hexplorer` se conserva por si vuelves a instalarlo.
+Cierra `hexplorer.exe`, elimina los accesos directos, las entradas del menú
+contextual y la carpeta de instalación. La configuración de
+`%APPDATA%\hexplorer` se conserva por si vuelves a instalarlo.
 
 ### Instalador con Inno Setup
 
@@ -264,8 +285,9 @@ iscc .\installer\hexplorer.iss
 ```
 
 El instalador resultante queda en `dist\hexplorer-setup.exe`. No requiere
-permisos de administrador y el desinstalador elimina la carpeta de instalación y
-los accesos directos, conservando la configuración.
+permisos de administrador y el desinstalador elimina la carpeta de instalación,
+los accesos directos y las entradas del menú contextual, conservando la
+configuración.
 
 > El atajo **Ctrl + Alt + H** forma parte del acceso directo del Menú Inicio. Si
 > otro programa ya usa esa combinación, Windows puede no registrarlo; en ese caso
@@ -280,7 +302,7 @@ los accesos directos, conservando la configuración.
 - `src/ui/icons.rs`: iconos vectoriales.
 - `src/ui/theme.rs`: temas, colores y estilos.
 - `src/ui/toolbar.rs`: barra superior, pestañas y navegación.
-- `src/ui/sidebar.rs`: accesos rápidos, fijados y unidades.
+- `src/ui/sidebar.rs`: accesos rápidos, fijados, unidades y red.
 - `src/ui/views.rs`: vistas Detalles/Lista/Iconos, drag & drop y menús.
 - `src/ui/modals.rs`: Ajustes, diálogos y Propiedades.
 - `src/util.rs`: utilidades compartidas de rutas, volúmenes y formato.
@@ -288,7 +310,7 @@ los accesos directos, conservando la configuración.
 - `src/watcher.rs`: observador `notify` con debounce.
 - `src/native_clipboard.rs`: integración `CF_HDROP` con Windows.
 - `src/file_icons.rs`: iconos nativos de Windows con caché por extensión/ruta.
-- `src/explorer_default.rs`: asociación reversible de carpetas en `HKCU`.
+- `src/network.rs`: rutas UNC, enumeración de recursos y autenticación SMB.
 - `src/shell.rs`: diálogo nativo de propiedades de Windows (`ShellExecuteExW`).
 - `build.rs`: icono y metadatos del ejecutable con `winresource`.
 - `.cargo/config.toml`: enlace estático del runtime de C en Windows.

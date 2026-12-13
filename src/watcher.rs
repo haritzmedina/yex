@@ -9,6 +9,7 @@ use notify_debouncer_mini::{
     notify::{RecommendedWatcher, RecursiveMode},
 };
 
+use crate::network;
 use crate::util::{path_is_within, same_path};
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -40,7 +41,10 @@ impl FileWatcher {
     pub fn update_paths(&mut self, desired: &[PathBuf]) {
         let mut wanted: Vec<PathBuf> = Vec::with_capacity(desired.len());
         for path in desired {
-            if !path.is_dir() || wanted.iter().any(|existing| same_path(existing, path)) {
+            if network::is_unc_path(path)
+                || !path.is_dir()
+                || wanted.iter().any(|existing| same_path(existing, path))
+            {
                 continue;
             }
             wanted.push(path.clone());

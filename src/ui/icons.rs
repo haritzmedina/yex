@@ -218,6 +218,7 @@ pub(crate) enum LinkIcon {
     Videos,
     Favorite,
     Drive,
+    Network,
 }
 
 pub(crate) fn paint_link_icon(
@@ -408,6 +409,24 @@ pub(crate) fn paint_link_icon(
                 [
                     egui::pos2(body.left() + 2.5, body.center().y),
                     egui::pos2(body.right() - 6.0, body.center().y),
+                ],
+                Stroke::new(1.0, color),
+            );
+        }
+        LinkIcon::Network => {
+            let radius = r.width() * 0.42;
+            painter.circle_stroke(center, radius, Stroke::new(1.2, color));
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - radius, center.y),
+                    egui::pos2(center.x + radius, center.y),
+                ],
+                Stroke::new(1.0, color),
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x, center.y - radius),
+                    egui::pos2(center.x, center.y + radius),
                 ],
                 Stroke::new(1.0, color),
             );

@@ -8,8 +8,8 @@ use eframe::egui::{self, Align, Key, Layout, RichText, TextStyle, Vec2};
 
 use crate::app::HexplorerApp;
 use crate::config::{ThemeMode, ViewMode};
-use crate::explorer_default::{self, ExplorerDefaultStatus};
 use crate::fs_ops::{self, PropertiesData};
+use crate::network;
 use crate::ui::theme::{apply_theme, detect_system_dark, effective_dark, text_edit_bg};
 use crate::util::{
     count_elements, count_noun, format_full_datetime, format_size, path_kind_label, same_path,
@@ -27,6 +27,19 @@ pub(crate) struct PropertiesState {
 pub(crate) struct DefenderResultState {
     pub(crate) path: PathBuf,
     pub(crate) result: Result<String, String>,
+}
+
+pub(crate) struct SmbLoginState {
+    pub(crate) tab_id: u64,
+    pub(crate) target: PathBuf,
+    pub(crate) server: String,
+    pub(crate) remote: String,
+    pub(crate) user: String,
+    pub(crate) password: String,
+    pub(crate) remember: bool,
+    pub(crate) pending: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) focus: bool,
 }
 
 pub(crate) enum Dialog {
@@ -48,6 +61,12 @@ pub(crate) enum Dialog {
         error: Option<String>,
         focus: bool,
     },
+    ConnectNetwork {
+        input: String,
+        save: bool,
+        error: Option<String>,
+        focus: bool,
+    },
     ConfirmDelete {
         paths: Vec<PathBuf>,
     },
@@ -57,6 +76,7 @@ pub(crate) enum DialogSubmit {
     Rename { path: PathBuf, new_name: String },
     NewFolder { parent: PathBuf, name: String },
     NewNotepadFile { parent: PathBuf, name: String },
+    ConnectNetwork { path: PathBuf, save: bool },
     ConfirmDelete { paths: Vec<PathBuf> },
 }
 
@@ -292,6 +312,71 @@ impl HexplorerApp {
                             }
                         }
                     }
+                    Dialog::ConnectNetwork {
+                        input,
+                        save,
+                        error,
+                        focus,
+                    } => {
+                        ui.heading("Conectar con la red");
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                r"Introduce una ruta UNC o una URL smb://, por ejemplo \\servidor\recurso.",
+                            )
+                            .weak(),
+                        );
+                        ui.add_space(8.0);
+
+                        let response = ui.add(
+                            egui::TextEdit::singleline(input)
+                                .id_salt("hexplorer_network_input")
+                                .desired_width(f32::INFINITY)
+                                .hint_text(r"\\servidor\recurso")
+                                .background_color(edit_background),
+                        );
+                        if *focus {
+                            response.request_focus();
+                            *focus = false;
+                        }
+                        if let Some(error) = error {
+                            ui.add_space(4.0);
+                            let color = ui.visuals().error_fg_color;
+                            ui.label(RichText::new(error.as_str()).color(color));
+                        }
+
+                        ui.add_space(6.0);
+                        ui.checkbox(save, "Guardar en la barra lateral");
+
+                        let enter = ui.input(|input| input.key_pressed(Key::Enter));
+                        let mut do_submit = false;
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Conectar").clicked() {
+                                do_submit = true;
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                cancel = true;
+                            }
+                        });
+
+                        if enter || do_submit {
+                            let normalized = network::normalize_path_input(input);
+                            let path = PathBuf::from(&normalized);
+                            if normalized.is_empty() || !network::is_unc_path(&path) {
+                                *error = Some(
+                                    r"Introduce una ruta de red válida, por ejemplo \\servidor\recurso o smb://servidor/recurso."
+                                        .to_owned(),
+                                );
+                                response.request_focus();
+                            } else {
+                                submit = Some(DialogSubmit::ConnectNetwork {
+                                    path,
+                                    save: *save,
+                                });
+                            }
+                        }
+                    }
                     Dialog::ConfirmDelete { paths } => {
                         let error_color = ui.visuals().error_fg_color;
                         ui.heading("Eliminar permanentemente");
@@ -363,6 +448,19 @@ impl HexplorerApp {
             DialogSubmit::NewNotepadFile { parent, name } => {
                 self.execute_create_file(parent, name);
             }
+            DialogSubmit::ConnectNetwork { path, save } => {
+                if save
+                    && !self
+                        .config
+                        .network_links
+                        .iter()
+                        .any(|candidate| same_path(candidate, &path))
+                {
+                    self.config.network_links.push(path.clone());
+                    self.config.save_async();
+                }
+                self.navigate_active(path);
+            }
             DialogSubmit::ConfirmDelete { paths } => {
                 self.execute_permanent_delete(paths);
             }
@@ -390,8 +488,6 @@ impl HexplorerApp {
         let mut vscode_path = integrations.vscode.path.display().to_string();
         let mut detect_integrations = false;
         let mut import_pins = false;
-        let mut explorer_action: Option<bool> = None;
-        let explorer_status = explorer_default::status();
         let current_dir = self.active().current_dir.clone();
         let pinned_before = self.config.favorites.clone();
         let mut pin_current = false;
@@ -462,53 +558,6 @@ impl HexplorerApp {
                 ui.checkbox(&mut columns.modified, "Fecha de modificación");
                 ui.checkbox(&mut columns.created, "Fecha de creación");
                 ui.checkbox(&mut columns.kind, "Tipo");
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Explorador de carpetas predeterminado").strong());
-                match explorer_status {
-                    ExplorerDefaultStatus::Hexplorer => {
-                        ui.label(
-                            RichText::new("hexplorer está registrado para abrir carpetas.")
-                                .color(ui.visuals().hyperlink_color),
-                        );
-                    }
-                    ExplorerDefaultStatus::Other => {
-                        ui.label(
-                            RichText::new(
-                                "Hay otra asociación de usuario para abrir carpetas. \
-                                 Puedes sustituirla por hexplorer.",
-                            )
-                            .weak(),
-                        );
-                    }
-                    ExplorerDefaultStatus::Missing => {
-                        ui.label(
-                            RichText::new("Ahora mismo se usa el Explorador de Windows.").weak(),
-                        );
-                    }
-                }
-                ui.label(
-                    RichText::new(
-                        "Solo afecta al usuario actual (HKCU) y es reversible con este botón. \
-                         No requiere permisos de administrador.",
-                    )
-                    .weak()
-                    .size(10.5),
-                );
-                let (button_text, enable_default_explorer) =
-                    if explorer_status == ExplorerDefaultStatus::Hexplorer {
-                        ("Restaurar Explorador de Windows", false)
-                    } else {
-                        (
-                            "Establecer como explorador de carpetas predeterminado",
-                            true,
-                        )
-                    };
-                if ui.button(button_text).clicked() {
-                    explorer_action = Some(enable_default_explorer);
-                }
 
                 ui.add_space(10.0);
                 ui.separator();
@@ -741,25 +790,6 @@ impl HexplorerApp {
 
         if detect_integrations {
             self.start_integration_detection(true);
-        }
-
-        if let Some(enable) = explorer_action {
-            let result = if enable {
-                explorer_default::enable()
-            } else {
-                explorer_default::restore()
-            };
-            match result {
-                Ok(()) => self.set_notice(
-                    if enable {
-                        "hexplorer establecido como explorador de carpetas. Puedes restaurarlo desde Ajustes."
-                    } else {
-                        "Explorador de Windows restaurado para abrir carpetas."
-                    },
-                    false,
-                ),
-                Err(error) => self.set_error(error),
-            }
         }
 
         if let Some(path) = remove_pin
@@ -1038,6 +1068,126 @@ impl HexplorerApp {
         }
         if close {
             self.defender_result = None;
+        }
+    }
+
+    pub(crate) fn show_smb_login(&mut self) {
+        let Some(mut state) = self.smb_login.take() else {
+            return;
+        };
+
+        let mut submit = false;
+        let mut cancel = false;
+        let edit_background = text_edit_bg(self.dark_mode);
+
+        let modal =
+            egui::Modal::new(egui::Id::unique("hexplorer_smb_login")).show(&self.ctx, |ui| {
+                ui.set_width(470.0);
+                ui.heading("Conectar a la red");
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "El servidor «{}» ha pedido credenciales.",
+                        state.server
+                    ))
+                    .weak(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(state.target.display().to_string())
+                            .monospace()
+                            .size(10.5)
+                            .weak(),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(state.target.display().to_string());
+                ui.add_space(8.0);
+
+                ui.label(RichText::new("Usuario").strong());
+                let user_response = ui.add(
+                    egui::TextEdit::singleline(&mut state.user)
+                        .id_salt("hexplorer_smb_user")
+                        .desired_width(f32::INFINITY)
+                        .hint_text(r"usuario o DOMINIO\usuario")
+                        .background_color(edit_background),
+                );
+                if state.focus {
+                    user_response.request_focus();
+                    state.focus = false;
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Contraseña").strong());
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.password)
+                        .id_salt("hexplorer_smb_password")
+                        .desired_width(f32::INFINITY)
+                        .password(true)
+                        .background_color(edit_background),
+                );
+
+                ui.add_space(6.0);
+                ui.checkbox(&mut state.remember, "Recordar credenciales en Windows");
+
+                if state.pending {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Conectando con el servidor…").weak());
+                    });
+                }
+                if let Some(error) = &state.error {
+                    ui.add_space(4.0);
+                    let color = ui.visuals().error_fg_color;
+                    ui.add(egui::Label::new(RichText::new(error).color(color)).wrap());
+                }
+
+                let enter = ui.input(|input| input.key_pressed(Key::Enter));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!state.pending, egui::Button::new("Conectar"))
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                    if ui
+                        .add_enabled(!state.pending, egui::Button::new("Cancelar"))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+
+                if enter && !state.pending {
+                    submit = true;
+                }
+            });
+
+        if modal.should_close() && !state.pending {
+            cancel = true;
+        }
+
+        if submit && !state.pending {
+            state.pending = true;
+            state.error = None;
+            fs_ops::spawn_smb_connect(
+                self.ctx.clone(),
+                self.fs_tx.clone(),
+                fs_ops::SmbConnectRequest {
+                    tab_id: state.tab_id,
+                    target: state.target.clone(),
+                    remote: state.remote.clone(),
+                    user: state.user.clone(),
+                    password: state.password.clone(),
+                    remember: state.remember,
+                },
+            );
+        }
+
+        if !cancel {
+            self.smb_login = Some(state);
         }
     }
 }

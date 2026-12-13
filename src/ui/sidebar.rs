@@ -6,6 +6,7 @@ use eframe::egui::{self, Align, Align2, FontId, Layout, Margin, RichText, Sense,
 
 use crate::app::HexplorerApp;
 use crate::config::Config;
+use crate::network;
 use crate::state::tab::ContextAction;
 use crate::ui::icons::{LinkIcon, paint_link_icon};
 use crate::ui::theme::chrome_bg;
@@ -212,6 +213,9 @@ impl HexplorerApp {
         let mut navigate_to: Option<PathBuf> = None;
         let mut refresh_drives = false;
         let mut sidebar_action: Option<ContextAction> = None;
+        let mut open_network_dialog = false;
+        let mut remove_network_link: Option<PathBuf> = None;
+        let network_links = self.config.network_links.clone();
         let current_dir = self.active().current_dir.clone();
         let pinned_keys = self.pinned_path_keys();
         let integrations = self.available_integrations.clone();
@@ -364,11 +368,77 @@ impl HexplorerApp {
                         }
 
                         ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("RED").size(11.0).weak());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("+ Conectar").size(11.0))
+                                            .frame(false)
+                                            .small(),
+                                    )
+                                    .on_hover_text("Conectar con una carpeta de red")
+                                    .clicked()
+                                {
+                                    open_network_dialog = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+
+                        if network_links.is_empty() {
+                            ui.label(RichText::new("Sin conexiones guardadas.").weak().size(10.5));
+                        } else {
+                            for path in &network_links {
+                                let label = network::network_link_label(path);
+                                let response = sidebar_row(
+                                    ui,
+                                    LinkIcon::Network,
+                                    &label,
+                                    same_path(path, &current_dir),
+                                )
+                                .on_hover_text(path.display().to_string());
+                                if response.clicked() {
+                                    navigate_to = Some(path.clone());
+                                }
+                                response.context_menu(|ui| {
+                                    if ui.button("Abrir").clicked() {
+                                        navigate_to = Some(path.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("Abrir en nueva pestaña").clicked() {
+                                        sidebar_action =
+                                            Some(ContextAction::OpenNewTab { path: path.clone() });
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Eliminar de la barra lateral").clicked() {
+                                        remove_network_link = Some(path.clone());
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        }
+
+                        ui.add_space(8.0);
                     });
             });
 
         if refresh_drives {
             self.request_drives();
+        }
+        if open_network_dialog {
+            self.open_network_dialog();
+        }
+        if let Some(path) = remove_network_link {
+            self.config
+                .network_links
+                .retain(|candidate| !same_path(candidate, &path));
+            self.config.save_async();
+            self.set_notice("Enlace de red eliminado de la barra lateral.", false);
         }
         if let Some(path) = navigate_to {
             self.navigate_active(path);

@@ -66,8 +66,31 @@ function New-HexplorerShortcut {
 
 New-Item -ItemType Directory -Path $StartMenuDir -Force | Out-Null
 New-HexplorerShortcut -Path $StartMenuLink -ShortcutHotkey $Hotkey
+
+function Set-HexplorerContextMenu {
+    param(
+        [Parameter(Mandatory = $true)][string]$Key,
+        [Parameter(Mandatory = $true)][string]$Command
+    )
+
+    New-Item -Path $Key -Force | Out-Null
+    Set-ItemProperty -Path $Key -Name '(default)' -Value 'Abrir en hexplorer'
+    Set-ItemProperty -Path $Key -Name 'Icon' -Value "$TargetExe,0"
+    New-Item -Path "$Key\command" -Force | Out-Null
+    Set-ItemProperty -Path "$Key\command" -Name '(default)' -Value $Command
+}
+
+$Classes = 'HKCU:\Software\Classes'
+Set-HexplorerContextMenu `
+    -Key "$Classes\Directory\shell\OpenInHexplorer" `
+    -Command "`"$TargetExe`" `"%1`""
+Set-HexplorerContextMenu `
+    -Key "$Classes\Directory\Background\shell\OpenInHexplorer" `
+    -Command "`"$TargetExe`" `"%V`""
+
 Write-Host "Instalado en: $TargetExe"
 Write-Host "Acceso directo en el Menú Inicio: $StartMenuLink"
+Write-Host "Menú contextual: Abrir en hexplorer (carpetas y fondo de carpeta)"
 Write-Host "Atajo global: Ctrl+Alt+H (sin procesos en segundo plano)"
 
 if ($Desktop) {

@@ -3,7 +3,7 @@
 ;   iscc.exe installer\hexplorer.iss
 
 #define MyAppName "hexplorer"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "hexplorer"
 #define MyAppExeName "hexplorer.exe"
 #define MyAppId "{{6E2E0F5A-7B2C-4A91-9D3B-2F6A1C8E4B77}"
@@ -28,8 +28,8 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion=0.2.0.0
-VersionInfoProductVersion=0.2.0.0
+VersionInfoVersion=0.3.0.0
+VersionInfoProductVersion=0.3.0.0
 VersionInfoDescription=Instalador de hexplorer
 VersionInfoCompany=hexplorer
 
@@ -45,6 +45,14 @@ Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignorevers
 [Icons]
 Name: "{userprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Comment: "Explorador de archivos hexplorer"
 Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "Explorador de archivos hexplorer"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInHexplorer"; ValueType: string; ValueName: ""; ValueData: "Abrir en hexplorer"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInHexplorer"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInHexplorer\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInHexplorer"; ValueType: string; ValueName: ""; ValueData: "Abrir en hexplorer"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInHexplorer"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInHexplorer\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%V"""
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,hexplorer}"; Flags: nowait postinstall skipifsilent

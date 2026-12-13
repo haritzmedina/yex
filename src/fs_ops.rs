@@ -15,6 +15,7 @@ use eframe::egui;
 use sysinfo::Disks;
 use walkdir::WalkDir;
 
+use crate::network::{self, SmbAuthRequest};
 use crate::util::same_path;
 
 #[cfg(windows)]
@@ -137,13 +138,21 @@ pub struct PropertiesData {
     pub disk: Option<DiskUsage>,
 }
 
+/// Error al leer un directorio. Incluye la petición de credenciales SMB cuando
+/// Windows devuelve un código de acceso o inicio de sesión.
+#[derive(Clone, Debug)]
+pub struct DirectoryError {
+    pub message: String,
+    pub auth: Option<SmbAuthRequest>,
+}
+
 /// Eventos que llegan al hilo principal desde los trabajadores.
 #[derive(Debug)]
 pub enum FsMessage {
     DirectoryLoaded {
         tab_id: u64,
         request_id: u64,
-        result: Result<Vec<EntryInfo>, String>,
+        result: Result<Vec<EntryInfo>, DirectoryError>,
     },
     DrivesLoaded {
         drives: Vec<DriveInfo>,
@@ -157,6 +166,11 @@ pub enum FsMessage {
     },
     OpenFinished {
         error: Option<String>,
+    },
+    SmbConnectFinished {
+        tab_id: u64,
+        target: PathBuf,
+        result: Result<(), String>,
     },
     FileCreated {
         path: PathBuf,
@@ -226,6 +240,35 @@ pub fn spawn_load_dir(
         let _ = tx.send(FsMessage::DirectoryLoaded {
             tab_id,
             request_id,
+            result,
+        });
+        ctx.request_repaint();
+    });
+}
+
+/// Datos de una conexión SMB que se ejecuta en segundo plano.
+pub struct SmbConnectRequest {
+    pub tab_id: u64,
+    pub target: PathBuf,
+    pub remote: String,
+    pub user: String,
+    pub password: String,
+    pub remember: bool,
+}
+
+/// Crea una sesión SMB en segundo plano y avisa al hilo principal al terminar.
+pub fn spawn_smb_connect(ctx: egui::Context, tx: Sender<FsMessage>, request: SmbConnectRequest) {
+    thread::spawn(move || {
+        let result = network::connect_share(
+            &request.remote,
+            &request.user,
+            &request.password,
+            request.remember,
+        )
+        .map_err(|failure| failure.message);
+        let _ = tx.send(FsMessage::SmbConnectFinished {
+            tab_id: request.tab_id,
+            target: request.target,
             result,
         });
         ctx.request_repaint();
@@ -1268,9 +1311,15 @@ fn push_error(errors: &mut Vec<String>, message: String) {
     }
 }
 
-fn read_directory(path: &Path, visibility: VisibilityOptions) -> Result<Vec<EntryInfo>, String> {
-    let read_dir = fs::read_dir(path)
-        .map_err(|err| format_error("No se pudo abrir la carpeta", path, &err))?;
+fn read_directory(
+    path: &Path,
+    visibility: VisibilityOptions,
+) -> Result<Vec<EntryInfo>, DirectoryError> {
+    if network::is_unc_server_root(path) {
+        return read_server_shares(path, visibility);
+    }
+
+    let read_dir = fs::read_dir(path).map_err(|err| directory_error(path, &err))?;
 
     let mut entries = Vec::new();
 
@@ -1315,6 +1364,69 @@ fn read_directory(path: &Path, visibility: VisibilityOptions) -> Result<Vec<Entr
     }
 
     Ok(entries)
+}
+
+fn directory_error(path: &Path, err: &io::Error) -> DirectoryError {
+    let auth = err
+        .raw_os_error()
+        .map(|status| status as u32)
+        .filter(|status| network::is_auth_status(*status))
+        .and_then(|_| network::auth_request(path));
+
+    DirectoryError {
+        message: format_error("No se pudo abrir la carpeta", path, err),
+        auth,
+    }
+}
+
+/// Convierte los recursos compartidos de `\\servidor` en entradas de carpeta.
+fn read_server_shares(
+    path: &Path,
+    visibility: VisibilityOptions,
+) -> Result<Vec<EntryInfo>, DirectoryError> {
+    let Some(server) = network::unc_server(path) else {
+        return Err(DirectoryError {
+            message: format!(
+                "No se pudo interpretar la ruta de red «{}».",
+                path.display()
+            ),
+            auth: None,
+        });
+    };
+
+    let shares = network::list_shares(&server).map_err(|failure| DirectoryError {
+        message: failure.message,
+        auth: failure
+            .status
+            .filter(|status| network::is_auth_status(*status))
+            .and_then(|_| network::auth_request(path)),
+    })?;
+
+    let entries = shares
+        .into_iter()
+        .filter(|share| share_visible(&share.name, visibility))
+        .map(|share| {
+            let name_lower = share.name.to_lowercase();
+            EntryInfo {
+                path: PathBuf::from(format!(r"\\{}\{}", server, share.name)),
+                name: share.name,
+                name_lower,
+                is_dir: true,
+                size: 0,
+                created: None,
+                modified: None,
+                relative_location: None,
+            }
+        })
+        .collect();
+
+    Ok(entries)
+}
+
+/// Los recursos administrativos terminados en `$` se ocultan salvo que el
+/// usuario haya activado la visualización de elementos ocultos o del sistema.
+fn share_visible(name: &str, visibility: VisibilityOptions) -> bool {
+    visibility.show_hidden || visibility.show_system || !name.ends_with('$')
 }
 
 /// Comprueba los atributos de Windows para decidir si una entrada debe mostrarse.
@@ -1454,6 +1566,40 @@ mod tests {
         assert_eq!(data.folders, 1);
 
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn admin_shares_are_hidden_unless_visibility_is_enabled() {
+        let hidden = VisibilityOptions::default();
+        assert!(share_visible("Shared", hidden));
+        assert!(!share_visible("C$", hidden));
+        assert!(share_visible(
+            "C$",
+            VisibilityOptions {
+                show_hidden: true,
+                show_system: false,
+            }
+        ));
+        assert!(share_visible(
+            "C$",
+            VisibilityOptions {
+                show_hidden: false,
+                show_system: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn unc_access_errors_request_smb_credentials() {
+        let path = Path::new(r"\\servidor\recurso\carpeta");
+        let denied = io::Error::from_raw_os_error(5);
+        let error = directory_error(path, &denied);
+        let auth = error.auth.expect("debe pedir credenciales");
+        assert_eq!(auth.server, "servidor");
+        assert_eq!(auth.remote, r"\\servidor\recurso");
+
+        let missing = io::Error::from_raw_os_error(53);
+        assert!(directory_error(path, &missing).auth.is_none());
     }
 
     #[test]

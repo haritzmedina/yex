@@ -13,11 +13,14 @@ use std::thread;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
 use crate::file_icons::FileIconCache;
+use crate::network;
 
 pub const MAX_THUMBNAILS: usize = 200;
 
 const MAX_IN_FLIGHT: usize = 4;
+const MAX_IN_FLIGHT_UNC: usize = 1;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FILE_BYTES_UNC: u64 = 8 * 1024 * 1024;
 const THUMBNAIL_MAX_DIMENSION: u32 = 160;
 
 #[derive(Debug)]
@@ -73,7 +76,12 @@ impl ThumbnailCache {
         if self.entries.contains_key(path) || self.pending.contains(path) {
             return;
         }
-        if self.pending.len() >= MAX_IN_FLIGHT {
+        let max_in_flight = if network::is_unc_path(path) {
+            MAX_IN_FLIGHT_UNC
+        } else {
+            MAX_IN_FLIGHT
+        };
+        if self.pending.len() >= max_in_flight {
             return;
         }
 
@@ -175,7 +183,12 @@ pub fn is_thumbnailable(name: &str) -> bool {
 fn load_thumbnail(path: &Path) -> Result<ThumbnailData, String> {
     let metadata =
         fs::metadata(path).map_err(|err| format!("No se pudo leer «{}»: {err}", path.display()))?;
-    if metadata.len() > MAX_FILE_BYTES {
+    let max_bytes = if network::is_unc_path(path) {
+        MAX_FILE_BYTES_UNC
+    } else {
+        MAX_FILE_BYTES
+    };
+    if metadata.len() > max_bytes {
         return Err("La imagen es demasiado grande para una miniatura.".to_owned());
     }
 

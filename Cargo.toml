@@ -1,6 +1,6 @@
 [package]
 name = "hexplorer"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Explorador de archivos ligero y ultrarrápido para Windows"
@@ -30,9 +30,11 @@ walkdir = "2.5"
 notify-debouncer-mini = "0.8"
 clipboard-win = { version = "5.5", features = ["std"] }
 drag = "2.1"
-winreg = "0.56"
 windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_NetworkManagement_WNet",
     "Win32_Storage_FileSystem",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

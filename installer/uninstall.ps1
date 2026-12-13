@@ -20,6 +20,17 @@ foreach ($link in @($StartMenuLink, $DesktopLink)) {
     }
 }
 
+$Classes = 'HKCU:\Software\Classes'
+foreach ($key in @(
+    "$Classes\Directory\shell\OpenInHexplorer",
+    "$Classes\Directory\Background\shell\OpenInHexplorer"
+)) {
+    if (Test-Path -LiteralPath $key) {
+        Remove-Item -LiteralPath $key -Recurse -Force
+        Write-Host "Eliminada la entrada del menú contextual: $key"
+    }
+}
+
 if (Test-Path -LiteralPath $InstallDir) {
     Remove-Item -LiteralPath $InstallDir -Recurse -Force
     Write-Host "Eliminado: $InstallDir"
