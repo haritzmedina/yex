@@ -2,13 +2,14 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::mpsc::Sender;
 
 use eframe::egui::{self, Align, Key, Layout, RichText, TextStyle, Vec2};
 
 use crate::app::HexplorerApp;
 use crate::config::{ThemeMode, ViewMode};
-use crate::fs_ops::{self, PropertiesData};
+use crate::fs_ops::{self, ConflictChoice, ConflictInfo, ConflictResponse, PropertiesData};
 use crate::network;
 use crate::ui::theme::{apply_theme, detect_system_dark, effective_dark, text_edit_bg};
 use crate::util::{
@@ -40,6 +41,56 @@ pub(crate) struct SmbLoginState {
     pub(crate) pending: bool,
     pub(crate) error: Option<String>,
     pub(crate) focus: bool,
+}
+
+pub(crate) struct ConflictState {
+    pub(crate) op_id: u64,
+    pub(crate) info: ConflictInfo,
+    pub(crate) response: Sender<ConflictResponse>,
+    pub(crate) apply_to_all: bool,
+}
+
+/// Mantiene el foco dentro del modal y dibuja un anillo visible en el control
+/// activo. Si Tab o las flechas llevan el foco fuera, lo devuelve al primero.
+#[derive(Default)]
+struct ModalFocus {
+    first: Option<egui::Id>,
+}
+
+impl ModalFocus {
+    fn set_first(&mut self, response: &egui::Response) {
+        if self.first.is_none() {
+            self.first = Some(response.id);
+        }
+    }
+
+    fn finish(&self, ui: &egui::Ui) {
+        if egui::Popup::is_any_open(ui.ctx()) {
+            return;
+        }
+        let modal_rect = ui.min_rect().expand(8.0);
+        let focused = ui.memory(|memory| memory.focused());
+        let focused_response = focused.and_then(|id| ui.ctx().read_response(id));
+        let inside = focused_response
+            .as_ref()
+            .is_some_and(|response| modal_rect.contains(response.rect.center()));
+
+        if !inside && let Some(first) = self.first {
+            ui.memory_mut(|memory| memory.request_focus(first));
+        }
+
+        if let Some(response) = focused_response
+            && inside
+            && response.rect.is_positive()
+        {
+            ui.painter().rect_stroke(
+                response.rect.expand(2.0),
+                egui::CornerRadius::same(5),
+                egui::Stroke::new(1.6, ui.visuals().hyperlink_color),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
 }
 
 pub(crate) enum Dialog {
@@ -124,6 +175,7 @@ impl HexplorerApp {
             &self.ctx,
             |ui| {
                 ui.set_width(470.0);
+                let mut modal_focus = ModalFocus::default();
 
                 match &mut dialog {
                     Dialog::Rename {
@@ -154,6 +206,7 @@ impl HexplorerApp {
                             response.request_focus();
                             *focus = false;
                         }
+                        modal_focus.set_first(&response);
                         if let Some(error) = error {
                             ui.add_space(4.0);
                             let color = ui.visuals().error_fg_color;
@@ -186,8 +239,7 @@ impl HexplorerApp {
                                 }
                             }
                         }
-                    }
-                    Dialog::NewFolder {
+                    }                    Dialog::NewFolder {
                         parent,
                         input,
                         error,
@@ -216,6 +268,7 @@ impl HexplorerApp {
                             response.request_focus();
                             *focus = false;
                         }
+                        modal_focus.set_first(&response);
                         if let Some(error) = error {
                             ui.add_space(4.0);
                             let color = ui.visuals().error_fg_color;
@@ -279,6 +332,7 @@ impl HexplorerApp {
                             response.request_focus();
                             *focus = false;
                         }
+                        modal_focus.set_first(&response);
                         if let Some(error) = error {
                             ui.add_space(4.0);
                             let color = ui.visuals().error_fg_color;
@@ -339,6 +393,7 @@ impl HexplorerApp {
                             response.request_focus();
                             *focus = false;
                         }
+                        modal_focus.set_first(&response);
                         if let Some(error) = error {
                             ui.add_space(4.0);
                             let color = ui.visuals().error_fg_color;
@@ -406,13 +461,11 @@ impl HexplorerApp {
 
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .add(egui::Button::new(
-                                    RichText::new("Eliminar permanentemente")
-                                        .color(error_color),
-                                ))
-                                .clicked()
-                            {
+                            let confirm = ui.add(egui::Button::new(
+                                RichText::new("Eliminar permanentemente").color(error_color),
+                            ));
+                            modal_focus.set_first(&confirm);
+                            if confirm.clicked() {
                                 submit = Some(DialogSubmit::ConfirmDelete {
                                     paths: paths.clone(),
                                 });
@@ -423,6 +476,7 @@ impl HexplorerApp {
                         });
                     }
                 }
+                modal_focus.finish(ui);
             },
         );
 
@@ -501,6 +555,7 @@ impl HexplorerApp {
         let modal =
             egui::Modal::new(egui::Id::unique("hexplorer_settings")).show(&self.ctx, |ui| {
                 ui.set_width(560.0);
+                let mut modal_focus = ModalFocus::default();
                 let scroll_height = (ui.ctx().content_rect().height() - 150.0).max(320.0);
                 egui::ScrollArea::vertical()
                     .id_salt("hexplorer_settings_scroll")
@@ -512,7 +567,8 @@ impl HexplorerApp {
 
                 ui.label(RichText::new("Tema").strong());
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut theme, ThemeMode::System, "Sistema");
+                    let system_radio = ui.radio_value(&mut theme, ThemeMode::System, "Sistema");
+                    modal_focus.set_first(&system_radio);
                     ui.radio_value(&mut theme, ThemeMode::Light, "Claro");
                     ui.radio_value(&mut theme, ThemeMode::Dark, "Oscuro");
                 });
@@ -728,6 +784,7 @@ impl HexplorerApp {
                     close = true;
                 }
                     });
+                modal_focus.finish(ui);
             });
 
         if modal.should_close() {
@@ -835,6 +892,7 @@ impl HexplorerApp {
         let modal =
             egui::Modal::new(egui::Id::unique("hexplorer_properties")).show(&self.ctx, |ui| {
                 ui.set_width(610.0);
+                let mut modal_focus = ModalFocus::default();
                 ui.heading("Propiedades");
                 ui.add_space(4.0);
                 ui.label(RichText::new(name).size(15.0).strong());
@@ -951,7 +1009,9 @@ impl HexplorerApp {
                 ui.separator();
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Copiar ruta").clicked() {
+                    let copy_button = ui.button("Copiar ruta");
+                    modal_focus.set_first(&copy_button);
+                    if copy_button.clicked() {
                         copy_path = true;
                     }
                     if ui.button("Propiedades de Windows…").clicked() {
@@ -963,6 +1023,7 @@ impl HexplorerApp {
                         }
                     });
                 });
+                modal_focus.finish(ui);
             });
 
         if modal.should_close() {
@@ -984,6 +1045,8 @@ impl HexplorerApp {
             || self.settings_open
             || self.properties.is_some()
             || self.dialog.is_some()
+            || self.smb_login.is_some()
+            || self.conflict.is_some()
         {
             return;
         }
@@ -995,6 +1058,7 @@ impl HexplorerApp {
         let modal =
             egui::Modal::new(egui::Id::unique("hexplorer_defender_result")).show(&self.ctx, |ui| {
                 ui.set_width(580.0);
+                let mut modal_focus = ModalFocus::default();
                 ui.heading("Windows Defender");
                 ui.add_space(4.0);
                 ui.add(
@@ -1058,9 +1122,12 @@ impl HexplorerApp {
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(6.0);
-                if ui.button("Cerrar").clicked() {
+                let close_button = ui.button("Cerrar");
+                modal_focus.set_first(&close_button);
+                if close_button.clicked() {
                     close = true;
                 }
+                modal_focus.finish(ui);
             });
 
         if modal.should_close() {
@@ -1072,6 +1139,9 @@ impl HexplorerApp {
     }
 
     pub(crate) fn show_smb_login(&mut self) {
+        if self.conflict.is_some() {
+            return;
+        }
         let Some(mut state) = self.smb_login.take() else {
             return;
         };
@@ -1083,6 +1153,7 @@ impl HexplorerApp {
         let modal =
             egui::Modal::new(egui::Id::unique("hexplorer_smb_login")).show(&self.ctx, |ui| {
                 ui.set_width(470.0);
+                let mut modal_focus = ModalFocus::default();
                 ui.heading("Conectar a la red");
                 ui.add_space(4.0);
                 ui.label(
@@ -1116,6 +1187,7 @@ impl HexplorerApp {
                     user_response.request_focus();
                     state.focus = false;
                 }
+                modal_focus.set_first(&user_response);
 
                 ui.add_space(6.0);
                 ui.label(RichText::new("Contraseña").strong());
@@ -1163,6 +1235,7 @@ impl HexplorerApp {
                 if enter && !state.pending {
                     submit = true;
                 }
+                modal_focus.finish(ui);
             });
 
         if modal.should_close() && !state.pending {
@@ -1189,5 +1262,156 @@ impl HexplorerApp {
         if !cancel {
             self.smb_login = Some(state);
         }
+    }
+
+    pub(crate) fn show_conflict(&mut self) {
+        let Some(mut state) = self.conflict.take() else {
+            return;
+        };
+
+        let source_name = state
+            .info
+            .source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| state.info.source.display().to_string());
+        let destination_name = state
+            .info
+            .destination
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| state.info.destination.display().to_string());
+
+        let mut choice: Option<ConflictChoice> = None;
+        let mut cancel = false;
+
+        let modal =
+            egui::Modal::new(egui::Id::unique("hexplorer_conflict")).show(&self.ctx, |ui| {
+                ui.set_width(640.0);
+                let mut modal_focus = ModalFocus::default();
+                ui.heading("Conflicto de nombres");
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Ya existe un elemento llamado «{source_name}» en el destino."
+                    ))
+                    .strong(),
+                );
+                ui.add_space(8.0);
+
+                egui::Grid::new("hexplorer_conflict_grid")
+                    .num_columns(3)
+                    .spacing([18.0, 5.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label("");
+                        ui.label(RichText::new("Origen").strong());
+                        ui.label(RichText::new("Destino").strong());
+                        ui.end_row();
+
+                        ui.label(RichText::new("Archivo").weak());
+                        ui.add(
+                            egui::Label::new(RichText::new(&source_name).monospace()).truncate(),
+                        )
+                        .on_hover_text(state.info.source.display().to_string());
+                        ui.add(
+                            egui::Label::new(RichText::new(&destination_name).monospace())
+                                .truncate(),
+                        )
+                        .on_hover_text(state.info.destination.display().to_string());
+                        ui.end_row();
+
+                        ui.label(RichText::new("Tamaño").weak());
+                        ui.label(format_size(state.info.source_size));
+                        ui.label(format_size(state.info.destination_size));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Modificado").weak());
+                        ui.label(format_full_datetime(state.info.source_modified));
+                        ui.label(format_full_datetime(state.info.destination_modified));
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let replace = ui.button(RichText::new("Reemplazar (R)").strong());
+                    modal_focus.set_first(&replace);
+                    if replace.clicked() {
+                        choice = Some(ConflictChoice::Replace);
+                    }
+                    if ui.button("Omitir (O)").clicked() {
+                        choice = Some(ConflictChoice::Skip);
+                    }
+                    if ui.button("Mantener ambos (M)").clicked() {
+                        choice = Some(ConflictChoice::KeepBoth);
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut state.apply_to_all,
+                    "Hacer esto para los siguientes conflictos (A)",
+                );
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                let cancel_button = ui.button("Cancelar operación (Esc)");
+                if cancel_button.clicked() {
+                    cancel = true;
+                }
+
+                let (replace_key, skip_key, keep_both_key, apply_all_key, escape_key) =
+                    ui.input(|input| {
+                        (
+                            input.key_pressed(Key::R),
+                            input.key_pressed(Key::O),
+                            input.key_pressed(Key::M),
+                            input.key_pressed(Key::A),
+                            input.key_pressed(Key::Escape),
+                        )
+                    });
+                if replace_key {
+                    choice = Some(ConflictChoice::Replace);
+                }
+                if skip_key {
+                    choice = Some(ConflictChoice::Skip);
+                }
+                if keep_both_key {
+                    choice = Some(ConflictChoice::KeepBoth);
+                }
+                if apply_all_key {
+                    state.apply_to_all = !state.apply_to_all;
+                }
+                if escape_key {
+                    cancel = true;
+                }
+
+                modal_focus.finish(ui);
+            });
+
+        if modal.should_close() {
+            cancel = true;
+        }
+        if cancel {
+            choice = Some(ConflictChoice::Cancel);
+        }
+
+        let Some(choice) = choice else {
+            self.conflict = Some(state);
+            return;
+        };
+
+        if choice == ConflictChoice::Cancel
+            && let Some(operation) = &self.active_operation
+            && operation.id == state.op_id
+        {
+            operation.cancel.store(true, AtomicOrdering::Relaxed);
+        }
+
+        let _ = state.response.send(ConflictResponse {
+            choice,
+            apply_to_all: state.apply_to_all,
+        });
     }
 }

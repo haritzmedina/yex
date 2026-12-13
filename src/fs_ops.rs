@@ -2,12 +2,12 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,7 +16,7 @@ use sysinfo::Disks;
 use walkdir::WalkDir;
 
 use crate::network::{self, SmbAuthRequest};
-use crate::util::same_path;
+use crate::util::{same_path, same_volume};
 
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
@@ -41,7 +41,9 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(60);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const COPY_BUFFER_SIZE: usize = 512 * 1024;
+const CONFLICT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_ERRORS: usize = 25;
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -180,6 +182,15 @@ pub enum FsMessage {
         op_id: u64,
         done: usize,
         total: usize,
+        bytes_done: u64,
+        bytes_total: u64,
+        bytes_per_sec: f64,
+        current_file: PathBuf,
+    },
+    ConflictRequest {
+        op_id: u64,
+        info: ConflictInfo,
+        response: Sender<ConflictResponse>,
     },
     OperationFinished {
         op_id: u64,
@@ -198,6 +209,7 @@ pub struct OperationOutcome {
     pub error: Option<String>,
     pub errors: Vec<String>,
     pub refresh_dirs: Vec<PathBuf>,
+    pub cancelled: bool,
 }
 
 impl OperationOutcome {
@@ -207,6 +219,7 @@ impl OperationOutcome {
             error: None,
             errors: Vec::new(),
             refresh_dirs,
+            cancelled: false,
         }
     }
 
@@ -216,6 +229,7 @@ impl OperationOutcome {
             error: Some(message.into()),
             errors: Vec::new(),
             refresh_dirs,
+            cancelled: false,
         }
     }
 }
@@ -224,6 +238,40 @@ impl OperationOutcome {
 pub enum TransferMode {
     Copy,
     Move,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Replace,
+    Skip,
+    KeepBoth,
+    Cancel,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConflictInfo {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub source_size: u64,
+    pub destination_size: u64,
+    pub source_modified: Option<SystemTime>,
+    pub destination_modified: Option<SystemTime>,
+}
+
+#[derive(Debug)]
+pub struct ConflictResponse {
+    pub choice: ConflictChoice,
+    pub apply_to_all: bool,
+}
+
+/// Datos de una copia o movimiento que se ejecuta en segundo plano.
+pub struct TransferRequest {
+    pub op_id: u64,
+    pub sources: Vec<PathBuf>,
+    pub target_dir: PathBuf,
+    pub mode: TransferMode,
+    pub cancel: Arc<AtomicBool>,
+    pub pause: Arc<AtomicBool>,
 }
 
 /// Lee un directorio en un hilo aparte y devuelve los metadatos ya recopilados.
@@ -480,16 +528,10 @@ pub fn spawn_open_path(ctx: egui::Context, tx: Sender<FsMessage>, path: PathBuf)
 }
 
 /// Copia o mueve una selección a otra carpeta, resolviendo conflictos de nombre.
-pub fn spawn_copy_move(
-    ctx: egui::Context,
-    tx: Sender<FsMessage>,
-    op_id: u64,
-    sources: Vec<PathBuf>,
-    target_dir: PathBuf,
-    mode: TransferMode,
-) {
+pub fn spawn_copy_move(ctx: egui::Context, tx: Sender<FsMessage>, request: TransferRequest) {
     thread::spawn(move || {
-        let outcome = run_transfer(&ctx, &tx, op_id, sources, target_dir, mode);
+        let op_id = request.op_id;
+        let outcome = run_transfer(&ctx, &tx, request, None);
         let _ = tx.send(FsMessage::OperationFinished { op_id, outcome });
         ctx.request_repaint();
     });
@@ -621,11 +663,18 @@ pub fn validate_entry_name(name: &str) -> Result<(), String> {
 fn run_transfer(
     ctx: &egui::Context,
     tx: &Sender<FsMessage>,
-    op_id: u64,
-    sources: Vec<PathBuf>,
-    target_dir: PathBuf,
-    mode: TransferMode,
+    request: TransferRequest,
+    auto_conflict: Option<ConflictChoice>,
 ) -> OperationOutcome {
+    let TransferRequest {
+        op_id,
+        sources,
+        target_dir,
+        mode,
+        cancel,
+        pause,
+    } = request;
+
     let mut refresh_dirs = Vec::new();
     push_unique_path(&mut refresh_dirs, target_dir.clone());
     for source in &sources {
@@ -658,16 +707,21 @@ fn run_transfer(
         );
     }
 
+    let mut session = TransferContext::new(ctx, tx, op_id, cancel, pause, auto_conflict);
     let mut errors = Vec::new();
     let mut source_info = Vec::new();
-    let mut total = 0usize;
+    let mut total_items = 0usize;
+    let mut total_bytes = 0u64;
 
     for source in &sources {
         match fs::symlink_metadata(source) {
             Ok(metadata) => {
-                let items = count_items(source, &metadata);
-                total = total.saturating_add(items);
-                source_info.push((source.clone(), items, metadata.is_dir()));
+                let Some((items, bytes)) = scan_tree(source, &metadata, &session.cancel) else {
+                    return cancelled_outcome(refresh_dirs, errors);
+                };
+                total_items = total_items.saturating_add(items);
+                total_bytes = total_bytes.saturating_add(bytes);
+                source_info.push((source.clone(), items, bytes, metadata.is_dir()));
             }
             Err(err) => push_error(
                 &mut errors,
@@ -686,22 +740,31 @@ fn run_transfer(
             error: Some("No se pudo procesar ningún elemento.".to_owned()),
             errors,
             refresh_dirs,
+            cancelled: false,
         };
     }
 
-    let mut progress = Progress::new(ctx, tx, op_id, total);
+    session.set_totals(total_items, total_bytes);
+    session.emit(true);
+
     let mut successes = 0usize;
     let mut skipped = 0usize;
-    let mut renamed = 0usize;
+    let mut cancelled = false;
 
-    for (source, items, is_dir) in source_info {
+    for (source, items, bytes, is_dir) in source_info {
+        if session.cancelled() {
+            cancelled = true;
+            break;
+        }
+
         if mode == TransferMode::Move
             && source
                 .parent()
                 .is_some_and(|parent| same_path(parent, &target_dir))
         {
             skipped += 1;
-            progress.advance(items);
+            session.advance_items(items);
+            session.add_bytes(bytes);
             continue;
         }
 
@@ -713,44 +776,77 @@ fn run_transfer(
                     source.display()
                 ),
             );
-            progress.advance(items);
+            session.advance_items(items);
+            session.add_bytes(bytes);
             continue;
         }
 
-        let original_destination = source
-            .file_name()
-            .map(|name| target_dir.join(name))
-            .unwrap_or_else(|| target_dir.clone());
-
-        let destination = match unique_destination(&target_dir, &source, is_dir) {
-            Ok(destination) => destination,
-            Err(error) => {
-                push_error(&mut errors, error);
-                progress.advance(items);
-                continue;
-            }
+        let Some(source_name) = source.file_name() else {
+            push_error(
+                &mut errors,
+                format!("No se pudo determinar el nombre de «{}».", source.display()),
+            );
+            session.advance_items(items);
+            session.add_bytes(bytes);
+            continue;
         };
-        if destination != original_destination {
-            renamed += 1;
+        let destination = target_dir.join(source_name);
+        if same_path(&source, &destination) {
+            push_error(
+                &mut errors,
+                format!("No se puede copiar «{}» sobre sí mismo.", source.display()),
+            );
+            session.advance_items(items);
+            session.add_bytes(bytes);
+            continue;
         }
 
         let errors_before = errors.len();
-        let success = match mode {
-            TransferMode::Copy => copy_tree(&source, &destination, &mut progress, &mut errors),
-            TransferMode::Move => {
-                move_tree(&source, &destination, items, &mut progress, &mut errors)
-            }
+        let result = match mode {
+            TransferMode::Copy => copy_tree(&mut session, &source, &destination, &mut errors),
+            TransferMode::Move => move_tree(
+                &mut session,
+                &source,
+                &destination,
+                items,
+                bytes,
+                &mut errors,
+            ),
         };
 
-        if success && errors.len() == errors_before {
-            successes += 1;
+        match result {
+            TreeResult::Completed => {
+                if errors.len() == errors_before {
+                    successes += 1;
+                }
+            }
+            TreeResult::Skipped => {}
+            TreeResult::Cancelled => {
+                cancelled = true;
+                break;
+            }
+            TreeResult::Failed => {}
         }
     }
 
-    progress.finish();
+    session.finish(cancelled);
 
-    let mut summary = if successes == 0 && !errors.is_empty() {
+    let summary = if cancelled {
+        let mut text = "Operación cancelada.".to_owned();
+        if successes > 0 {
+            text.push_str(&format!(
+                " · {} elemento(s) completado(s) antes de cancelar",
+                successes
+            ));
+        }
+        text
+    } else if successes == 0 && !errors.is_empty() {
         "No se completó ninguna operación.".to_owned()
+    } else if successes == 0 {
+        match mode {
+            TransferMode::Copy => "No se copió ningún elemento.".to_owned(),
+            TransferMode::Move => "No se movió ningún elemento.".to_owned(),
+        }
     } else {
         match mode {
             TransferMode::Copy => count_action(successes, "Copiado", "Copiados"),
@@ -758,12 +854,20 @@ fn run_transfer(
         }
     };
 
+    let mut summary = summary;
     if skipped > 0 {
         summary.push_str(&format!(" · {} ya estaba(n) en el destino", skipped));
     }
-    if renamed > 0 {
+    if session.skipped_conflicts > 0 {
         summary.push_str(&format!(
-            " · {renamed} renombrado(s) automáticamente por conflicto"
+            " · {} omitido(s) por conflicto",
+            session.skipped_conflicts
+        ));
+    }
+    if session.kept_both > 0 {
+        summary.push_str(&format!(
+            " · {} mantenido(s) con un nombre nuevo",
+            session.kept_both
         ));
     }
 
@@ -772,6 +876,17 @@ fn run_transfer(
         error: None,
         errors,
         refresh_dirs,
+        cancelled,
+    }
+}
+
+fn cancelled_outcome(refresh_dirs: Vec<PathBuf>, errors: Vec<String>) -> OperationOutcome {
+    OperationOutcome {
+        summary: "Operación cancelada.".to_owned(),
+        error: None,
+        errors,
+        refresh_dirs,
+        cancelled: true,
     }
 }
 
@@ -810,6 +925,7 @@ fn run_trash(
             error: Some("No hay elementos que enviar a la papelera.".to_owned()),
             errors,
             refresh_dirs,
+            cancelled: false,
         };
     }
 
@@ -817,6 +933,10 @@ fn run_trash(
         op_id,
         done: 0,
         total: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        bytes_per_sec: 0.0,
+        current_file: PathBuf::new(),
     });
     ctx.request_repaint();
 
@@ -829,6 +949,7 @@ fn run_trash(
                 error: None,
                 errors,
                 refresh_dirs,
+                cancelled: false,
             }
         }
         Err(err) => OperationOutcome {
@@ -836,6 +957,7 @@ fn run_trash(
             error: Some(format!("No se pudo enviar a la papelera: {err}")),
             errors,
             refresh_dirs,
+            cancelled: false,
         },
     }
 }
@@ -878,6 +1000,7 @@ fn run_delete_permanent(
             error: Some("No hay elementos que eliminar.".to_owned()),
             errors,
             refresh_dirs,
+            cancelled: false,
         };
     }
 
@@ -912,6 +1035,7 @@ fn run_delete_permanent(
         error: None,
         errors,
         refresh_dirs,
+        cancelled: false,
     }
 }
 
@@ -989,6 +1113,232 @@ fn run_create_folder(parent: &Path, name: String) -> OperationOutcome {
     }
 }
 
+struct TransferContext<'a> {
+    ctx: &'a egui::Context,
+    tx: &'a Sender<FsMessage>,
+    op_id: u64,
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    done_items: usize,
+    total_items: usize,
+    bytes_done: u64,
+    total_bytes: u64,
+    bytes_per_sec: f64,
+    current_file: PathBuf,
+    last_emit: Instant,
+    last_speed_time: Instant,
+    last_speed_bytes: u64,
+    auto_conflict: Option<ConflictChoice>,
+    apply_to_all: Option<ConflictChoice>,
+    skipped_conflicts: usize,
+    kept_both: usize,
+}
+
+impl<'a> TransferContext<'a> {
+    fn new(
+        ctx: &'a egui::Context,
+        tx: &'a Sender<FsMessage>,
+        op_id: u64,
+        cancel: Arc<AtomicBool>,
+        pause: Arc<AtomicBool>,
+        auto_conflict: Option<ConflictChoice>,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            ctx,
+            tx,
+            op_id,
+            cancel,
+            pause,
+            done_items: 0,
+            total_items: 0,
+            bytes_done: 0,
+            total_bytes: 0,
+            bytes_per_sec: 0.0,
+            current_file: PathBuf::new(),
+            last_emit: now.checked_sub(PROGRESS_INTERVAL).unwrap_or(now),
+            last_speed_time: now,
+            last_speed_bytes: 0,
+            auto_conflict,
+            apply_to_all: None,
+            skipped_conflicts: 0,
+            kept_both: 0,
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn set_totals(&mut self, items: usize, bytes: u64) {
+        self.total_items = items;
+        self.total_bytes = bytes;
+    }
+
+    fn advance_items(&mut self, amount: usize) {
+        self.done_items = self.done_items.saturating_add(amount);
+        self.emit(false);
+    }
+
+    fn add_bytes(&mut self, amount: u64) {
+        self.bytes_done = self.bytes_done.saturating_add(amount);
+        self.emit(false);
+    }
+
+    fn set_current(&mut self, path: &Path) {
+        self.current_file = path.to_path_buf();
+    }
+
+    fn finish(&mut self, cancelled: bool) {
+        if !cancelled {
+            self.done_items = self.done_items.max(self.total_items);
+            self.bytes_done = self.bytes_done.max(self.total_bytes);
+        }
+        self.emit(true);
+    }
+
+    fn emit(&mut self, force: bool) {
+        let now = Instant::now();
+        if !force && now.duration_since(self.last_emit) < PROGRESS_INTERVAL {
+            return;
+        }
+
+        let elapsed = now.duration_since(self.last_speed_time).as_secs_f64();
+        if elapsed >= 0.05 {
+            let delta = self.bytes_done.saturating_sub(self.last_speed_bytes);
+            self.bytes_per_sec = delta as f64 / elapsed;
+            self.last_speed_bytes = self.bytes_done;
+            self.last_speed_time = now;
+        }
+        self.last_emit = now;
+
+        let _ = self.tx.send(FsMessage::OperationProgress {
+            op_id: self.op_id,
+            done: self.done_items,
+            total: self.total_items,
+            bytes_done: self.bytes_done,
+            bytes_total: self.total_bytes,
+            bytes_per_sec: self.bytes_per_sec,
+            current_file: self.current_file.clone(),
+        });
+        self.ctx.request_repaint();
+    }
+
+    fn resolve_conflict(&mut self, info: ConflictInfo) -> ConflictChoice {
+        if let Some(choice) = self.apply_to_all {
+            self.note_conflict_choice(choice);
+            return choice;
+        }
+        if let Some(choice) = self.auto_conflict {
+            self.note_conflict_choice(choice);
+            return choice;
+        }
+
+        let (response_tx, response_rx) = mpsc::channel();
+        if self
+            .tx
+            .send(FsMessage::ConflictRequest {
+                op_id: self.op_id,
+                info,
+                response: response_tx,
+            })
+            .is_err()
+        {
+            return ConflictChoice::Cancel;
+        }
+        self.emit(true);
+
+        loop {
+            if self.cancelled() {
+                return ConflictChoice::Cancel;
+            }
+
+            match response_rx.recv_timeout(CONFLICT_POLL_INTERVAL) {
+                Ok(response) => {
+                    if response.choice == ConflictChoice::Cancel {
+                        return ConflictChoice::Cancel;
+                    }
+                    if response.apply_to_all {
+                        self.apply_to_all = Some(response.choice);
+                    }
+                    self.note_conflict_choice(response.choice);
+                    return response.choice;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => self.emit(false),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return ConflictChoice::Cancel,
+            }
+        }
+    }
+
+    fn note_conflict_choice(&mut self, choice: ConflictChoice) {
+        match choice {
+            ConflictChoice::Skip => self.skipped_conflicts += 1,
+            ConflictChoice::KeepBoth => self.kept_both += 1,
+            _ => {}
+        }
+    }
+
+    fn skip_tree(&mut self, source: &Path, metadata: &fs::Metadata) {
+        if let Some((items, bytes)) = scan_tree(source, metadata, &self.cancel) {
+            self.advance_items(items);
+            self.add_bytes(bytes);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeResult {
+    Completed,
+    Skipped,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyStatus {
+    Completed,
+    Cancelled,
+}
+
+fn scan_tree(path: &Path, metadata: &fs::Metadata, cancel: &AtomicBool) -> Option<(usize, u64)> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Some((1, metadata.len()));
+    }
+
+    let mut items = 1usize;
+    let mut bytes = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let child = entry.path();
+            match fs::symlink_metadata(&child) {
+                Ok(metadata) => {
+                    let (child_items, child_bytes) = scan_tree(&child, &metadata, cancel)?;
+                    items = items.saturating_add(child_items);
+                    bytes = bytes.saturating_add(child_bytes);
+                }
+                Err(_) => items = items.saturating_add(1),
+            }
+        }
+    }
+
+    Some((items, bytes))
+}
+
+fn count_items(path: &Path, metadata: &fs::Metadata) -> usize {
+    let cancel = AtomicBool::new(false);
+    scan_tree(path, metadata, &cancel)
+        .map(|(items, _)| items)
+        .unwrap_or(1)
+}
+
+/// Progreso simple por número de elementos para papelera, borrado y otras
+/// operaciones que no transfieren bytes.
 struct Progress<'a> {
     ctx: &'a egui::Context,
     tx: &'a Sender<FsMessage>,
@@ -1032,36 +1382,25 @@ impl<'a> Progress<'a> {
             op_id: self.op_id,
             done: self.done,
             total: self.total,
+            bytes_done: 0,
+            bytes_total: 0,
+            bytes_per_sec: 0.0,
+            current_file: PathBuf::new(),
         });
         self.ctx.request_repaint();
     }
 }
 
-fn count_items(path: &Path, metadata: &fs::Metadata) -> usize {
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return 1;
-    }
-
-    let mut count: usize = 1;
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let child = entry.path();
-            if let Ok(child_metadata) = fs::symlink_metadata(&child) {
-                count = count.saturating_add(count_items(&child, &child_metadata));
-            } else {
-                count = count.saturating_add(1);
-            }
-        }
-    }
-    count
-}
-
 fn copy_tree(
+    session: &mut TransferContext<'_>,
     source: &Path,
     destination: &Path,
-    progress: &mut Progress<'_>,
     errors: &mut Vec<String>,
-) -> bool {
+) -> TreeResult {
+    if session.cancelled() {
+        return TreeResult::Cancelled;
+    }
+
     let metadata = match fs::symlink_metadata(source) {
         Ok(metadata) => metadata,
         Err(err) => {
@@ -1073,23 +1412,80 @@ fn copy_tree(
                     friendly_reason(&err)
                 ),
             );
-            return false;
+            return TreeResult::Failed;
         }
     };
+    session.set_current(source);
 
     if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        if let Err(err) = fs::create_dir(destination) {
+        let mut target = destination.to_path_buf();
+        if target.exists() {
+            let target_is_dir = fs::metadata(&target)
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false);
+            if !target_is_dir {
+                let choice = session.resolve_conflict(conflict_info(source, &target, &metadata));
+                match choice {
+                    ConflictChoice::Skip => {
+                        session.skip_tree(source, &metadata);
+                        return TreeResult::Skipped;
+                    }
+                    ConflictChoice::Cancel => return TreeResult::Cancelled,
+                    ConflictChoice::Replace => {
+                        if let Err(err) = remove_any(&target) {
+                            push_error(
+                                errors,
+                                format!(
+                                    "No se pudo reemplazar «{}»: {}",
+                                    target.display(),
+                                    friendly_reason(&err)
+                                ),
+                            );
+                            session.skip_tree(source, &metadata);
+                            return TreeResult::Failed;
+                        }
+                        if let Err(err) = fs::create_dir(&target) {
+                            push_error(
+                                errors,
+                                format!(
+                                    "No se pudo crear «{}»: {}",
+                                    target.display(),
+                                    friendly_reason(&err)
+                                ),
+                            );
+                            session.skip_tree(source, &metadata);
+                            return TreeResult::Failed;
+                        }
+                    }
+                    ConflictChoice::KeepBoth => {
+                        target = keep_both_destination(&target, true);
+                        if let Err(err) = fs::create_dir(&target) {
+                            push_error(
+                                errors,
+                                format!(
+                                    "No se pudo crear «{}»: {}",
+                                    target.display(),
+                                    friendly_reason(&err)
+                                ),
+                            );
+                            session.skip_tree(source, &metadata);
+                            return TreeResult::Failed;
+                        }
+                    }
+                }
+            }
+        } else if let Err(err) = fs::create_dir(&target) {
             push_error(
                 errors,
                 format!(
                     "No se pudo crear «{}»: {}",
-                    destination.display(),
+                    target.display(),
                     friendly_reason(&err)
                 ),
             );
-            return false;
+            return TreeResult::Failed;
         }
-        progress.advance(1);
+        session.advance_items(1);
 
         let entries = match fs::read_dir(source) {
             Ok(entries) => entries,
@@ -1102,18 +1498,23 @@ fn copy_tree(
                         friendly_reason(&err)
                     ),
                 );
-                return false;
+                return TreeResult::Failed;
             }
         };
 
         let mut success = true;
         for entry in entries {
+            if session.cancelled() {
+                return TreeResult::Cancelled;
+            }
             match entry {
                 Ok(entry) => {
                     let child_source = entry.path();
-                    let child_destination = destination.join(entry.file_name());
-                    if !copy_tree(&child_source, &child_destination, progress, errors) {
-                        success = false;
+                    let child_destination = target.join(entry.file_name());
+                    match copy_tree(session, &child_source, &child_destination, errors) {
+                        TreeResult::Completed | TreeResult::Skipped => {}
+                        TreeResult::Cancelled => return TreeResult::Cancelled,
+                        TreeResult::Failed => success = false,
                     }
                 }
                 Err(err) => {
@@ -1129,12 +1530,70 @@ fn copy_tree(
                 }
             }
         }
-        success
+
+        if success {
+            TreeResult::Completed
+        } else {
+            TreeResult::Failed
+        }
     } else {
-        match fs::copy(source, destination) {
-            Ok(_) => {
-                progress.advance(1);
-                true
+        let mut target = destination.to_path_buf();
+        if target.exists() {
+            let choice = session.resolve_conflict(conflict_info(source, &target, &metadata));
+            match choice {
+                ConflictChoice::Skip => {
+                    session.add_bytes(metadata.len());
+                    session.advance_items(1);
+                    return TreeResult::Skipped;
+                }
+                ConflictChoice::Cancel => return TreeResult::Cancelled,
+                ConflictChoice::Replace => {
+                    if fs::metadata(&target)
+                        .map(|metadata| metadata.is_dir())
+                        .unwrap_or(false)
+                        && let Err(err) = remove_any(&target)
+                    {
+                        push_error(
+                            errors,
+                            format!(
+                                "No se pudo reemplazar «{}»: {}",
+                                target.display(),
+                                friendly_reason(&err)
+                            ),
+                        );
+                        session.skip_tree(source, &metadata);
+                        return TreeResult::Failed;
+                    }
+                }
+                ConflictChoice::KeepBoth => {
+                    target = keep_both_destination(&target, false);
+                }
+            }
+        }
+
+        if same_path(source, &target) {
+            push_error(
+                errors,
+                format!("No se puede copiar «{}» sobre sí mismo.", source.display()),
+            );
+            session.add_bytes(metadata.len());
+            session.advance_items(1);
+            return TreeResult::Failed;
+        }
+
+        session.set_current(source);
+        let cancel = session.cancel.clone();
+        let pause = session.pause.clone();
+        match copy_file_chunked(source, &target, &cancel, &pause, |bytes| {
+            session.add_bytes(bytes);
+        }) {
+            Ok(CopyStatus::Completed) => {
+                session.advance_items(1);
+                TreeResult::Completed
+            }
+            Ok(CopyStatus::Cancelled) => {
+                session.cancel.store(true, Ordering::Relaxed);
+                TreeResult::Cancelled
             }
             Err(err) => {
                 push_error(
@@ -1145,31 +1604,50 @@ fn copy_tree(
                         friendly_reason(&err)
                     ),
                 );
-                false
+                TreeResult::Failed
             }
         }
     }
 }
 
 fn move_tree(
+    session: &mut TransferContext<'_>,
     source: &Path,
     destination: &Path,
     items: usize,
-    progress: &mut Progress<'_>,
+    bytes: u64,
     errors: &mut Vec<String>,
-) -> bool {
-    if fs::rename(source, destination).is_ok() {
-        progress.advance(items);
-        return true;
+) -> TreeResult {
+    if session.cancelled() {
+        return TreeResult::Cancelled;
     }
 
+    if same_volume(source, destination) && fs::rename(source, destination).is_ok() {
+        session.advance_items(items);
+        session.add_bytes(bytes);
+        return TreeResult::Completed;
+    }
+
+    let skipped_before = session.skipped_conflicts;
     let errors_before = errors.len();
-    if !copy_tree(source, destination, progress, errors) || errors.len() > errors_before {
-        return false;
+    let result = copy_tree(session, source, destination, errors);
+    if result != TreeResult::Completed {
+        return result;
+    }
+
+    if session.skipped_conflicts > skipped_before || errors.len() > errors_before {
+        push_error(
+            errors,
+            format!(
+                "Se copió «{}», pero el original se conserva porque hubo elementos omitidos o errores.",
+                source.display()
+            ),
+        );
+        return TreeResult::Completed;
     }
 
     match remove_any(source) {
-        Ok(()) => true,
+        Ok(()) => TreeResult::Completed,
         Err(err) => {
             push_error(
                 errors,
@@ -1179,7 +1657,7 @@ fn move_tree(
                     friendly_reason(&err)
                 ),
             );
-            false
+            TreeResult::Failed
         }
     }
 }
@@ -1199,54 +1677,135 @@ fn remove_any(path: &Path) -> io::Result<()> {
     }
 }
 
-fn unique_destination(target_dir: &Path, source: &Path, is_dir: bool) -> Result<PathBuf, String> {
-    let Some(source_name) = source.file_name() else {
-        return Err(format!(
-            "No se pudo determinar el nombre de «{}».",
-            source.display()
-        ));
-    };
-
-    let original = target_dir.join(source_name);
-    if !original.exists() {
-        return Ok(original);
+fn copy_file_chunked<F>(
+    source: &Path,
+    destination: &Path,
+    cancel: &AtomicBool,
+    pause: &AtomicBool,
+    mut on_bytes: F,
+) -> io::Result<CopyStatus>
+where
+    F: FnMut(u64),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(CopyStatus::Cancelled);
     }
 
+    let mut reader = fs::File::open(source)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(CopyStatus::Cancelled);
+    }
+    let mut writer = fs::File::create(destination)?;
+    let mut buffer = vec![0u8; COPY_BUFFER_SIZE];
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(writer);
+            let _ = fs::remove_file(destination);
+            return Ok(CopyStatus::Cancelled);
+        }
+
+        while pause.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) {
+                drop(writer);
+                let _ = fs::remove_file(destination);
+                return Ok(CopyStatus::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let read = match reader.read(&mut buffer) {
+            Ok(read) => read,
+            Err(err) => {
+                drop(writer);
+                let _ = fs::remove_file(destination);
+                return Err(err);
+            }
+        };
+        if read == 0 {
+            break;
+        }
+
+        if let Err(err) = writer.write_all(&buffer[..read]) {
+            drop(writer);
+            let _ = fs::remove_file(destination);
+            return Err(err);
+        }
+        on_bytes(read as u64);
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        drop(writer);
+        let _ = fs::remove_file(destination);
+        return Ok(CopyStatus::Cancelled);
+    }
+
+    writer.flush()?;
+    Ok(CopyStatus::Completed)
+}
+
+fn conflict_info(
+    source: &Path,
+    destination: &Path,
+    source_metadata: &fs::Metadata,
+) -> ConflictInfo {
+    let destination_metadata = fs::symlink_metadata(destination).ok();
+    ConflictInfo {
+        source: source.to_path_buf(),
+        destination: destination.to_path_buf(),
+        source_size: if source_metadata.is_dir() {
+            0
+        } else {
+            source_metadata.len()
+        },
+        destination_size: destination_metadata
+            .as_ref()
+            .map(
+                |metadata| {
+                    if metadata.is_dir() { 0 } else { metadata.len() }
+                },
+            )
+            .unwrap_or(0),
+        source_modified: source_metadata.modified().ok(),
+        destination_modified: destination_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok()),
+    }
+}
+
+/// Genera `nombre (2).ext`, `nombre (3).ext`, etc. para «Mantener ambos».
+fn keep_both_destination(destination: &Path, is_dir: bool) -> PathBuf {
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let original_name = destination
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "elemento".to_owned());
+
     let (stem, extension) = if is_dir {
-        (source_name.to_string_lossy().into_owned(), None)
+        (original_name, None)
     } else {
-        (
-            source
-                .file_stem()
-                .unwrap_or(source_name)
-                .to_string_lossy()
-                .into_owned(),
-            source
-                .extension()
-                .map(|extension| extension.to_string_lossy().into_owned()),
-        )
+        let stem = destination
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| original_name.clone());
+        let extension = destination
+            .extension()
+            .map(|extension| extension.to_string_lossy().into_owned());
+        (stem, extension)
     };
 
-    for counter in 1..=10_000 {
-        let suffix = if counter == 1 {
-            " - copia".to_owned()
-        } else {
-            format!(" - copia ({counter})")
-        };
+    for counter in 2..=10_000 {
         let candidate_name = match &extension {
-            Some(extension) => format!("{stem}{suffix}.{extension}"),
-            None => format!("{stem}{suffix}"),
+            Some(extension) => format!("{stem} ({counter}).{extension}"),
+            None => format!("{stem} ({counter})"),
         };
-        let candidate = target_dir.join(candidate_name);
+        let candidate = parent.join(candidate_name);
         if !candidate.exists() {
-            return Ok(candidate);
+            return candidate;
         }
     }
 
-    Err(format!(
-        "No se encontró un nombre libre para «{}».",
-        source_name.to_string_lossy()
-    ))
+    destination.to_path_buf()
 }
 
 fn target_is_inside_source(target_dir: &Path, source: &Path) -> bool {
@@ -1517,19 +2076,54 @@ mod tests {
         path
     }
 
+    fn transfer_request(
+        op_id: u64,
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+        mode: TransferMode,
+    ) -> TransferRequest {
+        TransferRequest {
+            op_id,
+            sources,
+            target_dir,
+            mode,
+            cancel: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn run_transfer_auto(
+        ctx: &egui::Context,
+        tx: &Sender<FsMessage>,
+        op_id: u64,
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+        mode: TransferMode,
+        conflict: ConflictChoice,
+    ) -> OperationOutcome {
+        run_transfer(
+            ctx,
+            tx,
+            transfer_request(op_id, sources, target_dir, mode),
+            Some(conflict),
+        )
+    }
+
     #[test]
-    fn unique_destination_keeps_extension() {
-        let dir = temp_dir("unique");
+    fn keep_both_destination_uses_windows_style_numbers() {
+        let dir = temp_dir("keep_both");
         fs::write(dir.join("informe.txt"), b"hola").expect("crear archivo");
+        fs::create_dir(dir.join("carpeta")).expect("crear carpeta");
 
-        let first =
-            unique_destination(&dir, &dir.join("informe.txt"), false).expect("primer nombre libre");
-        assert_eq!(first.file_name().unwrap(), "informe - copia.txt");
-
+        let first = keep_both_destination(&dir.join("informe.txt"), false);
+        assert_eq!(first.file_name().unwrap(), "informe (2).txt");
         fs::write(&first, b"copia").expect("crear copia");
-        let second = unique_destination(&dir, &dir.join("informe.txt"), false)
-            .expect("segundo nombre libre");
-        assert_eq!(second.file_name().unwrap(), "informe - copia (2).txt");
+
+        let second = keep_both_destination(&dir.join("informe.txt"), false);
+        assert_eq!(second.file_name().unwrap(), "informe (3).txt");
+
+        let folder = keep_both_destination(&dir.join("carpeta"), true);
+        assert_eq!(folder.file_name().unwrap(), "carpeta (2)");
 
         fs::remove_dir_all(dir).ok();
     }
@@ -1612,28 +2206,35 @@ mod tests {
     }
 
     #[test]
-    fn copy_tree_copies_directories_and_files() {
+    fn transfer_copies_directories_and_files() {
         let dir = temp_dir("copy");
         let source = dir.join("origen");
         let destination = dir.join("destino");
+        fs::create_dir(&destination).expect("crear destino");
         fs::create_dir_all(source.join("subcarpeta")).expect("crear subcarpeta");
         fs::write(source.join("a.txt"), b"a").expect("crear a.txt");
         fs::write(source.join("subcarpeta").join("b.txt"), b"b").expect("crear b.txt");
 
         let ctx = egui::Context::default();
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut progress = Progress::new(
+        let outcome = run_transfer_auto(
             &ctx,
             &tx,
             1,
-            count_items(&source, &fs::symlink_metadata(&source).unwrap()),
+            vec![source],
+            destination.clone(),
+            TransferMode::Copy,
+            ConflictChoice::Replace,
         );
-        let mut errors = Vec::new();
-        assert!(copy_tree(&source, &destination, &mut progress, &mut errors));
-        assert!(errors.is_empty());
-        assert_eq!(fs::read(destination.join("a.txt")).unwrap(), b"a");
+        assert!(outcome.error.is_none());
+        assert!(outcome.errors.is_empty());
+        assert!(!outcome.cancelled);
         assert_eq!(
-            fs::read(destination.join("subcarpeta").join("b.txt")).unwrap(),
+            fs::read(destination.join("origen").join("a.txt")).unwrap(),
+            b"a"
+        );
+        assert_eq!(
+            fs::read(destination.join("origen").join("subcarpeta").join("b.txt")).unwrap(),
             b"b"
         );
 
@@ -1641,32 +2242,234 @@ mod tests {
     }
 
     #[test]
-    fn transfer_copy_renames_conflicts() {
-        let dir = temp_dir("transfer_copy");
+    fn conflict_choices_replace_skip_and_keep_both() {
+        let dir = temp_dir("transfer_conflicts");
         let source = dir.join("informe.txt");
-        fs::write(&source, b"contenido").expect("crear informe");
+        fs::write(&source, b"nuevo").expect("crear informe");
 
         let ctx = egui::Context::default();
         let (tx, _rx) = std::sync::mpsc::channel();
-        let first = run_transfer(
+
+        let keep_dest = dir.join("keep");
+        fs::create_dir(&keep_dest).expect("destino keep");
+        fs::write(keep_dest.join("informe.txt"), b"viejo").expect("destino previo");
+        let kept = run_transfer_auto(
             &ctx,
             &tx,
             1,
             vec![source.clone()],
-            dir.clone(),
+            keep_dest.clone(),
             TransferMode::Copy,
+            ConflictChoice::KeepBoth,
         );
-        assert!(first.error.is_none());
-        assert!(first.errors.is_empty());
-        assert!(first.summary.contains("renombrado"));
+        assert!(kept.error.is_none());
+        assert!(kept.errors.is_empty());
+        assert!(kept.summary.contains("nombre nuevo"));
+        assert_eq!(fs::read(keep_dest.join("informe.txt")).unwrap(), b"viejo");
+        assert_eq!(
+            fs::read(keep_dest.join("informe (2).txt")).unwrap(),
+            b"nuevo"
+        );
 
-        let copy = dir.join("informe - copia.txt");
-        assert_eq!(fs::read(&copy).unwrap(), b"contenido");
-        assert_eq!(fs::read(&source).unwrap(), b"contenido");
+        let replace_dest = dir.join("replace");
+        fs::create_dir(&replace_dest).expect("destino replace");
+        fs::write(replace_dest.join("informe.txt"), b"viejo").expect("destino previo");
+        let replaced = run_transfer_auto(
+            &ctx,
+            &tx,
+            2,
+            vec![source.clone()],
+            replace_dest.clone(),
+            TransferMode::Copy,
+            ConflictChoice::Replace,
+        );
+        assert!(replaced.error.is_none());
+        assert!(replaced.errors.is_empty());
+        assert_eq!(
+            fs::read(replace_dest.join("informe.txt")).unwrap(),
+            b"nuevo"
+        );
 
-        let second = run_transfer(&ctx, &tx, 2, vec![source], dir.clone(), TransferMode::Copy);
-        assert!(second.error.is_none());
-        assert!(dir.join("informe - copia (2).txt").exists());
+        let skip_dest = dir.join("skip");
+        fs::create_dir(&skip_dest).expect("destino skip");
+        fs::write(skip_dest.join("informe.txt"), b"viejo").expect("destino previo");
+        let skipped = run_transfer_auto(
+            &ctx,
+            &tx,
+            3,
+            vec![source],
+            skip_dest.clone(),
+            TransferMode::Copy,
+            ConflictChoice::Skip,
+        );
+        assert!(skipped.error.is_none());
+        assert!(skipped.errors.is_empty());
+        assert!(skipped.summary.contains("omitido"));
+        assert_eq!(fs::read(skip_dest.join("informe.txt")).unwrap(), b"viejo");
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn interactive_conflicts_wait_for_the_ui_response() {
+        let dir = temp_dir("transfer_interactive");
+        let source = dir.join("informe.txt");
+        let destination = dir.join("destino");
+        fs::write(&source, b"nuevo").expect("crear informe");
+        fs::create_dir(&destination).expect("crear destino");
+        fs::write(destination.join("informe.txt"), b"viejo").expect("destino previo");
+
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let ctx = ctx.clone();
+            let source = source.clone();
+            let destination = destination.clone();
+            std::thread::spawn(move || {
+                run_transfer(
+                    &ctx,
+                    &tx,
+                    transfer_request(1, vec![source], destination, TransferMode::Copy),
+                    None,
+                )
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(FsMessage::ConflictRequest { response, .. }) => {
+                    response
+                        .send(ConflictResponse {
+                            choice: ConflictChoice::KeepBoth,
+                            apply_to_all: true,
+                        })
+                        .expect("responder conflicto");
+                    break;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no llegó la petición de conflicto"
+                    );
+                }
+                Err(err) => panic!("canal cerrado: {err}"),
+            }
+        }
+
+        let outcome = worker.join().expect("hilo de transferencia");
+        assert!(outcome.error.is_none());
+        assert!(outcome.errors.is_empty());
+        assert_eq!(
+            fs::read(destination.join("informe (2).txt")).unwrap(),
+            b"nuevo"
+        );
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn apply_to_all_reuses_the_conflict_decision() {
+        let dir = temp_dir("transfer_apply_all");
+        let source = dir.join("origen");
+        let destination = dir.join("destino");
+        fs::create_dir(&source).expect("crear origen");
+        fs::create_dir(&destination).expect("crear destino");
+        fs::write(source.join("a.txt"), b"nuevo-a").expect("origen a");
+        fs::write(source.join("b.txt"), b"nuevo-b").expect("origen b");
+        fs::write(destination.join("a.txt"), b"viejo-a").expect("destino a");
+        fs::write(destination.join("b.txt"), b"viejo-b").expect("destino b");
+
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let ctx = ctx.clone();
+            let source = source.clone();
+            let destination = destination.clone();
+            std::thread::spawn(move || {
+                run_transfer(
+                    &ctx,
+                    &tx,
+                    transfer_request(
+                        1,
+                        vec![source.join("a.txt"), source.join("b.txt")],
+                        destination,
+                        TransferMode::Copy,
+                    ),
+                    None,
+                )
+            })
+        };
+
+        let mut conflicts = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(FsMessage::ConflictRequest { response, .. }) => {
+                    conflicts += 1;
+                    response
+                        .send(ConflictResponse {
+                            choice: ConflictChoice::KeepBoth,
+                            apply_to_all: true,
+                        })
+                        .expect("responder conflicto");
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    assert!(Instant::now() < deadline, "la transferencia no terminó");
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        let outcome = worker.join().expect("hilo de transferencia");
+        assert_eq!(conflicts, 1);
+        assert!(outcome.error.is_none());
+        assert!(outcome.errors.is_empty());
+        assert_eq!(fs::read(destination.join("a (2).txt")).unwrap(), b"nuevo-a");
+        assert_eq!(fs::read(destination.join("b (2).txt")).unwrap(), b"nuevo-b");
+        assert_eq!(fs::read(destination.join("a.txt")).unwrap(), b"viejo-a");
+        assert_eq!(fs::read(destination.join("b.txt")).unwrap(), b"viejo-b");
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn chunked_copy_removes_partial_file_when_cancelled() {
+        let dir = temp_dir("chunked_cancel");
+        let source = dir.join("grande.bin");
+        let destination = dir.join("copia.bin");
+        fs::write(&source, vec![7u8; COPY_BUFFER_SIZE * 3]).expect("archivo grande");
+
+        let cancel = AtomicBool::new(false);
+        let pause = AtomicBool::new(false);
+        let status = copy_file_chunked(&source, &destination, &cancel, &pause, |_| {
+            cancel.store(true, Ordering::Relaxed);
+        })
+        .expect("copiar por bloques");
+
+        assert_eq!(status, CopyStatus::Cancelled);
+        assert!(!destination.exists());
+        assert!(source.exists());
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn chunked_copy_writes_the_whole_file() {
+        let dir = temp_dir("chunked_complete");
+        let source = dir.join("origen.bin");
+        let destination = dir.join("destino.bin");
+        let contents = vec![3u8; COPY_BUFFER_SIZE + 12345];
+        fs::write(&source, &contents).expect("archivo origen");
+
+        let cancel = AtomicBool::new(false);
+        let pause = AtomicBool::new(false);
+        let status = copy_file_chunked(&source, &destination, &cancel, &pause, |_| {})
+            .expect("copiar por bloques");
+        assert_eq!(status, CopyStatus::Completed);
+        assert_eq!(fs::read(&destination).unwrap(), contents);
 
         fs::remove_dir_all(dir).ok();
     }
@@ -1682,13 +2485,14 @@ mod tests {
         let ctx = egui::Context::default();
         let (tx, _rx) = std::sync::mpsc::channel();
 
-        let same_dir = run_transfer(
+        let same_dir = run_transfer_auto(
             &ctx,
             &tx,
             1,
             vec![source.clone()],
             dir.clone(),
             TransferMode::Move,
+            ConflictChoice::Replace,
         );
         assert!(same_dir.error.is_none());
         assert!(same_dir.errors.is_empty());
@@ -1696,13 +2500,14 @@ mod tests {
         assert!(source.exists());
         assert!(!dir.join("mover - copia.txt").exists());
 
-        let moved = run_transfer(
+        let moved = run_transfer_auto(
             &ctx,
             &tx,
             2,
             vec![source.clone()],
             destination.clone(),
             TransferMode::Move,
+            ConflictChoice::Replace,
         );
         assert!(moved.error.is_none());
         assert!(moved.errors.is_empty());
@@ -1738,6 +2543,31 @@ mod tests {
     }
 
     #[test]
+    fn copying_a_file_over_itself_is_rejected() {
+        let dir = temp_dir("same_copy");
+        let source = dir.join("informe.txt");
+        fs::write(&source, b"contenido").expect("crear archivo");
+
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let outcome = run_transfer_auto(
+            &ctx,
+            &tx,
+            1,
+            vec![source.clone()],
+            dir,
+            TransferMode::Copy,
+            ConflictChoice::Replace,
+        );
+
+        assert!(outcome.error.is_none());
+        assert!(!outcome.errors.is_empty());
+        assert_eq!(fs::read(&source).unwrap(), b"contenido");
+
+        fs::remove_dir_all(source.parent().unwrap()).ok();
+    }
+
+    #[test]
     fn refuses_to_copy_directory_into_itself() {
         let dir = temp_dir("self_copy");
         let source = dir.join("carpeta");
@@ -1746,7 +2576,15 @@ mod tests {
 
         let ctx = egui::Context::default();
         let (tx, _rx) = std::sync::mpsc::channel();
-        let outcome = run_transfer(&ctx, &tx, 1, vec![source], child, TransferMode::Copy);
+        let outcome = run_transfer_auto(
+            &ctx,
+            &tx,
+            1,
+            vec![source],
+            child,
+            TransferMode::Copy,
+            ConflictChoice::Replace,
+        );
         assert!(outcome.error.is_none());
         assert!(!outcome.errors.is_empty());
 

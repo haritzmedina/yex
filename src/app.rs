@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,7 +11,8 @@ use eframe::egui::{self, Align, Color32, Key, Layout, Margin, Modifiers, RichTex
 
 use crate::config::{Config, IntegrationEntry};
 use crate::fs_ops::{
-    self, DriveInfo, FsMessage, OperationOutcome, TransferMode, VisibilityOptions,
+    self, ConflictChoice, ConflictResponse, DriveInfo, FsMessage, OperationOutcome, TransferMode,
+    TransferRequest, VisibilityOptions,
 };
 use crate::integrations::{
     self, AvailableIntegrations, DetectedIntegrations, IntegrationAction, IntegrationMessage,
@@ -23,7 +24,9 @@ use crate::search::{self, SearchMessage, SearchTask};
 use crate::state::clipboard::{ClipboardShortcut, FileClipboard, clipboard_shortcut_from_events};
 use crate::state::tab::{ContextAction, SearchState, Tab, TabAction};
 use crate::thumbnails::ThumbnailCache;
-use crate::ui::modals::{DefenderResultState, Dialog, PropertiesState, SmbLoginState};
+use crate::ui::modals::{
+    ConflictState, DefenderResultState, Dialog, PropertiesState, SmbLoginState,
+};
 use crate::ui::sidebar::{QuickLink, default_quick_links, favorites_from_config};
 use crate::ui::theme::{apply_theme, chrome_bg, content_bg, detect_system_dark, effective_dark};
 use crate::ui::toolbar::ToolbarAction;
@@ -85,6 +88,7 @@ pub struct HexplorerApp {
     pub(crate) defender_scanning: bool,
     pub(crate) defender_result: Option<DefenderResultState>,
     pub(crate) smb_login: Option<SmbLoginState>,
+    pub(crate) conflict: Option<ConflictState>,
 }
 
 impl HexplorerApp {
@@ -154,6 +158,7 @@ impl HexplorerApp {
             defender_scanning: false,
             defender_result: None,
             smb_login: None,
+            conflict: None,
         };
 
         let initial = initial_path.unwrap_or_else(initial_directory);
@@ -648,15 +653,68 @@ impl HexplorerApp {
                     }
                     Err(error) => self.set_error(error),
                 },
-                FsMessage::OperationProgress { op_id, done, total } => {
+                FsMessage::OperationProgress {
+                    op_id,
+                    done,
+                    total,
+                    bytes_done,
+                    bytes_total,
+                    bytes_per_sec,
+                    current_file,
+                } => {
                     if let Some(operation) = &mut self.active_operation
                         && operation.id == op_id
                     {
                         operation.done = done;
                         operation.total = total;
+                        operation.bytes_done = bytes_done;
+                        operation.bytes_total = bytes_total;
+                        operation.bytes_per_sec = bytes_per_sec;
+                        operation.current_file = current_file;
+                        if operation.transfer.is_some() {
+                            operation.speed_samples.push_back(bytes_per_sec as f32);
+                            while operation.speed_samples.len() > 60 {
+                                operation.speed_samples.pop_front();
+                            }
+                        }
+                    }
+                }
+                FsMessage::ConflictRequest {
+                    op_id,
+                    info,
+                    response,
+                } => {
+                    if self
+                        .active_operation
+                        .as_ref()
+                        .is_some_and(|operation| operation.id == op_id)
+                        && self.conflict.is_none()
+                    {
+                        self.conflict = Some(ConflictState {
+                            op_id,
+                            info,
+                            response,
+                            apply_to_all: false,
+                        });
+                    } else {
+                        let _ = response.send(ConflictResponse {
+                            choice: ConflictChoice::Cancel,
+                            apply_to_all: false,
+                        });
                     }
                 }
                 FsMessage::OperationFinished { op_id, outcome } => {
+                    if self
+                        .conflict
+                        .as_ref()
+                        .is_some_and(|conflict| conflict.op_id == op_id)
+                        && let Some(conflict) = self.conflict.take()
+                    {
+                        let _ = conflict.response.send(ConflictResponse {
+                            choice: ConflictChoice::Cancel,
+                            apply_to_all: false,
+                        });
+                    }
                     let Some(operation) = self.active_operation.take() else {
                         continue;
                     };
@@ -665,7 +723,8 @@ impl HexplorerApp {
                         continue;
                     }
 
-                    let success = outcome.error.is_none() && outcome.errors.is_empty();
+                    let success =
+                        outcome.error.is_none() && outcome.errors.is_empty() && !outcome.cancelled;
                     if success {
                         if operation.clear_clipboard_on_success {
                             self.file_clipboard = None;
@@ -809,9 +868,13 @@ impl HexplorerApp {
                 outcome.errors.len(),
                 outcome.errors[0]
             ));
-            self.set_error(text);
+            if outcome.cancelled {
+                self.set_notice(text, false);
+            } else {
+                self.set_error(text);
+            }
         } else if !text.is_empty() {
-            self.set_notice(text, false);
+            self.set_notice(text, !outcome.cancelled);
         }
     }
 
@@ -834,11 +897,50 @@ impl HexplorerApp {
             title: title.into(),
             done: 0,
             total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            bytes_per_sec: 0.0,
+            current_file: PathBuf::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
+            started_at: Instant::now(),
+            speed_samples: VecDeque::new(),
+            transfer: None,
             clear_clipboard_on_success,
             clear_native_file_list_on_success: false,
             prune_clipboard_paths,
         });
         Some(op_id)
+    }
+
+    pub(crate) fn begin_transfer_operation(
+        &mut self,
+        sources: &[PathBuf],
+        target_dir: &Path,
+        mode: TransferMode,
+        clear_clipboard_on_success: bool,
+    ) -> Option<(u64, Arc<AtomicBool>, Arc<AtomicBool>)> {
+        let verb = if mode == TransferMode::Copy {
+            "Copiando"
+        } else {
+            "Moviendo"
+        };
+        let title = format!("{verb} {}…", count_elements(sources.len()));
+        let op_id = self.begin_operation(title, clear_clipboard_on_success, Vec::new())?;
+        let operation = self.active_operation.as_mut()?;
+        let origin = sources
+            .first()
+            .map(|source| source.parent().unwrap_or(source).to_path_buf())
+            .unwrap_or_else(|| target_dir.to_path_buf());
+        operation.transfer = Some(TransferInfo {
+            mode,
+            origin,
+            destination: target_dir.to_path_buf(),
+            source_count: sources.len(),
+        });
+        let cancel = operation.cancel.clone();
+        let pause = operation.pause.clone();
+        Some((op_id, cancel, pause))
     }
 
     pub(crate) fn refresh_tabs_for_dirs(&mut self, dirs: &[PathBuf]) {
@@ -1464,12 +1566,9 @@ impl HexplorerApp {
         } else {
             TransferMode::Move
         };
-        let title = if copy {
-            "Copiando elementos…"
-        } else {
-            "Moviendo elementos…"
-        };
-        let Some(op_id) = self.begin_operation(title, false, Vec::new()) else {
+        let Some((op_id, cancel, pause)) =
+            self.begin_transfer_operation(&paths, &target_dir, mode, false)
+        else {
             return;
         };
         if from_native_move
@@ -1481,10 +1580,14 @@ impl HexplorerApp {
         fs_ops::spawn_copy_move(
             self.ctx.clone(),
             self.fs_tx.clone(),
-            op_id,
-            paths,
-            target_dir,
-            mode,
+            TransferRequest {
+                op_id,
+                sources: paths,
+                target_dir,
+                mode,
+                cancel,
+                pause,
+            },
         );
     }
 
@@ -1502,6 +1605,7 @@ impl HexplorerApp {
             || self.settings_open
             || self.properties.is_some()
             || self.smb_login.is_some()
+            || self.conflict.is_some()
         {
             return;
         }
@@ -1596,6 +1700,12 @@ impl HexplorerApp {
         let popup_open = egui::Popup::is_any_open(&ctx);
 
         if !text_focus && !popup_open {
+            let switch_pane_tab =
+                ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab));
+            if switch_pane_tab && self.split_view {
+                self.focus_pane(!self.focused_left);
+            }
+
             let typed = ctx.input(|input| {
                 if input.modifiers.ctrl || input.modifiers.alt || input.modifiers.command {
                     String::new()
@@ -2229,6 +2339,19 @@ impl HexplorerApp {
         content_bg(self.dark_mode)
     }
 
+    pub(crate) fn overlay_open(&self) -> bool {
+        self.dialog.is_some()
+            || self.settings_open
+            || self.properties.is_some()
+            || self.smb_login.is_some()
+            || self.conflict.is_some()
+            || self.defender_result.is_some()
+    }
+
+    pub(crate) fn restore_view_focus(&mut self) {
+        self.ctx.memory_mut(|memory| memory.stop_text_input());
+    }
+
     pub(crate) fn visibility_options(&self) -> VisibilityOptions {
         VisibilityOptions {
             show_hidden: self.config.show_hidden,
@@ -2286,6 +2409,7 @@ impl HexplorerApp {
 
 impl eframe::App for HexplorerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let overlay_before = self.overlay_open();
         self.poll_fs_messages();
         self.poll_search_messages();
         self.poll_preview_messages();
@@ -2301,12 +2425,17 @@ impl eframe::App for HexplorerApp {
         self.show_sidebar(ui);
         self.show_preview_panel(ui);
         self.show_central(ui);
+        self.show_transfer_window();
         self.show_dialog();
         self.show_settings();
         self.show_properties();
         self.show_defender_result();
         self.show_smb_login();
+        self.show_conflict();
         self.maybe_start_native_drag(frame);
+        if overlay_before && !self.overlay_open() {
+            self.restore_view_focus();
+        }
         self.sync_file_watcher();
     }
 
@@ -2320,9 +2449,25 @@ pub(crate) struct OperationState {
     pub(crate) title: String,
     pub(crate) done: usize,
     pub(crate) total: usize,
+    pub(crate) bytes_done: u64,
+    pub(crate) bytes_total: u64,
+    pub(crate) bytes_per_sec: f64,
+    pub(crate) current_file: PathBuf,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) pause: Arc<AtomicBool>,
+    pub(crate) started_at: Instant,
+    pub(crate) speed_samples: VecDeque<f32>,
+    pub(crate) transfer: Option<TransferInfo>,
     pub(crate) clear_clipboard_on_success: bool,
     pub(crate) clear_native_file_list_on_success: bool,
     pub(crate) prune_clipboard_paths: Vec<PathBuf>,
+}
+
+pub(crate) struct TransferInfo {
+    pub(crate) mode: TransferMode,
+    pub(crate) origin: PathBuf,
+    pub(crate) destination: PathBuf,
+    pub(crate) source_count: usize,
 }
 
 #[derive(Default)]

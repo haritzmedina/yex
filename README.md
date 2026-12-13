@@ -3,7 +3,7 @@
 Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 `eframe`/`egui`.
 
-## Estado actual: Fase 10 completada
+## Estado actual: Fase 11 completada
 
 ### Navegación
 
@@ -67,8 +67,15 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 
 - Selección simple y múltiple (`Ctrl+clic`, `Shift+clic`, `Ctrl+A`).
 - Copiar (`Ctrl+C`), cortar (`Ctrl+X`) y pegar (`Ctrl+V`).
-- Resolución automática de conflictos: `archivo - copia.ext`,
-  `archivo - copia (2).ext`, etc.
+- Copia y movimiento por bloques de 512 KB con cancelación instantánea: al
+  cancelar se elimina el archivo parcial y nunca se espera a terminar un archivo
+  grande. Los movimientos dentro de la misma unidad siguen usando `rename`.
+- Ventana flotante no bloqueante para transferencias que superan 400 ms, 50 MB o
+  varios elementos: archivo actual, porcentaje, bytes, ETA, gráfica de velocidad
+  en tiempo real, pausa/reanudación y cancelación con `Esc` si tiene el foco.
+- Diálogo de conflicto de nombres con comparativa de origen y destino. Permite
+  **Reemplazar** (`R`), **Omitir** (`O`) o **Mantener ambos** (`M`), creando
+  `nombre (2).ext`; `A` activa la decisión para los siguientes conflictos.
 - Renombrar con `F2` mediante diálogo.
 - Crear carpeta con `Ctrl+Shift+N`.
 - Enviar a la Papelera de reciclaje con `Supr` (`trash::delete_all`).
@@ -145,15 +152,20 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 - El panel activo se resalta con borde de acento e indicador **ACTIVO**.
 - La barra de estado indica qué panel tiene el foco.
 - Navegación por teclado fluida: flechas, `Home`/`End`, `Enter`, `Backspace`,
-  historial y operaciones de archivos.
+  historial y operaciones de archivos. `Tab` alterna el panel izquierdo y derecho
+  en modo doble panel.
+- Todos los modales (conflictos, borrado, renombrar, nuevo archivo, propiedades,
+  login SMB y ajustes) permiten moverse con `Tab`, `Shift+Tab` y flechas, activar
+  con `Enter` o `Espacio`, muestran un anillo de foco y se cancelan con `Esc`.
+  Al cerrarlos, el foco vuelve al visor de archivos.
 
 Toda la E/S (lectura de directorios, observación del sistema de archivos,
 etiquetas de volumen, detección de programas, importación de accesos de Windows,
 búsqueda, miniaturas, cálculo del tamaño de carpetas, análisis de Defender,
-copia/movimiento recursivo, drag & drop, papelera, borrado, renombrado,
-previsualizaciones, apertura de archivos y portapapeles) se ejecuta en hilos de
-trabajo. La configuración se guarda de forma atómica mediante un escritor
-dedicado. La UI solo recibe mensajes y repinta cuando llegan resultados.
+transferencias por bloques con telemetría, drag & drop, papelera, borrado,
+renombrado, previsualizaciones, apertura de archivos y portapapeles) se ejecuta
+en hilos de trabajo. La configuración se guarda de forma atómica mediante un
+escritor dedicado. La UI solo recibe mensajes y repinta cuando llegan resultados.
 
 ## Atajos
 
@@ -172,6 +184,10 @@ dedicado. La UI solo recibe mensajes y repinta cuando llegan resultados.
 | `Shift+Supr` | Eliminar permanentemente |
 | `F3` | Activar/desactivar doble panel |
 | `F6` | Cambiar el panel activo |
+| `Tab` | Alternar entre panel izquierdo y derecho en doble panel |
+| `R` / `O` / `M` | Reemplazar / omitir / mantener ambos en un conflicto |
+| `A` | Aplicar la decisión a los siguientes conflictos |
+| `Esc` | Cancelar el modal o la transferencia con foco |
 | Arrastrar entre paneles | Mover en la misma unidad / copiar entre unidades |
 | `Ctrl` + arrastrar | Copiar siempre |
 | `Ctrl+Shift+F` | Activar/desactivar búsqueda recursiva |
@@ -302,6 +318,7 @@ configuración.
 - `src/ui/icons.rs`: iconos vectoriales.
 - `src/ui/theme.rs`: temas, colores y estilos.
 - `src/ui/toolbar.rs`: barra superior, pestañas y navegación.
+- `src/ui/transfer.rs`: ventana flotante de progreso, velocidad y controles.
 - `src/ui/sidebar.rs`: accesos rápidos, fijados, unidades y red.
 - `src/ui/views.rs`: vistas Detalles/Lista/Iconos, drag & drop y menús.
 - `src/ui/modals.rs`: Ajustes, diálogos y Propiedades.

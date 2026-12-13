@@ -135,24 +135,23 @@ impl HexplorerApp {
             ClipboardMode::Cut => TransferMode::Move,
         };
         let moving = matches!(clipboard.mode, ClipboardMode::Cut);
-        let verb = if moving { "Moviendo" } else { "Copiando" };
-        let title = format!("{verb} {}…", count_elements(clipboard.paths.len()));
-
-        let Some(op_id) = self.begin_operation(
-            title,
-            matches!(clipboard.mode, ClipboardMode::Cut),
-            Vec::new(),
-        ) else {
+        let Some((op_id, cancel, pause)) =
+            self.begin_transfer_operation(&clipboard.paths, &target_dir, mode, moving)
+        else {
             return;
         };
 
         fs_ops::spawn_copy_move(
             self.ctx.clone(),
             self.fs_tx.clone(),
-            op_id,
-            clipboard.paths,
-            target_dir,
-            mode,
+            fs_ops::TransferRequest {
+                op_id,
+                sources: clipboard.paths,
+                target_dir,
+                mode,
+                cancel,
+                pause,
+            },
         );
     }
 
