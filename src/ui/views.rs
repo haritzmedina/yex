@@ -14,21 +14,73 @@ use crate::fs_ops::EntryInfo;
 use crate::integrations::{self, AvailableIntegrations, IntegrationAction, TerminalShell};
 use crate::state::tab::{ContextAction, Marquee, SortColumn, Tab, TabAction, TabUiOptions};
 use crate::thumbnails::{self, ThumbnailCache};
-use crate::ui::icons::{paint_entry_icon, paint_file_icon};
+use crate::ui::icons::paint_entry_icon;
 use crate::ui::theme::{content_bg, pane_frame};
 use crate::util::{format_optional_datetime, format_size, path_key, path_kind_label, same_volume};
 
 const ROW_HEIGHT: f32 = 24.0;
 const HEADER_HEIGHT: f32 = 26.0;
 
-struct DragPayload {
-    source_tab_id: u64,
-    paths: Vec<PathBuf>,
+pub(crate) struct DragPayload {
+    pub(crate) source_tab_id: u64,
+    pub(crate) paths: Vec<PathBuf>,
 }
 
 fn drop_is_copy(ctx: &egui::Context, paths: &[PathBuf], target_dir: &Path) -> bool {
     ctx.input(|input| input.modifiers.ctrl)
         || paths.iter().any(|path| !same_volume(path, target_dir))
+}
+
+fn external_files_active(ctx: &egui::Context) -> bool {
+    ctx.input(|input| !input.raw.hovered_files.is_empty())
+}
+
+fn external_pointer_over(ctx: &egui::Context, rect: egui::Rect) -> bool {
+    ctx.input(|input| {
+        input
+            .pointer
+            .hover_pos()
+            .is_some_and(|position| rect.contains(position))
+    })
+}
+
+fn external_drop_on_rect(ctx: &egui::Context, rect: egui::Rect) -> Option<Vec<PathBuf>> {
+    let paths: Vec<PathBuf> = ctx.input(|input| {
+        input
+            .raw
+            .dropped_files
+            .iter()
+            .map(|file| file.path().to_path_buf())
+            .collect()
+    });
+    if paths.is_empty() || !external_pointer_over(ctx, rect) {
+        return None;
+    }
+    Some(paths)
+}
+
+fn paint_entry_visual(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    entry: &EntryInfo,
+    dark_mode: bool,
+    thumbnails: &mut ThumbnailCache,
+    large: bool,
+) {
+    if !entry.is_dir
+        && let Some(texture) = thumbnails.file_icon(ctx, &entry.path, large)
+    {
+        painter.image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return;
+    }
+
+    paint_entry_icon(painter, rect, entry.is_dir, &entry.name, dark_mode);
 }
 
 fn paint_drop_target(painter: &egui::Painter, rect: egui::Rect) {
@@ -289,6 +341,50 @@ impl HexplorerApp {
 
         let tab_id = self.tabs[tab_index].id;
         let current_dir = self.tabs[tab_index].current_dir.clone();
+
+        if external_files_active(ui.ctx()) && external_pointer_over(ui.ctx(), pane_rect) {
+            let hovered_paths: Vec<PathBuf> = ui.input(|input| {
+                input
+                    .raw
+                    .hovered_files
+                    .iter()
+                    .filter_map(|file| file.path.clone())
+                    .collect()
+            });
+            let copy = drop_is_copy(ui.ctx(), &hovered_paths, &current_dir);
+            let painter = ui.painter();
+            painter.rect_filled(
+                pane_rect.shrink(2.0),
+                egui::CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(64, 132, 235, 22),
+            );
+            painter.rect_stroke(
+                pane_rect.shrink(2.0),
+                egui::CornerRadius::same(6),
+                Stroke::new(2.0, Color32::from_rgb(74, 144, 240)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                pane_rect.center_bottom() - Vec2::new(0.0, 14.0),
+                Align2::CENTER_BOTTOM,
+                format!(
+                    "Suelta para {} en {}",
+                    if copy { "copiar" } else { "mover" },
+                    current_dir.display()
+                ),
+                FontId::proportional(12.0),
+                ui.visuals().strong_text_color(),
+            );
+        }
+        if let Some(paths) = external_drop_on_rect(ui.ctx(), pane_rect) {
+            let copy = drop_is_copy(ui.ctx(), &paths, &current_dir);
+            return Some(TabAction::ExternalDrop {
+                paths,
+                target_dir: current_dir,
+                copy,
+            });
+        }
+
         if egui::DragAndDrop::has_payload_of_type::<DragPayload>(ui.ctx()) {
             let pane_response = ui.interact(
                 pane_rect,
@@ -473,8 +569,8 @@ impl Tab {
         }
 
         match options.view_mode {
-            ViewMode::Details => self.show_table(ui, options),
-            ViewMode::List => self.show_list(ui, options),
+            ViewMode::Details => self.show_table(ui, options, thumbnails),
+            ViewMode::List => self.show_list(ui, options, thumbnails),
             ViewMode::SmallIcons => self.show_icons(ui, options, thumbnails, false),
             ViewMode::LargeIcons => self.show_icons(ui, options, thumbnails, true),
         }
@@ -538,6 +634,7 @@ impl Tab {
         &mut self,
         ui: &mut egui::Ui,
         options: &TabUiOptions<'_>,
+        thumbnails: &mut ThumbnailCache,
     ) -> Option<TabAction> {
         let search_active = self.search.active;
         let mut sort_click: Option<SortColumn> = None;
@@ -730,7 +827,17 @@ impl Tab {
 
                     row.col(|ui| {
                         ui.horizontal(|ui| {
-                            paint_file_icon(ui, entry.is_dir, &entry.name);
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            paint_entry_visual(
+                                ui.ctx(),
+                                ui.painter(),
+                                icon_rect,
+                                entry,
+                                ui.visuals().dark_mode,
+                                thumbnails,
+                                false,
+                            );
                             if search_active && let Some(location) = &entry.relative_location {
                                 ui.vertical(|ui| {
                                     let name_response = ui.add(
@@ -822,6 +929,22 @@ impl Tab {
                         });
                     }
                     if entry.is_dir {
+                        if external_files_active(&response.ctx)
+                            && external_pointer_over(&response.ctx, response.rect)
+                        {
+                            paint_drop_target(
+                                &response.ctx.layer_painter(response.layer_id),
+                                response.rect,
+                            );
+                        }
+                        if let Some(paths) = external_drop_on_rect(&response.ctx, response.rect) {
+                            let copy = drop_is_copy(&response.ctx, &paths, &entry.path);
+                            drop_action = Some(TabAction::ExternalDrop {
+                                paths,
+                                target_dir: entry.path.clone(),
+                                copy,
+                            });
+                        }
                         if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
                             && payload.source_tab_id != self.id
                         {
@@ -904,6 +1027,7 @@ impl Tab {
         &mut self,
         ui: &mut egui::Ui,
         options: &TabUiOptions<'_>,
+        thumbnails: &mut ThumbnailCache,
     ) -> Option<TabAction> {
         let search_active = self.search.active;
         let mut row_click: Option<(usize, bool, Modifiers)> = None;
@@ -972,12 +1096,14 @@ impl Tab {
                     egui::pos2(rect.left() + 17.0, rect.center().y),
                     Vec2::splat(16.0),
                 );
-                paint_entry_icon(
+                paint_entry_visual(
+                    ui.ctx(),
                     &painter,
                     icon_rect,
-                    entry.is_dir,
-                    &entry.name,
+                    entry,
                     ui.visuals().dark_mode,
+                    thumbnails,
+                    false,
                 );
 
                 let display_name =
@@ -1055,6 +1181,17 @@ impl Tab {
                     });
                 }
                 if entry.is_dir {
+                    if external_files_active(ui.ctx()) && external_pointer_over(ui.ctx(), rect) {
+                        paint_drop_target(ui.painter(), rect);
+                    }
+                    if let Some(paths) = external_drop_on_rect(ui.ctx(), rect) {
+                        let copy = drop_is_copy(ui.ctx(), &paths, &entry.path);
+                        drop_action = Some(TabAction::ExternalDrop {
+                            paths,
+                            target_dir: entry.path.clone(),
+                            copy,
+                        });
+                    }
                     if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
                         && payload.source_tab_id != self.id
                     {
@@ -1246,15 +1383,17 @@ impl Tab {
                                 }
                             }
                             if !painted_thumbnail {
-                                paint_entry_icon(
+                                paint_entry_visual(
+                                    ui.ctx(),
                                     &painter,
                                     egui::Rect::from_center_size(
                                         thumb_area.center(),
                                         Vec2::splat(58.0),
                                     ),
-                                    entry.is_dir,
-                                    &entry.name,
+                                    entry,
                                     visuals.dark_mode,
+                                    thumbnails,
+                                    true,
                                 );
                             }
 
@@ -1290,12 +1429,14 @@ impl Tab {
                                 egui::pos2(rect.left() + 16.0, rect.center().y),
                                 Vec2::splat(20.0),
                             );
-                            paint_entry_icon(
+                            paint_entry_visual(
+                                ui.ctx(),
                                 &painter,
                                 icon_rect,
-                                entry.is_dir,
-                                &entry.name,
+                                entry,
                                 visuals.dark_mode,
+                                thumbnails,
+                                false,
                             );
                             let name_area = egui::Rect::from_min_max(
                                 egui::pos2(rect.left() + 31.0, rect.top()),
@@ -1329,6 +1470,19 @@ impl Tab {
                             });
                         }
                         if entry.is_dir {
+                            if external_files_active(ui.ctx())
+                                && external_pointer_over(ui.ctx(), rect)
+                            {
+                                paint_drop_target(ui.painter(), rect);
+                            }
+                            if let Some(paths) = external_drop_on_rect(ui.ctx(), rect) {
+                                let copy = drop_is_copy(ui.ctx(), &paths, &entry.path);
+                                drop_action = Some(TabAction::ExternalDrop {
+                                    paths,
+                                    target_dir: entry.path.clone(),
+                                    copy,
+                                });
+                            }
                             if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
                                 && payload.source_tab_id != self.id
                             {
@@ -1852,4 +2006,62 @@ fn entry_context_menu(
     }
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct TestDroppedFile(PathBuf);
+
+    impl egui::DroppedFile for TestDroppedFile {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn external_drop_respects_pointer_and_target_rect() {
+        let path = PathBuf::from(r"C:\temp\archivo.txt");
+        let raw = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(egui::pos2(20.0, 20.0))],
+            dropped_files: vec![std::sync::Arc::new(TestDroppedFile(path.clone()))],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(raw, |ui| {
+            let ctx = ui.ctx();
+            let inside = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+            let outside =
+                egui::Rect::from_min_max(egui::pos2(200.0, 200.0), egui::pos2(300.0, 300.0));
+            assert_eq!(external_drop_on_rect(ctx, inside), Some(vec![path.clone()]));
+            assert_eq!(external_drop_on_rect(ctx, outside), None);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn external_hover_is_detected_from_raw_input() {
+        let raw = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(egui::pos2(20.0, 20.0))],
+            hovered_files: vec![egui::HoveredFile {
+                path: Some(PathBuf::from(r"C:\temp\archivo.txt")),
+                mime: "text/plain".to_owned(),
+            }],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(raw, |ui| {
+            let ctx = ui.ctx();
+            let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+            assert!(external_files_active(ctx));
+            assert!(external_pointer_over(ctx, rect));
+        });
+        output.textures_delta.clear();
+    }
 }

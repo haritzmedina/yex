@@ -20,10 +20,10 @@ fn main() {
         resource.set("CompanyName", "hexplorer");
         resource.set("LegalCopyright", "Copyright © 2026 hexplorer");
         resource.set("OriginalFilename", "hexplorer.exe");
-        resource.set("FileVersion", "0.1.0.0");
-        resource.set("ProductVersion", "0.1.0.0");
-        // 0.1.0.0: versión mayor 0, menor 1, revisión 0 y build 0.
-        let version = 0x0000_0001_0000_0000;
+        resource.set("FileVersion", "0.2.0.0");
+        resource.set("ProductVersion", "0.2.0.0");
+        // 0.2.0.0: versión mayor 0, menor 2, revisión 0 y build 0.
+        let version = 0x0000_0002_0000_0000;
         resource.set_version_info(winresource::VersionInfo::FILEVERSION, version);
         resource.set_version_info(winresource::VersionInfo::PRODUCTVERSION, version);
 

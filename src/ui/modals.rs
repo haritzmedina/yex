@@ -8,6 +8,7 @@ use eframe::egui::{self, Align, Key, Layout, RichText, TextStyle, Vec2};
 
 use crate::app::HexplorerApp;
 use crate::config::{ThemeMode, ViewMode};
+use crate::explorer_default::{self, ExplorerDefaultStatus};
 use crate::fs_ops::{self, PropertiesData};
 use crate::ui::theme::{apply_theme, detect_system_dark, effective_dark, text_edit_bg};
 use crate::util::{
@@ -389,6 +390,8 @@ impl HexplorerApp {
         let mut vscode_path = integrations.vscode.path.display().to_string();
         let mut detect_integrations = false;
         let mut import_pins = false;
+        let mut explorer_action: Option<bool> = None;
+        let explorer_status = explorer_default::status();
         let current_dir = self.active().current_dir.clone();
         let pinned_before = self.config.favorites.clone();
         let mut pin_current = false;
@@ -459,6 +462,53 @@ impl HexplorerApp {
                 ui.checkbox(&mut columns.modified, "Fecha de modificación");
                 ui.checkbox(&mut columns.created, "Fecha de creación");
                 ui.checkbox(&mut columns.kind, "Tipo");
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Explorador de carpetas predeterminado").strong());
+                match explorer_status {
+                    ExplorerDefaultStatus::Hexplorer => {
+                        ui.label(
+                            RichText::new("hexplorer está registrado para abrir carpetas.")
+                                .color(ui.visuals().hyperlink_color),
+                        );
+                    }
+                    ExplorerDefaultStatus::Other => {
+                        ui.label(
+                            RichText::new(
+                                "Hay otra asociación de usuario para abrir carpetas. \
+                                 Puedes sustituirla por hexplorer.",
+                            )
+                            .weak(),
+                        );
+                    }
+                    ExplorerDefaultStatus::Missing => {
+                        ui.label(
+                            RichText::new("Ahora mismo se usa el Explorador de Windows.").weak(),
+                        );
+                    }
+                }
+                ui.label(
+                    RichText::new(
+                        "Solo afecta al usuario actual (HKCU) y es reversible con este botón. \
+                         No requiere permisos de administrador.",
+                    )
+                    .weak()
+                    .size(10.5),
+                );
+                let (button_text, enable_default_explorer) =
+                    if explorer_status == ExplorerDefaultStatus::Hexplorer {
+                        ("Restaurar Explorador de Windows", false)
+                    } else {
+                        (
+                            "Establecer como explorador de carpetas predeterminado",
+                            true,
+                        )
+                    };
+                if ui.button(button_text).clicked() {
+                    explorer_action = Some(enable_default_explorer);
+                }
 
                 ui.add_space(10.0);
                 ui.separator();
@@ -691,6 +741,25 @@ impl HexplorerApp {
 
         if detect_integrations {
             self.start_integration_detection(true);
+        }
+
+        if let Some(enable) = explorer_action {
+            let result = if enable {
+                explorer_default::enable()
+            } else {
+                explorer_default::restore()
+            };
+            match result {
+                Ok(()) => self.set_notice(
+                    if enable {
+                        "hexplorer establecido como explorador de carpetas. Puedes restaurarlo desde Ajustes."
+                    } else {
+                        "Explorador de Windows restaurado para abrir carpetas."
+                    },
+                    false,
+                ),
+                Err(error) => self.set_error(error),
+            }
         }
 
         if let Some(path) = remove_pin

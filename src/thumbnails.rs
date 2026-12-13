@@ -12,6 +12,8 @@ use std::thread;
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
+use crate::file_icons::FileIconCache;
+
 pub const MAX_THUMBNAILS: usize = 200;
 
 const MAX_IN_FLIGHT: usize = 4;
@@ -44,6 +46,7 @@ pub struct ThumbnailCache {
     entries: HashMap<PathBuf, CacheEntry>,
     lru: VecDeque<PathBuf>,
     pending: HashSet<PathBuf>,
+    file_icons: FileIconCache,
 }
 
 impl Default for ThumbnailCache {
@@ -61,6 +64,7 @@ impl ThumbnailCache {
             entries: HashMap::new(),
             lru: VecDeque::new(),
             pending: HashSet::new(),
+            file_icons: FileIconCache::new(),
         }
     }
 
@@ -114,6 +118,17 @@ impl ThumbnailCache {
             }
             self.trim();
         }
+        self.file_icons.poll(ctx);
+    }
+
+    /// Devuelve el icono nativo asociado a un archivo.
+    pub fn file_icon(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        large: bool,
+    ) -> Option<TextureHandle> {
+        self.file_icons.texture(ctx, path, large)
     }
 
     /// Devuelve la textura marcándola como la más reciente de la LRU.

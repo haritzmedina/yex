@@ -26,7 +26,7 @@ use crate::ui::modals::{DefenderResultState, Dialog, PropertiesState};
 use crate::ui::sidebar::{QuickLink, default_quick_links, favorites_from_config};
 use crate::ui::theme::{apply_theme, chrome_bg, content_bg, detect_system_dark, effective_dark};
 use crate::ui::toolbar::ToolbarAction;
-use crate::ui::views::pinned_key;
+use crate::ui::views::{DragPayload, pinned_key};
 use crate::util::{
     count_elements, count_selected, format_modified, format_size, path_is_within, same_path,
     user_home,
@@ -53,6 +53,7 @@ pub struct HexplorerApp {
     pub(crate) drives_loading: bool,
     pub(crate) file_watcher: Option<FileWatcher>,
     pub(crate) native_paste_down: bool,
+    pub(crate) native_drag_active: bool,
     pub(crate) dragging_tab: Option<usize>,
     pub(crate) tab_drag_delta: f32,
     pub(crate) quick_links: Vec<QuickLink>,
@@ -85,7 +86,11 @@ pub struct HexplorerApp {
 }
 
 impl HexplorerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_path: Option<PathBuf>,
+        initial_select: Option<PathBuf>,
+    ) -> Self {
         let ctx = cc.egui_ctx.clone();
         let file_watcher = FileWatcher::new(&ctx).ok();
         let config = Config::load();
@@ -116,6 +121,7 @@ impl HexplorerApp {
             drives_loading: false,
             file_watcher,
             native_paste_down: false,
+            native_drag_active: false,
             dragging_tab: None,
             tab_drag_delta: 0.0,
             quick_links: default_quick_links(),
@@ -149,6 +155,11 @@ impl HexplorerApp {
 
         let initial = initial_path.unwrap_or_else(initial_directory);
         app.open_new_tab(initial);
+        if let Some(select) = initial_select
+            && let Some(tab) = app.tabs.first_mut()
+        {
+            tab.pending_select = Some(select);
+        }
         app.request_drives();
         app.start_integration_detection(false);
         app
@@ -385,6 +396,7 @@ impl HexplorerApp {
             tab.filter_select_all = false;
             tab.type_ahead.clear();
             tab.type_ahead_at = None;
+            tab.pending_select = None;
             tab.entries.clear();
             tab.order.clear();
             tab.visible.clear();
@@ -555,6 +567,7 @@ impl HexplorerApp {
                         Ok(entries) => {
                             tab.error = None;
                             tab.set_entries(entries);
+                            tab.select_pending();
                         }
                         Err(error) => {
                             tab.entries.clear();
@@ -1389,6 +1402,11 @@ impl HexplorerApp {
                     self.drop_paths(paths, target_dir, copy, false);
                 }
             }
+            TabAction::ExternalDrop {
+                paths,
+                target_dir,
+                copy,
+            } => self.drop_paths(paths, target_dir, copy, false),
         }
     }
 
@@ -2145,10 +2163,57 @@ impl HexplorerApp {
             show_system: self.config.show_system,
         }
     }
+
+    fn maybe_start_native_drag(&mut self, frame: &eframe::Frame) {
+        if self.native_drag_active {
+            return;
+        }
+        let Some(payload) = egui::DragAndDrop::payload::<DragPayload>(&self.ctx) else {
+            return;
+        };
+        let pointer_left_window = self.ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::PointerGone))
+                || input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|position| !input.content_rect().contains(position))
+        });
+        let primary_down = self.ctx.input(|input| input.pointer.primary_down());
+        if !pointer_left_window || !primary_down {
+            return;
+        }
+
+        let paths = payload.paths.clone();
+        if paths.is_empty() {
+            return;
+        }
+        egui::DragAndDrop::clear_payload(&self.ctx);
+        self.native_drag_active = true;
+        let ctx = self.ctx.clone();
+        let result = drag::start_drag(
+            frame,
+            drag::DragItem::Files(paths),
+            drag::Image::Raw(include_bytes!("../assets/drag-preview.png").to_vec()),
+            move |_result, _position| ctx.request_repaint(),
+            drag::Options {
+                mode: drag::DragMode::Copy,
+                ..Default::default()
+            },
+        );
+        self.native_drag_active = false;
+        if let Err(error) = result {
+            self.set_error(format!(
+                "No se pudo iniciar el arrastre hacia otra aplicación: {error}"
+            ));
+        }
+    }
 }
 
 impl eframe::App for HexplorerApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.poll_fs_messages();
         self.poll_search_messages();
         self.poll_preview_messages();
@@ -2168,6 +2233,7 @@ impl eframe::App for HexplorerApp {
         self.show_settings();
         self.show_properties();
         self.show_defender_result();
+        self.maybe_start_native_drag(frame);
         self.sync_file_watcher();
     }
 

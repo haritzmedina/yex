@@ -3,7 +3,7 @@
 ;   iscc.exe installer\hexplorer.iss
 
 #define MyAppName "hexplorer"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "hexplorer"
 #define MyAppExeName "hexplorer.exe"
 #define MyAppId "{{6E2E0F5A-7B2C-4A91-9D3B-2F6A1C8E4B77}"
@@ -28,6 +28,10 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 CloseApplications=yes
 RestartApplications=no
+VersionInfoVersion=0.2.0.0
+VersionInfoProductVersion=0.2.0.0
+VersionInfoDescription=Instalador de hexplorer
+VersionInfoCompany=hexplorer
 
 [Languages]
 Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"

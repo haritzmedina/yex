@@ -415,11 +415,6 @@ pub(crate) fn paint_link_icon(
     }
 }
 
-pub(crate) fn paint_file_icon(ui: &mut egui::Ui, is_dir: bool, name: &str) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-    paint_entry_icon(ui.painter(), rect, is_dir, name, ui.visuals().dark_mode);
-}
-
 pub(crate) fn paint_entry_icon(
     painter: &egui::Painter,
     rect: egui::Rect,

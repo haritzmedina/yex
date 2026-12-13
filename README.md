@@ -3,7 +3,7 @@
 Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 `eframe`/`egui`.
 
-## Estado actual: Fase 8 completada
+## Estado actual: Fase 9 completada
 
 ### Navegación
 
@@ -34,6 +34,15 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
   tooltips para navegación, búsqueda recursiva, vista previa, modo de vista y
   ajustes.
 - Vistas **Detalles**, **Lista**, **Iconos pequeños** e **Iconos grandes**.
+- Al ordenar por **fecha de modificación** o **creación**, carpetas y archivos se
+  mezclan estrictamente por fecha; por nombre, tamaño y tipo las carpetas siguen
+  apareciendo primero.
+- Iconos nativos de Windows según la aplicación asociada a cada extensión
+  (`SHGetFileInfoW`), con caché por extensión y carga en segundo plano para
+  `.exe`, `.ico` y `.lnk`. Si falla, se usan los iconos vectoriales internos.
+- Drag & drop externo: recibe archivos de Explorer/Chrome con resaltado del
+  destino (carpeta actual o carpeta bajo el cursor) y permite arrastrar la
+  selección fuera de hexplorer hacia otras aplicaciones.
 - En Detalles, columnas opcionales de tamaño, fecha de modificación, fecha de
   creación y tipo, configurables desde la cabecera o desde Ajustes.
 - Tabla virtualizada y cuadrícula virtualizada, ambas ordenables.
@@ -169,6 +178,18 @@ cargo run
 cargo run -- "E:\ruta\inicial"
 ```
 
+También acepta archivos y el formato de Explorer, abriendo la carpeta padre con
+el elemento seleccionado:
+
+```powershell
+hexplorer.exe "C:\ruta\archivo.txt"
+hexplorer.exe /select,"C:\ruta\archivo.txt"
+```
+
+En **Ajustes** se puede establecer hexplorer como explorador de carpetas del
+usuario actual o restaurar el Explorador de Windows; el cambio solo afecta a
+`HKCU` y es reversible.
+
 ## Compilar y verificar
 
 ```powershell
@@ -266,10 +287,13 @@ los accesos directos, conservando la configuración.
 - `src/fs_ops.rs`: operaciones de sistema de archivos en segundo plano.
 - `src/watcher.rs`: observador `notify` con debounce.
 - `src/native_clipboard.rs`: integración `CF_HDROP` con Windows.
+- `src/file_icons.rs`: iconos nativos de Windows con caché por extensión/ruta.
+- `src/explorer_default.rs`: asociación reversible de carpetas en `HKCU`.
 - `src/shell.rs`: diálogo nativo de propiedades de Windows (`ShellExecuteExW`).
 - `build.rs`: icono y metadatos del ejecutable con `winresource`.
 - `.cargo/config.toml`: enlace estático del runtime de C en Windows.
 - `assets/icon.ico`: icono de la aplicación y del instalador.
+- `assets/drag-preview.png`: previsualización del arrastre nativo.
 - `installer/`: `install.ps1`, `uninstall.ps1` y `hexplorer.iss` para Inno Setup.
 - `src/search.rs`: búsqueda recursiva cancelable con `ignore`.
 - `src/preview.rs`: previsualizaciones asíncronas de texto e imágenes.

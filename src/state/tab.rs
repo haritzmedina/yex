@@ -14,6 +14,7 @@ use crate::config::{ColumnSettings, ViewMode};
 use crate::fs_ops::EntryInfo;
 use crate::integrations::{AvailableIntegrations, IntegrationAction};
 use crate::search;
+use crate::util::same_path;
 
 const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(800);
 
@@ -28,6 +29,11 @@ pub(crate) enum TabAction {
     SetColumns(ColumnSettings),
     Drop {
         source_tab_id: u64,
+        paths: Vec<PathBuf>,
+        target_dir: PathBuf,
+        copy: bool,
+    },
+    ExternalDrop {
         paths: Vec<PathBuf>,
         target_dir: PathBuf,
         copy: bool,
@@ -137,6 +143,7 @@ pub(crate) struct Tab {
     pub(crate) filter_select_all: bool,
     pub(crate) type_ahead: String,
     pub(crate) type_ahead_at: Option<Instant>,
+    pub(crate) pending_select: Option<PathBuf>,
     pub(crate) marquee: Option<Marquee>,
     pub(crate) search: SearchState,
 }
@@ -171,6 +178,7 @@ impl Tab {
             filter_select_all: false,
             type_ahead: String::new(),
             type_ahead_at: None,
+            pending_select: None,
             marquee: None,
             search: SearchState::default(),
         }
@@ -198,6 +206,25 @@ impl Tab {
         self.entries = entries;
         self.rebuild_order();
         self.rebuild_visible();
+    }
+
+    /// Selecciona y hace visible el archivo solicitado al abrir la pestaña.
+    pub(crate) fn select_pending(&mut self) {
+        let Some(path) = self.pending_select.take() else {
+            return;
+        };
+        let entries = if self.search.active {
+            &self.search.results
+        } else {
+            &self.entries
+        };
+        let Some(entry) = entries.iter().find(|entry| same_path(&entry.path, &path)) else {
+            return;
+        };
+        self.selected.clear();
+        self.selected.insert(entry.path.clone());
+        self.anchor = Some(entry.path.clone());
+        self.scroll_to_selected = true;
     }
 
     pub(crate) fn active_entries(&self) -> &[EntryInfo] {
@@ -610,7 +637,14 @@ fn compare_entries(
     column: SortColumn,
     ascending: bool,
 ) -> Ordering {
-    let folders = right.is_dir.cmp(&left.is_dir);
+    // Al ordenar por fecha se mezclan carpetas y archivos; en el resto de
+    // columnas las carpetas siguen apareciendo primero.
+    let by_date = matches!(column, SortColumn::Modified | SortColumn::Created);
+    let folders = if by_date {
+        Ordering::Equal
+    } else {
+        right.is_dir.cmp(&left.is_dir)
+    };
     if folders != Ordering::Equal {
         return folders;
     }
@@ -667,6 +701,63 @@ mod tests {
             modified: None,
             relative_location: None,
         }
+    }
+
+    fn dated_entry(name: &str, is_dir: bool, seconds: u64) -> EntryInfo {
+        let mut entry = entry(name);
+        entry.is_dir = is_dir;
+        entry.modified = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+        entry.created = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+        entry
+    }
+
+    #[test]
+    fn date_sort_mixes_folders_and_files_but_name_keeps_folders_first() {
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        tab.set_entries(vec![
+            dated_entry("carpeta_vieja", true, 10),
+            dated_entry("archivo_nuevo.txt", false, 30),
+            dated_entry("carpeta_nueva", true, 20),
+            dated_entry("archivo_viejo.txt", false, 5),
+        ]);
+
+        tab.sort_column = SortColumn::Modified;
+        tab.sort_ascending = true;
+        tab.rebuild_order();
+        tab.rebuild_visible();
+        let names: Vec<&str> = tab
+            .visible
+            .iter()
+            .filter_map(|&index| tab.entries.get(index).map(|entry| entry.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "archivo_viejo.txt",
+                "carpeta_vieja",
+                "carpeta_nueva",
+                "archivo_nuevo.txt"
+            ]
+        );
+
+        tab.sort_column = SortColumn::Name;
+        tab.sort_ascending = true;
+        tab.rebuild_order();
+        tab.rebuild_visible();
+        let names: Vec<&str> = tab
+            .visible
+            .iter()
+            .filter_map(|&index| tab.entries.get(index).map(|entry| entry.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "carpeta_nueva",
+                "carpeta_vieja",
+                "archivo_nuevo.txt",
+                "archivo_viejo.txt"
+            ]
+        );
     }
 
     #[test]
