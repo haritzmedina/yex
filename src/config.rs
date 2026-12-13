@@ -117,6 +117,8 @@ pub struct Config {
     pub network_links: Vec<PathBuf>,
     /// Muestra velocidad, ETA y gráfica en el panel de transferencias.
     pub transfer_details: bool,
+    /// Comprueba si hay actualizaciones al iniciar la aplicación.
+    pub auto_check_updates: bool,
 }
 
 impl Default for Config {
@@ -133,6 +135,7 @@ impl Default for Config {
             integrations: IntegrationsConfig::default(),
             network_links: Vec::new(),
             transfer_details: false,
+            auto_check_updates: true,
         }
     }
 }
@@ -301,6 +304,7 @@ mod tests {
             },
             network_links: vec![PathBuf::from(r"\\servidor\recurso")],
             transfer_details: true,
+            auto_check_updates: false,
         };
 
         let text = toml::to_string_pretty(&config).expect("serializar configuración");
@@ -312,6 +316,7 @@ mod tests {
         assert!(!loaded.show_system);
         assert!(loaded.hide_known_extensions);
         assert!(!loaded.folders_first);
+        assert!(!loaded.auto_check_updates);
         assert_eq!(loaded.view_mode, ViewMode::LargeIcons);
         assert!(loaded.columns.created);
         assert!(loaded.columns.kind);

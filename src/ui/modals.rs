@@ -13,6 +13,7 @@ use crate::fs_ops::{self, ConflictChoice, ConflictInfo, ConflictResponse, Proper
 use crate::network;
 use crate::ui::icons::{SettingsIcon, settings_close_button, settings_tab_button};
 use crate::ui::theme::{apply_theme, detect_system_dark, effective_dark, text_edit_bg};
+use crate::updater::{self, UpdateStatus};
 use crate::util::{
     count_elements, count_noun, format_full_datetime, format_size, path_kind_label, same_path,
 };
@@ -60,6 +61,7 @@ pub(crate) enum SettingsSection {
     Files,
     Integrations,
     QuickAccess,
+    Updates,
 }
 
 /// Mantiene el foco dentro del modal y dibuja un anillo visible en el control
@@ -522,6 +524,9 @@ impl HexplorerApp {
         let mut folders_first = self.config.folders_first;
         let mut view_mode = self.config.view_mode;
         let mut columns = self.config.columns;
+        let mut auto_check_updates = self.config.auto_check_updates;
+        let mut check_updates_now = false;
+        let mut open_update_dialog = false;
         let mut integrations = self.config.integrations.clone();
         let mut seven_zip_path = integrations.seven_zip.path.display().to_string();
         let mut notepad_path = integrations.notepad_plus_plus.path.display().to_string();
@@ -584,6 +589,11 @@ impl HexplorerApp {
                                     SettingsSection::QuickAccess,
                                     SettingsIcon::QuickAccess,
                                     "Accesos rápidos",
+                                ),
+                                (
+                                    SettingsSection::Updates,
+                                    SettingsIcon::Updates,
+                                    "Actualizaciones",
                                 ),
                             ] {
                                 let response =
@@ -807,6 +817,120 @@ impl HexplorerApp {
                                                 },
                                             );
                                         }
+                                        SettingsSection::Updates => {
+                                            ui.label(
+                                                RichText::new("Actualizaciones").strong().size(15.0),
+                                            );
+                                            ui.add_space(4.0);
+                                            Self::settings_row(
+                                                ui,
+                                                "Versión actual",
+                                                "Versión de hexplorer instalada en este equipo.",
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "v{}",
+                                                            updater::CURRENT_VERSION
+                                                        ))
+                                                        .strong(),
+                                                    );
+                                                },
+                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("Repositorio:").weak().size(10.0),
+                                                );
+                                                ui.hyperlink_to(
+                                                    "github.com/haritzmedina/hexplorer",
+                                                    updater::GITHUB_URL,
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            Self::settings_row(
+                                                ui,
+                                                "Comprobar actualizaciones al iniciar",
+                                                "Consulta GitHub Releases una vez por sesión.",
+                                                |ui| {
+                                                    Self::toggle_switch(
+                                                        ui,
+                                                        &mut auto_check_updates,
+                                                    );
+                                                },
+                                            );
+                                            ui.add_space(8.0);
+
+                                            let busy = matches!(
+                                                self.update_status,
+                                                UpdateStatus::Checking | UpdateStatus::Downloading
+                                            );
+                                            if ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    egui::Button::new(if busy {
+                                                        "Comprobando…"
+                                                    } else {
+                                                        "Buscar actualizaciones ahora"
+                                                    }),
+                                                )
+                                                .clicked()
+                                            {
+                                                check_updates_now = true;
+                                            }
+
+                                            match &self.update_status {
+                                                UpdateStatus::Checking => {
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        RichText::new("Buscando actualizaciones…")
+                                                            .weak(),
+                                                    );
+                                                }
+                                                UpdateStatus::UpToDate => {
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Estás en la última versión.",
+                                                        )
+                                                        .weak(),
+                                                    );
+                                                }
+                                                UpdateStatus::Downloading => {
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Descargando actualización…",
+                                                        )
+                                                        .weak(),
+                                                    );
+                                                }
+                                                UpdateStatus::Error(error) => {
+                                                    ui.add_space(4.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(error).color(
+                                                                ui.visuals().error_fg_color,
+                                                            ),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                UpdateStatus::Idle
+                                                | UpdateStatus::Available => {}
+                                            }
+
+                                            if let Some(info) = &self.update_info {
+                                                ui.add_space(4.0);
+                                                if ui
+                                                    .button(format!(
+                                                        "Actualizar a v{}",
+                                                        info.version
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    open_update_dialog = true;
+                                                }
+                                            }
+                                        }
                                         SettingsSection::QuickAccess => {
                                             ui.label(
                                                 RichText::new("Accesos rápidos").strong().size(15.0),
@@ -963,6 +1087,11 @@ impl HexplorerApp {
             changed = true;
         }
 
+        if auto_check_updates != self.config.auto_check_updates {
+            self.config.auto_check_updates = auto_check_updates;
+            changed = true;
+        }
+
         if integrations != self.config.integrations {
             self.config.integrations = integrations;
             self.refresh_available_integrations();
@@ -978,6 +1107,13 @@ impl HexplorerApp {
 
         if changed {
             self.config.save_async();
+        }
+
+        if check_updates_now {
+            self.start_update_check(false);
+        }
+        if open_update_dialog {
+            self.update_dialog_open = true;
         }
 
         if import_pins {
@@ -1133,6 +1269,110 @@ impl HexplorerApp {
         ui.add_space(4.0);
         ui.separator();
     }
+    pub(crate) fn show_update_dialog(&mut self) {
+        if !self.update_dialog_open {
+            return;
+        }
+        let Some(info) = self.update_info.clone() else {
+            self.update_dialog_open = false;
+            return;
+        };
+
+        let mut close = false;
+        let mut start_download = false;
+        let downloading = matches!(self.update_status, UpdateStatus::Downloading);
+        let download_error = match &self.update_status {
+            UpdateStatus::Error(error) => Some(error.clone()),
+            _ => None,
+        };
+
+        let modal = egui::Modal::new(egui::Id::unique("hexplorer_update")).show(&self.ctx, |ui| {
+            ui.set_width(560.0);
+            let mut modal_focus = ModalFocus::default();
+
+            ui.heading(format!("Actualización {} disponible", info.tag));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!(
+                    "Versión actual: v{} · Nueva versión: v{}",
+                    updater::CURRENT_VERSION,
+                    info.version
+                ))
+                .weak(),
+            );
+            if info.asset_size > 0 {
+                ui.label(
+                    RichText::new(format!("Descarga: {}", format_size(info.asset_size)))
+                        .weak()
+                        .size(10.0),
+                );
+            }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("hexplorer_update_notes")
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let notes = if info.notes.trim().is_empty() {
+                        "Esta versión no incluye notas."
+                    } else {
+                        info.notes.trim()
+                    };
+                    ui.add(egui::Label::new(RichText::new(notes).size(11.5)).wrap());
+                });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            if downloading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Descargando actualización…").weak());
+                });
+            } else if let Some(error) = &download_error {
+                ui.add(
+                    egui::Label::new(RichText::new(error).color(ui.visuals().error_fg_color))
+                        .wrap(),
+                );
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let update = ui.add_enabled(
+                    !downloading,
+                    egui::Button::new(if downloading {
+                        "Descargando…"
+                    } else {
+                        "Actualizar y reiniciar"
+                    }),
+                );
+                modal_focus.set_first(&update);
+                if update.clicked() {
+                    start_download = true;
+                }
+                if ui.button("Cancelar").clicked() {
+                    close = true;
+                }
+            });
+
+            modal_focus.finish(ui);
+        });
+
+        if modal.should_close() {
+            close = true;
+        }
+        if start_download {
+            self.start_update_download(info.download_url.clone());
+        }
+        if close {
+            self.update_dialog_open = false;
+        }
+    }
+
     pub(crate) fn show_properties(&mut self) {
         let Some(properties) = &self.properties else {
             return;

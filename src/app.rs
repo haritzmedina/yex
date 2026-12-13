@@ -35,6 +35,7 @@ use crate::ui::theme::{apply_theme, chrome_bg, content_bg, detect_system_dark, e
 use crate::ui::toolbar::ToolbarAction;
 use crate::ui::views::{DragPayload, pinned_key};
 use crate::undo::{self, UndoAction};
+use crate::updater::{self, UpdateInfo, UpdateMessage, UpdateStatus};
 use crate::util::{
     count_elements, count_selected, format_modified, format_size, path_is_within, same_path,
     user_home,
@@ -104,6 +105,11 @@ pub struct HexplorerApp {
     pub(crate) transfer_panel_minimized: bool,
     pub(crate) undo_stack: VecDeque<UndoAction>,
     pub(crate) undo_in_progress: bool,
+    pub(crate) update_tx: Sender<UpdateMessage>,
+    pub(crate) update_rx: Receiver<UpdateMessage>,
+    pub(crate) update_status: UpdateStatus,
+    pub(crate) update_info: Option<UpdateInfo>,
+    pub(crate) update_dialog_open: bool,
     pub(crate) transfer_registry: Arc<Mutex<Vec<Arc<TransferTelemetry>>>>,
     pub(crate) taskbar_monitor_running: Arc<AtomicBool>,
     pub(crate) transfers_in_flight: Arc<AtomicUsize>,
@@ -129,6 +135,7 @@ impl HexplorerApp {
         let (search_tx, search_rx) = mpsc::channel();
         let (preview_tx, preview_rx) = mpsc::channel();
         let (integration_tx, integration_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
         let favorites = favorites_from_config(&config);
         let hwnd = cc
             .window_handle()
@@ -197,6 +204,11 @@ impl HexplorerApp {
             transfer_panel_minimized: false,
             undo_stack: VecDeque::new(),
             undo_in_progress: false,
+            update_tx,
+            update_rx,
+            update_status: UpdateStatus::Idle,
+            update_info: None,
+            update_dialog_open: false,
             transfer_registry: Arc::new(Mutex::new(Vec::new())),
             taskbar_monitor_running: Arc::new(AtomicBool::new(false)),
             transfers_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -215,6 +227,9 @@ impl HexplorerApp {
         app.request_drives();
         app.refresh_available_integrations();
         app.start_integration_detection(false);
+        if app.config.auto_check_updates {
+            app.start_update_check(true);
+        }
         app
     }
 
@@ -977,6 +992,58 @@ impl HexplorerApp {
 
     pub(crate) fn set_error(&mut self, text: impl Into<String>) {
         self.set_notice(text, true);
+    }
+
+    pub(crate) fn start_update_check(&mut self, silent: bool) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Downloading
+        ) {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        updater::spawn_check(self.ctx.clone(), self.update_tx.clone(), silent);
+    }
+
+    pub(crate) fn start_update_download(&mut self, url: String) {
+        self.update_status = UpdateStatus::Downloading;
+        updater::spawn_download(self.ctx.clone(), self.update_tx.clone(), url);
+    }
+
+    pub(crate) fn poll_update_messages(&mut self) {
+        while let Ok(message) = self.update_rx.try_recv() {
+            match message {
+                UpdateMessage::Checked { result, silent } => match result {
+                    Ok(Some(info)) => {
+                        self.update_info = Some(info.clone());
+                        self.update_status = UpdateStatus::Available;
+                        if !silent {
+                            self.set_notice(
+                                format!("Actualización {} disponible.", info.tag),
+                                false,
+                            );
+                        }
+                    }
+                    Ok(None) => {
+                        self.update_info = None;
+                        self.update_status = UpdateStatus::UpToDate;
+                        if !silent {
+                            self.set_notice("Estás en la última versión.", false);
+                        }
+                    }
+                    Err(error) => {
+                        self.update_status = UpdateStatus::Error(error);
+                        if !silent {
+                            self.set_error("No se pudo comprobar si hay actualizaciones.");
+                        }
+                    }
+                },
+                UpdateMessage::DownloadFailed(error) => {
+                    self.set_error(format!("No se pudo actualizar: {error}"));
+                    self.update_status = UpdateStatus::Error(error);
+                }
+            }
+        }
     }
 
     fn record_undo(&mut self, undo: Option<UndoAction>) {
@@ -2129,6 +2196,7 @@ impl HexplorerApp {
     pub(crate) fn show_status_bar(&mut self, ui: &mut egui::Ui) {
         let mut dismiss_notice = false;
         let mut expand_transfer_panel = false;
+        let mut open_update_dialog = false;
         let dark_mode = self.dark_mode;
         let chrome = chrome_bg(dark_mode);
 
@@ -2231,6 +2299,25 @@ impl HexplorerApp {
                             text.push_str(&count_selected(tab.selected.len()));
                         }
                         ui.label(text);
+                    }
+
+                    if let Some(info) = &self.update_info {
+                        ui.separator();
+                        let response = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Actualización {} disponible", info.tag))
+                                        .strong()
+                                        .size(11.5)
+                                        .color(ui.visuals().hyperlink_color),
+                                )
+                                .frame(false)
+                                .small(),
+                            )
+                            .on_hover_text("Ver notas y actualizar");
+                        if response.clicked() {
+                            open_update_dialog = true;
+                        }
                     }
 
                     if self.split_view {
@@ -2361,6 +2448,9 @@ impl HexplorerApp {
         }
         if expand_transfer_panel {
             self.transfer_panel_minimized = false;
+        }
+        if open_update_dialog {
+            self.update_dialog_open = true;
         }
     }
 
@@ -2651,6 +2741,7 @@ impl HexplorerApp {
     pub(crate) fn overlay_open(&self) -> bool {
         self.dialog.is_some()
             || self.settings_open
+            || self.update_dialog_open
             || self.properties.is_some()
             || self.smb_login.is_some()
             || !self.conflicts.is_empty()
@@ -2819,6 +2910,7 @@ impl eframe::App for HexplorerApp {
         self.poll_search_messages();
         self.poll_preview_messages();
         self.poll_integration_messages();
+        self.poll_update_messages();
         self.thumbnails.poll(&self.ctx);
         self.poll_file_watcher();
         self.handle_shortcuts();
@@ -2834,6 +2926,7 @@ impl eframe::App for HexplorerApp {
             self.show_transfer_panel();
             self.show_dialog();
             self.show_settings();
+            self.show_update_dialog();
             self.show_properties();
             self.show_defender_result();
             self.show_smb_login();

@@ -427,6 +427,7 @@ pub(crate) enum SettingsIcon {
     Files,
     Integrations,
     QuickAccess,
+    Updates,
 }
 
 pub(crate) fn settings_tab_button(
@@ -579,6 +580,22 @@ fn paint_settings_icon(
                 points.push(center + Vec2::new(angle.cos(), angle.sin()) * radius);
             }
             painter.add(egui::Shape::closed_line(points, stroke));
+        }
+        SettingsIcon::Updates => {
+            let radius = r.width().min(r.height()) * 0.36;
+            let start = -std::f32::consts::FRAC_PI_2;
+            let sweep = std::f32::consts::TAU * 0.82;
+            let mut points = Vec::with_capacity(25);
+            for step in 0..=24 {
+                let angle = start + sweep * step as f32 / 24.0;
+                points.push(center + Vec2::new(angle.cos(), angle.sin()) * radius);
+            }
+            painter.add(egui::Shape::line(points, stroke));
+            let tip = center + Vec2::new(start.cos(), start.sin()) * radius;
+            let tangent = Vec2::new(-start.sin(), start.cos());
+            let normal = Vec2::new(start.cos(), start.sin());
+            painter.line_segment([tip, tip - tangent * 4.5 + normal * 3.0], stroke);
+            painter.line_segment([tip, tip - tangent * 4.5 - normal * 3.0], stroke);
         }
     }
 }

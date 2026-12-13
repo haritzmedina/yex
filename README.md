@@ -3,7 +3,9 @@
 Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 `eframe`/`egui`.
 
-## Estado actual: Fase 13 completada
+Repositorio: <https://github.com/haritzmedina/hexplorer>
+
+## Estado actual: Fase 14 completada
 
 ### Navegación
 
@@ -248,6 +250,41 @@ hexplorer.exe "smb://servidor/recurso"
 El instalador registra **Abrir en hexplorer** en el menú contextual de carpetas
 y del fondo de una carpeta, solo para el usuario actual (`HKCU`). No cambia la
 asociación predeterminada del Explorador de Windows.
+
+## Actualizaciones automáticas
+
+hexplorer consulta la última release de
+[GitHub](https://github.com/haritzmedina/hexplorer/releases/latest) en segundo
+plano. La opción **Comprobar actualizaciones al iniciar** está activada por
+defecto (`auto_check_updates` en `config.toml`) y realiza una única comprobación
+silenciosa por sesión, sin mostrar errores si no hay conexión o ya estás en la
+última versión.
+
+Cuando hay una versión nueva aparece un aviso clicable en la barra inferior.
+El modal muestra las notas de la release y el botón **Actualizar y reiniciar**.
+La descarga usa el asset `hexplorer.exe` de la release, verifica que sea un
+ejecutable PE (`MZ`), reemplaza el binario con `self-replace` y relanza la nueva
+versión. También puedes buscar actualizaciones manualmente desde
+**Ajustes → Actualizaciones**, que muestra la versión actual, el enlace al
+repositorio y el estado de la comprobación.
+
+### Publicar una nueva versión
+
+1. Incrementa la versión en `Cargo.toml`, `build.rs` e
+   `installer\hexplorer.iss`.
+2. Ejecuta las comprobaciones y haz commit de los cambios.
+3. Crea y sube el tag:
+
+```powershell
+git tag v0.7.0
+git push origin v0.7.0
+```
+
+El workflow `.github/workflows/release.yml` se ejecuta en `windows-latest`,
+pasa `cargo test --all-targets`, compila en release, genera
+`dist\hexplorer-setup.exe` con Inno Setup y `dist\hexplorer-portable.zip`, y
+publica la release con el ejecutable, el instalador y el paquete portable. El
+asset `hexplorer.exe` es imprescindible para las actualizaciones automáticas.
 
 ## Compilar y verificar
 
