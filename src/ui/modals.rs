@@ -41,6 +41,12 @@ pub(crate) enum Dialog {
         error: Option<String>,
         focus: bool,
     },
+    NewNotepadFile {
+        parent: PathBuf,
+        input: String,
+        error: Option<String>,
+        focus: bool,
+    },
     ConfirmDelete {
         paths: Vec<PathBuf>,
     },
@@ -49,6 +55,7 @@ pub(crate) enum Dialog {
 pub(crate) enum DialogSubmit {
     Rename { path: PathBuf, new_name: String },
     NewFolder { parent: PathBuf, name: String },
+    NewNotepadFile { parent: PathBuf, name: String },
     ConfirmDelete { paths: Vec<PathBuf> },
 }
 
@@ -221,6 +228,69 @@ impl HexplorerApp {
                             }
                         }
                     }
+                    Dialog::NewNotepadFile {
+                        parent,
+                        input,
+                        error,
+                        focus,
+                    } => {
+                        ui.heading("Nuevo archivo con Notepad++");
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("Se creará en:").weak());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(parent.display().to_string())
+                                    .monospace()
+                                    .weak(),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_space(8.0);
+
+                        let response = ui.add(
+                            egui::TextEdit::singleline(input)
+                                .id_salt("hexplorer_new_file_input")
+                                .desired_width(f32::INFINITY)
+                                .hint_text("nombre.extensión")
+                                .background_color(edit_background),
+                        );
+                        if *focus {
+                            response.request_focus();
+                            *focus = false;
+                        }
+                        if let Some(error) = error {
+                            ui.add_space(4.0);
+                            let color = ui.visuals().error_fg_color;
+                            ui.label(RichText::new(error.as_str()).color(color));
+                        }
+
+                        let enter = ui.input(|input| input.key_pressed(Key::Enter));
+                        let mut do_submit = false;
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Crear y editar").clicked() {
+                                do_submit = true;
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                cancel = true;
+                            }
+                        });
+
+                        if enter || do_submit {
+                            match fs_ops::validate_entry_name(input) {
+                                Ok(()) => {
+                                    submit = Some(DialogSubmit::NewNotepadFile {
+                                        parent: parent.clone(),
+                                        name: input.clone(),
+                                    });
+                                }
+                                Err(message) => {
+                                    *error = Some(message);
+                                    response.request_focus();
+                                }
+                            }
+                        }
+                    }
                     Dialog::ConfirmDelete { paths } => {
                         let error_color = ui.visuals().error_fg_color;
                         ui.heading("Eliminar permanentemente");
@@ -288,6 +358,9 @@ impl HexplorerApp {
             }
             DialogSubmit::NewFolder { parent, name } => {
                 self.execute_create_folder(parent, name);
+            }
+            DialogSubmit::NewNotepadFile { parent, name } => {
+                self.execute_create_file(parent, name);
             }
             DialogSubmit::ConfirmDelete { paths } => {
                 self.execute_permanent_delete(paths);
@@ -652,12 +725,13 @@ impl HexplorerApp {
 
         let mut close = false;
         let mut copy_path = false;
-        let name = properties
-            .path
+        let mut windows_properties = false;
+        let properties_path = properties.path.clone();
+        let name = properties_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| properties.path.display().to_string());
+            .unwrap_or_else(|| properties_path.display().to_string());
 
         let modal =
             egui::Modal::new(egui::Id::unique("hexplorer_properties")).show(&self.ctx, |ui| {
@@ -667,14 +741,14 @@ impl HexplorerApp {
                 ui.label(RichText::new(name).size(15.0).strong());
                 ui.add(
                     egui::Label::new(
-                        RichText::new(properties.path.display().to_string())
+                        RichText::new(properties_path.display().to_string())
                             .monospace()
                             .size(10.5)
                             .weak(),
                     )
                     .truncate(),
                 )
-                .on_hover_text(properties.path.display().to_string());
+                .on_hover_text(properties_path.display().to_string());
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -697,14 +771,48 @@ impl HexplorerApp {
                         .striped(true)
                         .show(ui, |ui| {
                             ui.label(RichText::new("Tipo").strong());
-                            ui.label(path_kind_label(&data.path, data.is_dir));
+                            ui.label(if data.disk.is_some() {
+                                "Unidad de disco".to_owned()
+                            } else {
+                                path_kind_label(&data.path, data.is_dir)
+                            });
                             ui.end_row();
 
-                            ui.label(RichText::new("Tamaño exacto").strong());
-                            ui.label(format!("{} bytes ({})", data.size, format_size(data.size)));
-                            ui.end_row();
+                            if let Some(disk) = &data.disk {
+                                ui.label(RichText::new("Capacidad total").strong());
+                                ui.label(format_size(disk.total));
+                                ui.end_row();
 
-                            if data.is_dir {
+                                ui.label(RichText::new("Espacio ocupado").strong());
+                                ui.label(format!(
+                                    "{} ({:.1} %)",
+                                    format_size(disk.used()),
+                                    disk.used_fraction() * 100.0
+                                ));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Espacio libre").strong());
+                                ui.label(format_size(disk.available));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Uso de la unidad").strong());
+                                ui.add(
+                                    egui::ProgressBar::new(disk.used_fraction())
+                                        .desired_width(320.0)
+                                        .text(format!("{:.1} %", disk.used_fraction() * 100.0)),
+                                );
+                                ui.end_row();
+                            } else {
+                                ui.label(RichText::new("Tamaño exacto").strong());
+                                ui.label(format!(
+                                    "{} bytes ({})",
+                                    data.size,
+                                    format_size(data.size)
+                                ));
+                                ui.end_row();
+                            }
+
+                            if data.is_dir && data.disk.is_none() {
                                 ui.label(RichText::new("Contenido").strong());
                                 ui.label(format!(
                                     "{} · {}",
@@ -747,6 +855,9 @@ impl HexplorerApp {
                     if ui.button("Copiar ruta").clicked() {
                         copy_path = true;
                     }
+                    if ui.button("Propiedades de Windows…").clicked() {
+                        windows_properties = true;
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Cerrar").clicked() {
                             close = true;
@@ -759,8 +870,10 @@ impl HexplorerApp {
             close = true;
         }
         if copy_path {
-            let path = properties.path.clone();
-            self.copy_paths_text(vec![path]);
+            self.copy_paths_text(vec![properties_path.clone()]);
+        }
+        if windows_properties && let Err(error) = crate::shell::show_properties(&properties_path) {
+            self.set_error(error);
         }
         if close {
             self.close_properties();

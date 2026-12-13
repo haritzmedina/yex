@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Modifiers};
 use globset::GlobMatcher;
@@ -14,6 +14,8 @@ use crate::config::{ColumnSettings, ViewMode};
 use crate::fs_ops::EntryInfo;
 use crate::integrations::{AvailableIntegrations, IntegrationAction};
 use crate::search;
+
+const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(800);
 
 #[derive(Debug)]
 pub(crate) enum TabAction {
@@ -54,6 +56,12 @@ pub(crate) enum ContextAction {
     },
     NewFolder {
         parent: PathBuf,
+    },
+    NewNotepadFile {
+        parent: PathBuf,
+    },
+    OpenNewTab {
+        path: PathBuf,
     },
     TogglePin(PathBuf),
     Properties(PathBuf),
@@ -123,6 +131,12 @@ pub(crate) struct Tab {
     pub(crate) scroll_to_selected: bool,
     pub(crate) scroll_to_top: bool,
     pub(crate) focus_path_input: bool,
+    pub(crate) path_edit_mode: bool,
+    pub(crate) path_select_all: bool,
+    pub(crate) filter_focus_input: bool,
+    pub(crate) filter_select_all: bool,
+    pub(crate) type_ahead: String,
+    pub(crate) type_ahead_at: Option<Instant>,
     pub(crate) marquee: Option<Marquee>,
     pub(crate) search: SearchState,
 }
@@ -151,6 +165,12 @@ impl Tab {
             scroll_to_selected: false,
             scroll_to_top: false,
             focus_path_input: false,
+            path_edit_mode: false,
+            path_select_all: false,
+            filter_focus_input: false,
+            filter_select_all: false,
+            type_ahead: String::new(),
+            type_ahead_at: None,
             marquee: None,
             search: SearchState::default(),
         }
@@ -509,6 +529,79 @@ impl Tab {
             .filter(|anchor| self.selected.contains(*anchor))
             .cloned()
     }
+
+    /// Selecciona el primer elemento que empieza por el texto tecleado. Si se
+    /// repite la misma letra, avanza al siguiente elemento con esa inicial.
+    pub(crate) fn type_ahead(&mut self, text: &str) -> bool {
+        let now = Instant::now();
+        let expired = self
+            .type_ahead_at
+            .is_none_or(|last| now.duration_since(last) > TYPE_AHEAD_TIMEOUT);
+        if expired {
+            self.type_ahead.clear();
+        }
+        self.type_ahead.push_str(&text.to_lowercase());
+        self.type_ahead_at = Some(now);
+
+        if self.type_ahead.is_empty() || self.visible.is_empty() {
+            return false;
+        }
+
+        let chars: Vec<char> = self.type_ahead.chars().collect();
+        let repeated = chars.len() > 1 && chars.windows(2).all(|pair| pair[0] == pair[1]);
+        let prefix = if repeated {
+            chars[0].to_string()
+        } else {
+            self.type_ahead.clone()
+        };
+
+        let entries = if self.search.active {
+            &self.search.results
+        } else {
+            &self.entries
+        };
+        let current_position = self.anchor.as_ref().and_then(|anchor| {
+            self.visible.iter().position(|&index| {
+                entries
+                    .get(index)
+                    .is_some_and(|entry| &entry.path == anchor)
+            })
+        });
+        let matches: Vec<(usize, PathBuf)> = self
+            .visible
+            .iter()
+            .enumerate()
+            .filter_map(|(position, &index)| {
+                let entry = entries.get(index)?;
+                entry
+                    .name_lower
+                    .starts_with(&prefix)
+                    .then(|| (position, entry.path.clone()))
+            })
+            .collect();
+        if matches.is_empty() {
+            return false;
+        }
+
+        let chosen = if repeated {
+            current_position
+                .and_then(|current| {
+                    matches
+                        .iter()
+                        .find(|(position, _)| *position > current)
+                        .or_else(|| matches.first())
+                })
+                .unwrap_or(&matches[0])
+        } else {
+            &matches[0]
+        };
+
+        self.selected.clear();
+        self.selected.insert(chosen.1.clone());
+        self.anchor = Some(chosen.1.clone());
+        self.scroll_to_selected = true;
+        true
+    }
 }
 
 fn compare_entries(
@@ -557,4 +650,59 @@ fn entry_kind_key(entry: &EntryInfo) -> String {
         .extension()
         .map(|extension| extension.to_string_lossy().to_lowercase())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str) -> EntryInfo {
+        EntryInfo {
+            name: name.to_owned(),
+            name_lower: name.to_lowercase(),
+            path: PathBuf::from(format!(r"C:\root\{name}")),
+            is_dir: false,
+            size: 0,
+            created: None,
+            modified: None,
+            relative_location: None,
+        }
+    }
+
+    #[test]
+    fn type_ahead_cycles_repeated_letters() {
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        tab.set_entries(vec![
+            entry("alpha.txt"),
+            entry("bravo.txt"),
+            entry("bueno.txt"),
+            entry("otro.txt"),
+        ]);
+
+        assert!(tab.type_ahead("b"));
+        assert_eq!(
+            tab.selected.iter().next().map(|path| path.file_name()),
+            Some(Some(std::ffi::OsStr::new("bravo.txt")))
+        );
+
+        assert!(tab.type_ahead("b"));
+        assert_eq!(
+            tab.selected.iter().next().map(|path| path.file_name()),
+            Some(Some(std::ffi::OsStr::new("bueno.txt")))
+        );
+
+        assert!(tab.type_ahead("b"));
+        assert_eq!(
+            tab.selected.iter().next().map(|path| path.file_name()),
+            Some(Some(std::ffi::OsStr::new("bravo.txt")))
+        );
+
+        tab.type_ahead.clear();
+        tab.type_ahead_at = None;
+        assert!(tab.type_ahead("ot"));
+        assert_eq!(
+            tab.selected.iter().next().map(|path| path.file_name()),
+            Some(Some(std::ffi::OsStr::new("otro.txt")))
+        );
+    }
 }

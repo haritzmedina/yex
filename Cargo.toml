@@ -29,7 +29,7 @@ dark-light = { version = "3.0", default-features = false }
 walkdir = "2.5"
 notify-debouncer-mini = "0.8"
 clipboard-win = { version = "5.5", features = ["std"] }
-windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell"] }
 
 [profile.release]
 lto = "thin"

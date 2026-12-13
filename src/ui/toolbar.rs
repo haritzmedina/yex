@@ -3,9 +3,11 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, Color32, Key, Margin, RichText, Stroke, TextStyle, Vec2};
+use eframe::egui::{
+    self, Align, Color32, CursorIcon, Key, Layout, Margin, RichText, Sense, Stroke, TextStyle, Vec2,
+};
 
-use crate::app::HexplorerApp;
+use crate::app::{HexplorerApp, open_new_window};
 use crate::config::ViewMode;
 use crate::ui::icons::{ToolbarIcon, icon_button, settings_button};
 use crate::ui::theme::{chrome_bg, text_edit_bg};
@@ -24,12 +26,22 @@ pub(crate) enum ToolbarAction {
     TogglePreview,
 }
 
+enum TabMenuAction {
+    Duplicate,
+    CloseOthers,
+    Close,
+}
+
 impl HexplorerApp {
     pub(crate) fn show_top_bar(&mut self, ui: &mut egui::Ui) {
         let mut activate_tab: Option<usize> = None;
         let mut close_tab: Option<usize> = None;
         let mut create_tab = false;
         let mut toolbar_action: Option<ToolbarAction> = None;
+        let mut tab_menu_action: Option<(TabMenuAction, usize)> = None;
+        let mut drag_started_tab: Option<usize> = None;
+        let mut dragged_tab: Option<(usize, f32)> = None;
+        let mut drag_stopped_tab: Option<usize> = None;
         let mut view_mode = self.config.view_mode;
         let dark_mode = self.dark_mode;
         let chrome = chrome_bg(dark_mode);
@@ -62,6 +74,7 @@ impl HexplorerApp {
 
                                 let (response, close_response) =
                                     tab_chip(ui, &title, is_active, is_secondary, &tooltip);
+                                let response = response.interact(egui::Sense::click_and_drag());
 
                                 if response.clicked() {
                                     activate_tab = Some(index);
@@ -72,6 +85,29 @@ impl HexplorerApp {
                                 if close_response.clicked() {
                                     close_tab = Some(index);
                                 }
+                                if response.drag_started() {
+                                    drag_started_tab = Some(index);
+                                }
+                                if response.dragged() {
+                                    dragged_tab = Some((index, response.drag_delta().y));
+                                }
+                                if response.drag_stopped() {
+                                    drag_stopped_tab = Some(index);
+                                }
+                                response.context_menu(|ui| {
+                                    if ui.button("Duplicar pestaña").clicked() {
+                                        tab_menu_action = Some((TabMenuAction::Duplicate, index));
+                                        ui.close();
+                                    }
+                                    if ui.button("Cerrar otras pestañas").clicked() {
+                                        tab_menu_action = Some((TabMenuAction::CloseOthers, index));
+                                        ui.close();
+                                    }
+                                    if ui.button("Cerrar esta pestaña").clicked() {
+                                        tab_menu_action = Some((TabMenuAction::Close, index));
+                                        ui.close();
+                                    }
+                                });
 
                                 if index + 1 < self.tabs.len() {
                                     ui.add_space(2.0);
@@ -151,30 +187,83 @@ impl HexplorerApp {
 
                     let reserved = FILTER_WIDTH + 270.0;
                     let path_width = (ui.available_width() - reserved).max(120.0);
-                    let path_response = ui.add_sized(
-                        Vec2::new(path_width, 24.0),
-                        egui::TextEdit::singleline(&mut tab.path_input)
-                            .font(TextStyle::Monospace)
-                            .hint_text("Ruta")
-                            .background_color(text_edit_bg(dark_mode)),
-                    );
-                    if tab.focus_path_input {
-                        path_response.request_focus();
-                        tab.focus_path_input = false;
-                    }
-
-                    let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
-                    if path_response.lost_focus() && enter_pressed {
-                        if let Some(path) = resolve_input_path(&tab.path_input, &tab.current_dir) {
-                            toolbar_action = Some(ToolbarAction::Navigate(path));
+                    if tab.path_edit_mode {
+                        let path_response = ui.add_sized(
+                            Vec2::new(path_width, 24.0),
+                            egui::TextEdit::singleline(&mut tab.path_input)
+                                .font(TextStyle::Monospace)
+                                .hint_text("Ruta")
+                                .background_color(text_edit_bg(dark_mode)),
+                        );
+                        if tab.focus_path_input {
+                            path_response.request_focus();
+                            tab.focus_path_input = false;
+                            if tab.path_select_all {
+                                select_all_text(ui, &path_response, &tab.path_input);
+                                tab.path_select_all = false;
+                            }
                         }
-                    } else if path_response.lost_focus() {
-                        tab.path_input = tab.current_dir.display().to_string();
-                    } else if path_response.has_focus()
-                        && ui.input(|input| input.key_pressed(Key::Escape))
-                    {
-                        tab.path_input = tab.current_dir.display().to_string();
-                        path_response.surrender_focus();
+
+                        let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
+                        let escape_pressed = ui.input(|input| input.key_pressed(Key::Escape));
+                        let submitted = enter_pressed
+                            && (path_response.has_focus() || path_response.lost_focus());
+                        if submitted {
+                            if let Some(path) =
+                                resolve_input_path(&tab.path_input, &tab.current_dir)
+                            {
+                                toolbar_action = Some(ToolbarAction::Navigate(path));
+                            }
+                            tab.path_edit_mode = false;
+                            tab.path_input = tab.current_dir.display().to_string();
+                        } else if escape_pressed && path_response.has_focus() {
+                            tab.path_edit_mode = false;
+                            tab.path_input = tab.current_dir.display().to_string();
+                            path_response.surrender_focus();
+                        } else if path_response.lost_focus() {
+                            tab.path_edit_mode = false;
+                            tab.path_input = tab.current_dir.display().to_string();
+                        }
+                    } else {
+                        let (rect, background_response) =
+                            ui.allocate_exact_size(Vec2::new(path_width, 24.0), Sense::click());
+                        ui.painter().rect_filled(
+                            rect,
+                            egui::CornerRadius::same(4),
+                            text_edit_bg(dark_mode),
+                        );
+
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect.shrink2(Vec2::new(6.0, 2.0)))
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        child.set_clip_rect(rect);
+                        child.spacing_mut().item_spacing.x = 2.0;
+                        for (index, (label, path)) in
+                            breadcrumb_segments(&tab.current_dir).iter().enumerate()
+                        {
+                            if index > 0 {
+                                child.label(RichText::new(">").weak().size(11.0));
+                            }
+                            let response = child.add(
+                                egui::Button::new(RichText::new(label).size(12.5))
+                                    .frame(false)
+                                    .min_size(Vec2::new(0.0, 20.0)),
+                            );
+                            if response.clicked() {
+                                toolbar_action = Some(ToolbarAction::Navigate(path.clone()));
+                            }
+                            response.on_hover_text(path.display().to_string());
+                        }
+
+                        if background_response.clicked() {
+                            tab.path_edit_mode = true;
+                            tab.path_input = tab.current_dir.display().to_string();
+                            tab.path_select_all = true;
+                            tab.focus_path_input = true;
+                        }
+                        background_response.on_hover_cursor(CursorIcon::Text);
                     }
 
                     let search_active = tab.search.active;
@@ -239,15 +328,19 @@ impl HexplorerApp {
                             })
                             .background_color(text_edit_bg(dark_mode)),
                     );
+                    if tab.filter_focus_input {
+                        filter_response.request_focus();
+                        tab.filter_focus_input = false;
+                        if tab.filter_select_all {
+                            select_all_text(ui, &filter_response, &tab.filter);
+                            tab.filter_select_all = false;
+                        }
+                    }
                     if filter_response.changed() {
                         tab.apply_filter();
                     }
                     let escape_pressed = ui.input(|input| input.key_pressed(Key::Escape));
-                    if (filter_response.has_focus() || filter_response.lost_focus())
-                        && escape_pressed
-                    {
-                        tab.filter.clear();
-                        tab.apply_filter();
+                    if filter_response.has_focus() && escape_pressed {
                         filter_response.surrender_focus();
                     }
                 });
@@ -255,6 +348,40 @@ impl HexplorerApp {
 
         if let Some(index) = close_tab {
             self.close_tab(index);
+        }
+        if let Some((action, index)) = tab_menu_action
+            && index < self.tabs.len()
+        {
+            match action {
+                TabMenuAction::Duplicate => {
+                    let path = self.tabs[index].current_dir.clone();
+                    self.open_new_tab(path);
+                }
+                TabMenuAction::CloseOthers => self.close_other_tabs(index),
+                TabMenuAction::Close => self.close_tab(index),
+            }
+        }
+        if let Some(index) = drag_started_tab {
+            self.dragging_tab = Some(index);
+            self.tab_drag_delta = 0.0;
+        }
+        if let Some((index, delta)) = dragged_tab
+            && self.dragging_tab == Some(index)
+        {
+            self.tab_drag_delta += delta;
+        }
+        if let Some(index) = drag_stopped_tab {
+            let delta = self.tab_drag_delta;
+            self.dragging_tab = None;
+            self.tab_drag_delta = 0.0;
+            if delta.abs() > 40.0 && index < self.tabs.len() {
+                let path = self.tabs[index].current_dir.clone();
+                if let Err(error) = open_new_window(&path) {
+                    self.set_error(error);
+                } else if self.tabs.len() > 1 {
+                    self.close_tab(index);
+                }
+            }
         }
         if let Some(index) = activate_tab
             && index < self.tabs.len()
@@ -381,6 +508,58 @@ fn tab_chip(
     )
 }
 
+fn breadcrumb_segments(path: &Path) -> Vec<(String, PathBuf)> {
+    use std::path::Component;
+
+    let mut segments: Vec<(String, PathBuf)> = Vec::new();
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                current.push(prefix.as_os_str());
+                segments.push((
+                    prefix.as_os_str().to_string_lossy().into_owned(),
+                    current.clone(),
+                ));
+            }
+            Component::RootDir => {
+                current.push(component.as_os_str());
+                if let Some(last) = segments.last_mut() {
+                    last.1 = current.clone();
+                } else {
+                    segments.push(("\\".to_owned(), current.clone()));
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                current.push(component.as_os_str());
+                if let Some(last) = segments.last_mut() {
+                    last.1 = current.clone();
+                } else {
+                    segments.push(("..".to_owned(), current.clone()));
+                }
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                segments.push((name.to_string_lossy().into_owned(), current.clone()));
+            }
+        }
+    }
+
+    segments
+}
+
+fn select_all_text(ui: &egui::Ui, response: &egui::Response, text: &str) {
+    let mut state = egui::text_edit::TextEditState::load(ui.ctx(), response.id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(text.chars().count()),
+        )));
+    state.store(ui.ctx(), response.id);
+}
+
 fn resolve_input_path(input: &str, current_dir: &Path) -> Option<PathBuf> {
     let trimmed = input.trim().trim_matches('"');
     if trimmed.is_empty() {
@@ -420,4 +599,19 @@ fn expand_environment_variables(input: &str) -> String {
 
     output.push_str(rest);
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breadcrumbs_include_drive_and_each_folder() {
+        let segments = breadcrumb_segments(Path::new(r"C:\Users\Demo"));
+        let labels: Vec<&str> = segments.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["C:", "Users", "Demo"]);
+        assert_eq!(segments[0].1, PathBuf::from(r"C:\"));
+        assert_eq!(segments[1].1, PathBuf::from(r"C:\Users"));
+        assert_eq!(segments[2].1, PathBuf::from(r"C:\Users\Demo"));
+    }
 }

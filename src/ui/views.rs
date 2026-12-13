@@ -45,12 +45,124 @@ fn paint_drop_target(painter: &egui::Painter, rect: egui::Rect) {
     );
 }
 
+pub(crate) struct FolderMenuOptions<'a> {
+    pub(crate) has_clipboard: bool,
+    pub(crate) pinned: bool,
+    pub(crate) integrations: &'a AvailableIntegrations,
+    pub(crate) show_open: bool,
+    pub(crate) show_pin: bool,
+    pub(crate) show_refresh: bool,
+}
+
+pub(crate) fn folder_context_menu(
+    ui: &mut egui::Ui,
+    dir: &Path,
+    options: &FolderMenuOptions<'_>,
+) -> Option<ContextAction> {
+    let mut action = None;
+
+    if options.show_open && ui.button("Abrir").clicked() {
+        action = Some(ContextAction::Open {
+            path: dir.to_path_buf(),
+            is_dir: true,
+        });
+        ui.close();
+    }
+    if ui.button("Abrir en nueva pestaña").clicked() {
+        action = Some(ContextAction::OpenNewTab {
+            path: dir.to_path_buf(),
+        });
+        ui.close();
+    }
+
+    ui.separator();
+    ui.menu_button("Nuevo", |ui| {
+        if ui.button("Carpeta nueva").clicked() {
+            action = Some(ContextAction::NewFolder {
+                parent: dir.to_path_buf(),
+            });
+            ui.close();
+        }
+        if options.integrations.notepad_plus_plus.is_some()
+            && ui.button("Archivo nuevo con Notepad++").clicked()
+        {
+            action = Some(ContextAction::NewNotepadFile {
+                parent: dir.to_path_buf(),
+            });
+            ui.close();
+        }
+    });
+    if options.has_clipboard && ui.button("Pegar").clicked() {
+        action = Some(ContextAction::Paste {
+            target_dir: dir.to_path_buf(),
+        });
+        ui.close();
+    }
+
+    ui.separator();
+    if ui.button("Copiar ruta").clicked() {
+        action = Some(ContextAction::CopyPath(vec![dir.to_path_buf()]));
+        ui.close();
+    }
+    if options.integrations.terminal {
+        ui.menu_button("Terminal", |ui| {
+            for (label, shell) in [
+                ("CMD", TerminalShell::Cmd),
+                ("PowerShell", TerminalShell::PowerShell),
+                ("CMD (Administrador)", TerminalShell::CmdAdmin),
+                ("PowerShell (Administrador)", TerminalShell::PowerShellAdmin),
+            ] {
+                if ui.button(label).clicked() {
+                    action = Some(ContextAction::Integration(IntegrationAction::Terminal {
+                        shell,
+                        dir: dir.to_path_buf(),
+                    }));
+                    ui.close();
+                }
+            }
+        });
+    }
+    if let Some(exe) = &options.integrations.vscode
+        && ui.button("Abrir en VS Code").clicked()
+    {
+        action = Some(ContextAction::Integration(IntegrationAction::VsCode {
+            exe: exe.clone(),
+            target: dir.to_path_buf(),
+        }));
+        ui.close();
+    }
+
+    ui.separator();
+    if options.show_pin
+        && ui
+            .button(if options.pinned {
+                "Desfijar de accesos rápidos"
+            } else {
+                "Fijar en accesos rápidos"
+            })
+            .clicked()
+    {
+        action = Some(ContextAction::TogglePin(dir.to_path_buf()));
+        ui.close();
+    }
+    if ui.button("Propiedades").clicked() {
+        action = Some(ContextAction::Properties(dir.to_path_buf()));
+        ui.close();
+    }
+    if options.show_refresh && ui.button("Actualizar").clicked() {
+        action = Some(ContextAction::Refresh);
+        ui.close();
+    }
+
+    action
+}
+
 impl HexplorerApp {
     pub(crate) fn show_central(&mut self, ui: &mut egui::Ui) {
         let split_view = self.split_view;
         let focused_left = self.focused_left;
         let (left_tab, right_tab) = self.pane_tabs();
-        let has_clipboard = self.file_clipboard.is_some();
+        let has_clipboard = self.has_file_clipboard();
         let hide_known_extensions = self.config.hide_known_extensions;
         let view_mode = self.config.view_mode;
         let columns = self.config.columns;
@@ -334,6 +446,32 @@ impl Tab {
         options: &TabUiOptions<'_>,
         thumbnails: &mut ThumbnailCache,
     ) -> Option<TabAction> {
+        let current_dir = self.current_dir.clone();
+        let content_rect = ui.available_rect_before_wrap();
+        let background = ui.interact(
+            content_rect,
+            ui.scope_id().with("hexplorer_folder_background"),
+            Sense::click(),
+        );
+        let mut folder_action = None;
+        background.context_menu(|ui| {
+            let menu_options = FolderMenuOptions {
+                has_clipboard: options.has_clipboard,
+                pinned: options.pinned.contains(&pinned_key(&current_dir)),
+                integrations: options.integrations,
+                show_open: false,
+                show_pin: false,
+                show_refresh: true,
+            };
+            if let Some(action) = folder_context_menu(ui, &current_dir, &menu_options) {
+                folder_action = Some(action);
+                ui.close();
+            }
+        });
+        if let Some(action) = folder_action {
+            return Some(TabAction::Context(action));
+        }
+
         match options.view_mode {
             ViewMode::Details => self.show_table(ui, options),
             ViewMode::List => self.show_list(ui, options),
@@ -379,53 +517,16 @@ impl Tab {
 
         let mut action = None;
         response.context_menu(|ui| {
-            if ui
-                .add_enabled(options.has_clipboard, egui::Button::new("Pegar"))
-                .clicked()
-            {
-                action = Some(ContextAction::Paste {
-                    target_dir: current_dir.clone(),
-                });
-                ui.close();
-            }
-            if ui.button("Nueva carpeta").clicked() {
-                action = Some(ContextAction::NewFolder {
-                    parent: current_dir.clone(),
-                });
-                ui.close();
-            }
-            let is_pinned = options.pinned.contains(&pinned_key(&current_dir));
-            if ui
-                .button(if is_pinned {
-                    "Desfijar de accesos rápidos"
-                } else {
-                    "Fijar en accesos rápidos"
-                })
-                .clicked()
-            {
-                action = Some(ContextAction::TogglePin(current_dir.clone()));
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("Copiar ruta de esta carpeta").clicked() {
-                action = Some(ContextAction::CopyPath(vec![current_dir.clone()]));
-                ui.close();
-            }
-            if empty_integrations_visible(options.integrations) {
-                if let Some(integration) =
-                    empty_integration_menu(ui, &current_dir, options.integrations)
-                {
-                    action = Some(integration);
-                    ui.close();
-                }
-                ui.separator();
-            }
-            if ui.button("Propiedades de esta carpeta").clicked() {
-                action = Some(ContextAction::Properties(current_dir.clone()));
-                ui.close();
-            }
-            if ui.button("Actualizar").clicked() {
-                action = Some(ContextAction::Refresh);
+            let menu_options = FolderMenuOptions {
+                has_clipboard: options.has_clipboard,
+                pinned: options.pinned.contains(&pinned_key(&current_dir)),
+                integrations: options.integrations,
+                show_open: false,
+                show_pin: true,
+                show_refresh: true,
+            };
+            if let Some(context_action) = folder_context_menu(ui, &current_dir, &menu_options) {
+                action = Some(context_action);
                 ui.close();
             }
         });
@@ -1657,46 +1758,9 @@ fn entry_integration_menu(
     action.map(ContextAction::Integration)
 }
 
+#[cfg(test)]
 pub(crate) fn empty_integrations_visible(integrations: &AvailableIntegrations) -> bool {
     integrations.vscode.is_some() || integrations.terminal
-}
-
-fn empty_integration_menu(
-    ui: &mut egui::Ui,
-    current_dir: &Path,
-    integrations: &AvailableIntegrations,
-) -> Option<ContextAction> {
-    let mut action: Option<IntegrationAction> = None;
-
-    if let Some(exe) = &integrations.vscode
-        && ui.button("Abrir con VS Code").clicked()
-    {
-        action = Some(IntegrationAction::VsCode {
-            exe: exe.clone(),
-            target: current_dir.to_path_buf(),
-        });
-    }
-
-    if integrations.terminal {
-        ui.menu_button("Abrir en Terminal", |ui| {
-            for (label, shell) in [
-                ("CMD", TerminalShell::Cmd),
-                ("PowerShell", TerminalShell::PowerShell),
-                ("CMD (Administrador)", TerminalShell::CmdAdmin),
-                ("PowerShell (Administrador)", TerminalShell::PowerShellAdmin),
-            ] {
-                if ui.button(label).clicked() {
-                    action = Some(IntegrationAction::Terminal {
-                        shell,
-                        dir: current_dir.to_path_buf(),
-                    });
-                    ui.close();
-                }
-            }
-        });
-    }
-
-    action.map(ContextAction::Integration)
 }
 
 fn entry_context_menu(

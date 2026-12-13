@@ -58,6 +58,10 @@ pub(crate) fn clipboard_shortcut_from_events(
 }
 
 impl HexplorerApp {
+    pub(crate) fn has_file_clipboard(&self) -> bool {
+        self.file_clipboard.is_some() || native_clipboard::is_file_list_available()
+    }
+
     pub(crate) fn set_file_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool) {
         if paths.is_empty() {
             return;

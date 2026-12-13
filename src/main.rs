@@ -7,15 +7,30 @@ mod integrations;
 mod native_clipboard;
 mod preview;
 mod search;
+mod shell;
 mod state;
 mod thumbnails;
 mod ui;
 mod util;
 mod watcher;
 
+use std::path::PathBuf;
+
 use app::HexplorerApp;
 
 fn main() -> eframe::Result {
+    let initial_path = std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .and_then(|path| {
+            let path = if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir().ok()?.join(path)
+            };
+            path.is_dir().then_some(path)
+        });
+
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("hexplorer")
@@ -28,6 +43,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "hexplorer",
         native_options,
-        Box::new(|cc| Ok(Box::new(HexplorerApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(HexplorerApp::new(cc, initial_path)))),
     )
 }

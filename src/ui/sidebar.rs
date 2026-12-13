@@ -6,9 +6,11 @@ use eframe::egui::{self, Align, Align2, FontId, Layout, Margin, RichText, Sense,
 
 use crate::app::HexplorerApp;
 use crate::config::Config;
+use crate::state::tab::ContextAction;
 use crate::ui::icons::{LinkIcon, paint_link_icon};
 use crate::ui::theme::chrome_bg;
-use crate::util::{same_path, user_home};
+use crate::ui::views::{FolderMenuOptions, folder_context_menu, pinned_key};
+use crate::util::{format_size, same_path, user_home};
 
 const SIDEBAR_WIDTH: f32 = 224.0;
 
@@ -120,11 +122,100 @@ fn sidebar_row(ui: &mut egui::Ui, icon: LinkIcon, label: &str, selected: bool) -
     response
 }
 
+fn sidebar_drive_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    usage: Option<&str>,
+    used_fraction: Option<f32>,
+    selected: bool,
+) -> egui::Response {
+    let height = if usage.is_some() { 42.0 } else { 26.0 };
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let selected_fill = ui.visuals().selection.bg_fill;
+        let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
+        let normal_text = ui.visuals().text_color();
+        let selected_text = ui.visuals().selection.stroke.color;
+        let weak_text = ui.visuals().weak_text_color();
+
+        if selected {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(6), selected_fill);
+        } else if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(6), hover_fill);
+        }
+
+        let color = if selected { selected_text } else { normal_text };
+        let painter = ui.painter().with_clip_rect(rect);
+        let icon_rect = egui::Rect::from_center_size(
+            egui::Pos2::new(rect.left() + 18.0, rect.top() + 15.0),
+            Vec2::splat(15.0),
+        );
+        paint_link_icon(LinkIcon::Drive, &painter, icon_rect, color);
+        painter.text(
+            egui::Pos2::new(rect.left() + 34.0, rect.top() + 12.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            color,
+        );
+
+        if let Some(usage) = usage {
+            painter.text(
+                egui::Pos2::new(rect.left() + 34.0, rect.top() + 28.0),
+                Align2::LEFT_CENTER,
+                usage,
+                FontId::proportional(9.5),
+                if selected { color } else { weak_text },
+            );
+
+            if let Some(fraction) = used_fraction {
+                let track = egui::Rect::from_min_size(
+                    egui::Pos2::new(rect.left() + 34.0, rect.bottom() - 6.0),
+                    Vec2::new((rect.width() - 44.0).max(20.0), 2.5),
+                );
+                painter.rect_filled(
+                    track,
+                    egui::CornerRadius::same(2),
+                    ui.visuals().widgets.inactive.bg_fill,
+                );
+                let used = track.width() * fraction.clamp(0.0, 1.0);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(track.min, Vec2::new(used, track.height())),
+                    egui::CornerRadius::same(2),
+                    if selected {
+                        selected_fill
+                    } else {
+                        ui.visuals().hyperlink_color
+                    },
+                );
+            }
+        }
+    }
+
+    response.widget_info(|| {
+        let label = match usage {
+            Some(usage) => format!("{label}. {usage}"),
+            None => label.to_owned(),
+        };
+        egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+    });
+
+    response
+}
+
 impl HexplorerApp {
     pub(crate) fn show_sidebar(&mut self, ui: &mut egui::Ui) {
         let mut navigate_to: Option<PathBuf> = None;
         let mut refresh_drives = false;
+        let mut sidebar_action: Option<ContextAction> = None;
         let current_dir = self.active().current_dir.clone();
+        let pinned_keys = self.pinned_path_keys();
+        let integrations = self.available_integrations.clone();
+        let has_clipboard = self.has_file_clipboard();
         let dark_mode = self.dark_mode;
         let chrome = chrome_bg(dark_mode);
 
@@ -139,86 +230,141 @@ impl HexplorerApp {
                     .inner_margin(Margin::symmetric(8, 8)),
             )
             .show(ui, |ui| {
-                ui.label(RichText::new("ACCESOS RÁPIDOS").size(11.0).weak());
-                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("hexplorer_sidebar_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("ACCESOS RÁPIDOS").size(11.0).weak());
+                        ui.add_space(4.0);
 
-                for link in &self.quick_links {
-                    if sidebar_row(
-                        ui,
-                        link.icon,
-                        &link.label,
-                        same_path(&link.path, &current_dir),
-                    )
-                    .clicked()
-                    {
-                        navigate_to = Some(link.path.clone());
-                    }
-                }
-
-                if !self.favorites.is_empty() {
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("FIJADOS").size(10.0).weak());
-                    ui.add_space(3.0);
-                    for link in &self.favorites {
-                        if sidebar_row(
-                            ui,
-                            link.icon,
-                            &link.label,
-                            same_path(&link.path, &current_dir),
-                        )
-                        .clicked()
-                        {
-                            navigate_to = Some(link.path.clone());
+                        for link in &self.quick_links {
+                            let response = sidebar_row(
+                                ui,
+                                link.icon,
+                                &link.label,
+                                same_path(&link.path, &current_dir),
+                            );
+                            if response.clicked() {
+                                navigate_to = Some(link.path.clone());
+                            }
+                            response.context_menu(|ui| {
+                                let menu_options = FolderMenuOptions {
+                                    has_clipboard,
+                                    pinned: pinned_keys.contains(&pinned_key(&link.path)),
+                                    integrations: &integrations,
+                                    show_open: true,
+                                    show_pin: true,
+                                    show_refresh: false,
+                                };
+                                if let Some(action) =
+                                    folder_context_menu(ui, &link.path, &menu_options)
+                                {
+                                    sidebar_action = Some(action);
+                                    ui.close();
+                                }
+                            });
                         }
-                    }
-                }
 
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("UNIDADES").size(11.0).weak());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Actualizar").size(11.0))
-                                    .frame(false)
-                                    .small(),
-                            )
-                            .on_hover_text("Actualizar unidades")
-                            .clicked()
-                        {
-                            refresh_drives = true;
+                        if !self.favorites.is_empty() {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("FIJADOS").size(10.0).weak());
+                            ui.add_space(3.0);
+                            for link in &self.favorites {
+                                let response = sidebar_row(
+                                    ui,
+                                    link.icon,
+                                    &link.label,
+                                    same_path(&link.path, &current_dir),
+                                );
+                                if response.clicked() {
+                                    navigate_to = Some(link.path.clone());
+                                }
+                                response.context_menu(|ui| {
+                                    let menu_options = FolderMenuOptions {
+                                        has_clipboard,
+                                        pinned: pinned_keys.contains(&pinned_key(&link.path)),
+                                        integrations: &integrations,
+                                        show_open: true,
+                                        show_pin: true,
+                                        show_refresh: false,
+                                    };
+                                    if let Some(action) =
+                                        folder_context_menu(ui, &link.path, &menu_options)
+                                    {
+                                        sidebar_action = Some(action);
+                                        ui.close();
+                                    }
+                                });
+                            }
                         }
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("UNIDADES").size(11.0).weak());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Actualizar").size(11.0))
+                                            .frame(false)
+                                            .small(),
+                                    )
+                                    .on_hover_text("Actualizar unidades")
+                                    .clicked()
+                                {
+                                    refresh_drives = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+
+                        if self.drives.is_empty() && self.drives_loading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Buscando unidades…").weak());
+                            });
+                        } else {
+                            for drive in &self.drives {
+                                let label = drive.display_name();
+                                let usage = (drive.total_space > 0).then(|| {
+                                    format!(
+                                        "{} libres de {}",
+                                        format_size(drive.available_space),
+                                        format_size(drive.total_space)
+                                    )
+                                });
+                                let response = sidebar_drive_row(
+                                    ui,
+                                    &label,
+                                    usage.as_deref(),
+                                    drive.used_fraction(),
+                                    same_path(&drive.path, &current_dir),
+                                );
+                                if response.clicked() {
+                                    navigate_to = Some(drive.path.clone());
+                                }
+                                response.context_menu(|ui| {
+                                    if ui.button("Abrir en nueva pestaña").clicked() {
+                                        sidebar_action = Some(ContextAction::OpenNewTab {
+                                            path: drive.path.clone(),
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("Propiedades").clicked() {
+                                        sidebar_action =
+                                            Some(ContextAction::Properties(drive.path.clone()));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        }
+
+                        ui.add_space(8.0);
                     });
-                });
-                ui.add_space(4.0);
-
-                if self.drives.is_empty() && self.drives_loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new("Buscando unidades…").weak());
-                    });
-                } else {
-                    for drive in &self.drives {
-                        let label = drive.display_name();
-                        if sidebar_row(
-                            ui,
-                            LinkIcon::Drive,
-                            &label,
-                            same_path(&drive.path, &current_dir),
-                        )
-                        .clicked()
-                        {
-                            navigate_to = Some(drive.path.clone());
-                        }
-                    }
-                }
-
-                ui.add_space(8.0);
             });
 
         if refresh_drives {
@@ -226,6 +372,9 @@ impl HexplorerApp {
         }
         if let Some(path) = navigate_to {
             self.navigate_active(path);
+        }
+        if let Some(action) = sidebar_action {
+            self.apply_context_action(action, self.active_tab);
         }
     }
 }

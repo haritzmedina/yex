@@ -58,6 +58,8 @@ pub struct VisibilityOptions {
 pub struct DriveInfo {
     pub path: PathBuf,
     pub label: String,
+    pub total_space: u64,
+    pub available_space: u64,
 }
 
 impl DriveInfo {
@@ -68,6 +70,35 @@ impl DriveInfo {
             mount.to_owned()
         } else {
             format!("{} ({mount})", self.label)
+        }
+    }
+
+    pub fn used_space(&self) -> u64 {
+        self.total_space.saturating_sub(self.available_space)
+    }
+
+    pub fn used_fraction(&self) -> Option<f32> {
+        (self.total_space > 0).then(|| self.used_space() as f32 / self.total_space as f32)
+    }
+}
+
+/// Espacio total y disponible de una unidad.
+#[derive(Clone, Copy, Debug)]
+pub struct DiskUsage {
+    pub total: u64,
+    pub available: u64,
+}
+
+impl DiskUsage {
+    pub fn used(&self) -> u64 {
+        self.total.saturating_sub(self.available)
+    }
+
+    pub fn used_fraction(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.used() as f32 / self.total as f32
         }
     }
 }
@@ -103,6 +134,7 @@ pub struct PropertiesData {
     pub system: bool,
     pub files: usize,
     pub folders: usize,
+    pub disk: Option<DiskUsage>,
 }
 
 /// Eventos que llegan al hilo principal desde los trabajadores.
@@ -125,6 +157,10 @@ pub enum FsMessage {
     },
     OpenFinished {
         error: Option<String>,
+    },
+    FileCreated {
+        path: PathBuf,
+        result: Result<(), String>,
     },
     OperationProgress {
         op_id: u64,
@@ -204,18 +240,22 @@ pub fn spawn_load_drives(ctx: egui::Context, tx: Sender<FsMessage>) {
             .map(|letter| PathBuf::from(format!("{letter}:\\")))
             .filter(|path| path.exists())
             .map(|path| {
-                let label = disks
-                    .as_ref()
-                    .and_then(|disks| {
-                        disks
-                            .iter()
-                            .find(|disk| same_path(disk.mount_point(), &path))
-                            .map(|disk| disk.name().to_string_lossy().trim().to_owned())
-                    })
+                let disk = disks.as_ref().and_then(|disks| {
+                    disks
+                        .iter()
+                        .find(|disk| same_path(disk.mount_point(), &path))
+                });
+                let label = disk
+                    .map(|disk| disk.name().to_string_lossy().trim().to_owned())
                     .filter(|label| !label.is_empty())
                     .or_else(|| volume_label_from_api(&path))
                     .unwrap_or_default();
-                DriveInfo { path, label }
+                DriveInfo {
+                    path,
+                    label,
+                    total_space: disk.map(|disk| disk.total_space()).unwrap_or(0),
+                    available_space: disk.map(|disk| disk.available_space()).unwrap_or(0),
+                }
             })
             .collect();
         let _ = tx.send(FsMessage::DrivesLoaded { drives });
@@ -285,6 +325,22 @@ fn import_windows_pins() -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
+/// Indica si una ruta es la raíz de una unidad o de un recurso de red.
+fn is_volume_root(path: &Path) -> bool {
+    path.has_root() && path.parent().is_none()
+}
+
+fn disk_usage_for(path: &Path) -> Option<DiskUsage> {
+    let disks = Disks::new_with_refreshed_list().ok()?;
+    let disk = disks
+        .iter()
+        .find(|disk| same_path(disk.mount_point(), path))?;
+    Some(DiskUsage {
+        total: disk.total_space(),
+        available: disk.available_space(),
+    })
+}
+
 /// Calcula las propiedades de un archivo o carpeta en segundo plano. En
 /// carpetas recorre el árbol para obtener el tamaño total y los recuentos.
 pub fn spawn_load_properties(
@@ -320,6 +376,8 @@ fn load_properties(path: &Path, cancel: &AtomicBool) -> Option<Result<Properties
 
     let is_dir = metadata.is_dir();
     let attributes = metadata_attributes(&metadata);
+    let volume = is_volume_root(path);
+    let disk = volume.then(|| disk_usage_for(path)).flatten();
     let mut data = PropertiesData {
         path: path.to_path_buf(),
         is_dir,
@@ -332,9 +390,12 @@ fn load_properties(path: &Path, cancel: &AtomicBool) -> Option<Result<Properties
         system: attributes & FILE_ATTRIBUTE_SYSTEM != 0,
         files: 0,
         folders: 0,
+        disk,
     };
 
-    if is_dir {
+    if let Some(disk) = data.disk {
+        data.size = disk.used();
+    } else if is_dir && !volume {
         for entry in WalkDir::new(path).follow_links(false) {
             if cancel.load(Ordering::Relaxed) {
                 return None;
@@ -442,6 +503,31 @@ pub fn spawn_create_folder(
         let _ = tx.send(FsMessage::OperationFinished { op_id, outcome });
         ctx.request_repaint();
     });
+}
+
+/// Crea un archivo vacío y avisa al hilo principal con la ruta resultante.
+pub fn spawn_create_file(ctx: egui::Context, tx: Sender<FsMessage>, parent: PathBuf, name: String) {
+    thread::spawn(move || {
+        let path = parent.join(&name);
+        let result = create_empty_file(&parent, &name);
+        let _ = tx.send(FsMessage::FileCreated { path, result });
+        ctx.request_repaint();
+    });
+}
+
+fn create_empty_file(parent: &Path, name: &str) -> Result<(), String> {
+    validate_entry_name(name)?;
+    let path = parent.join(name);
+    if path.exists() {
+        return Err(format!("Ya existe «{}».", path.display()));
+    }
+
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map(|_| ())
+        .map_err(|err| format!("No se pudo crear «{}»: {err}", path.display()))
 }
 
 /// Copia texto (normalmente rutas) al portapapeles del sistema.
@@ -1332,6 +1418,20 @@ mod tests {
         let second = unique_destination(&dir, &dir.join("informe.txt"), false)
             .expect("segundo nombre libre");
         assert_eq!(second.file_name().unwrap(), "informe - copia (2).txt");
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn create_empty_file_creates_and_rejects_existing() {
+        let dir = temp_dir("create_file");
+
+        create_empty_file(&dir, "notas.txt").expect("crear archivo");
+        let path = dir.join("notas.txt");
+        assert!(path.is_file());
+        assert_eq!(fs::metadata(&path).expect("metadata").len(), 0);
+        assert!(create_empty_file(&dir, "notas.txt").is_err());
+        assert!(create_empty_file(&dir, "nombre/inválido.txt").is_err());
 
         fs::remove_dir_all(dir).ok();
     }

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -52,6 +53,8 @@ pub struct HexplorerApp {
     pub(crate) drives_loading: bool,
     pub(crate) file_watcher: Option<FileWatcher>,
     pub(crate) native_paste_down: bool,
+    pub(crate) dragging_tab: Option<usize>,
+    pub(crate) tab_drag_delta: f32,
     pub(crate) quick_links: Vec<QuickLink>,
     pub(crate) favorites: Vec<QuickLink>,
     pub(crate) notice: Option<Notice>,
@@ -82,7 +85,7 @@ pub struct HexplorerApp {
 }
 
 impl HexplorerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         let ctx = cc.egui_ctx.clone();
         let file_watcher = FileWatcher::new(&ctx).ok();
         let config = Config::load();
@@ -113,6 +116,8 @@ impl HexplorerApp {
             drives_loading: false,
             file_watcher,
             native_paste_down: false,
+            dragging_tab: None,
+            tab_drag_delta: 0.0,
             quick_links: default_quick_links(),
             favorites,
             notice: None,
@@ -142,7 +147,7 @@ impl HexplorerApp {
             defender_result: None,
         };
 
-        let initial = initial_directory();
+        let initial = initial_path.unwrap_or_else(initial_directory);
         app.open_new_tab(initial);
         app.request_drives();
         app.start_integration_detection(false);
@@ -240,6 +245,26 @@ impl HexplorerApp {
                 self.focused_left = true;
             }
         }
+    }
+
+    pub(crate) fn close_other_tabs(&mut self, keep: usize) {
+        if keep >= self.tabs.len() {
+            return;
+        }
+
+        let mut keep = keep;
+        while self.tabs.len() > 1 {
+            let remove = if keep == 0 { 1 } else { 0 };
+            self.close_tab(remove);
+            if remove < keep {
+                keep -= 1;
+            }
+        }
+
+        self.split_view = false;
+        self.focused_left = true;
+        self.active_tab = 0;
+        self.secondary_tab = 0;
     }
 
     pub(crate) fn cycle_tab(&mut self, forward: bool) {
@@ -353,6 +378,13 @@ impl HexplorerApp {
 
             tab.current_dir = path.clone();
             tab.path_input = path.display().to_string();
+            tab.path_edit_mode = false;
+            tab.path_select_all = false;
+            tab.focus_path_input = false;
+            tab.filter_focus_input = false;
+            tab.filter_select_all = false;
+            tab.type_ahead.clear();
+            tab.type_ahead_at = None;
             tab.entries.clear();
             tab.order.clear();
             tab.visible.clear();
@@ -546,6 +578,25 @@ impl HexplorerApp {
                         });
                     }
                 }
+                FsMessage::FileCreated { path, result } => match result {
+                    Ok(()) => {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        self.set_notice(format!("Archivo «{name}» creado."), false);
+                        if let Some(parent) = path.parent() {
+                            self.refresh_tabs_for_dirs(&[parent.to_path_buf()]);
+                        }
+                        if let Some(exe) = self.available_integrations.notepad_plus_plus.clone() {
+                            self.run_integration_action(IntegrationAction::NotepadPlusPlus {
+                                exe,
+                                file: path,
+                            });
+                        }
+                    }
+                    Err(error) => self.set_error(error),
+                },
                 FsMessage::OperationProgress { op_id, done, total } => {
                     if let Some(operation) = &mut self.active_operation
                         && operation.id == op_id
@@ -1220,12 +1271,25 @@ impl HexplorerApp {
         });
     }
 
+    pub(crate) fn open_new_notepad_file_dialog(&mut self, parent: PathBuf) {
+        self.dialog = Some(Dialog::NewNotepadFile {
+            parent,
+            input: "notas.txt".to_owned(),
+            error: None,
+            focus: true,
+        });
+    }
+
     pub(crate) fn execute_create_folder(&mut self, parent: PathBuf, name: String) {
         let Some(op_id) = self.begin_operation("Creando carpeta…", false, Vec::new()) else {
             return;
         };
 
         fs_ops::spawn_create_folder(self.ctx.clone(), self.fs_tx.clone(), op_id, parent, name);
+    }
+
+    pub(crate) fn execute_create_file(&mut self, parent: PathBuf, name: String) {
+        fs_ops::spawn_create_file(self.ctx.clone(), self.fs_tx.clone(), parent, name);
     }
 
     pub(crate) fn pinned_path_keys(&self) -> HashSet<String> {
@@ -1283,6 +1347,8 @@ impl HexplorerApp {
             ContextAction::Integration(action) => self.run_integration_action(action),
             ContextAction::Delete { paths, permanent } => self.delete_paths(paths, permanent),
             ContextAction::NewFolder { parent } => self.open_new_folder_dialog(parent),
+            ContextAction::NewNotepadFile { parent } => self.open_new_notepad_file_dialog(parent),
+            ContextAction::OpenNewTab { path } => self.open_new_tab(path),
             ContextAction::TogglePin(path) => self.toggle_pin(path),
             ContextAction::Properties(path) => self.open_properties(path),
             ContextAction::Refresh => self.reload_tab(tab_index),
@@ -1386,6 +1452,8 @@ impl HexplorerApp {
             .input_mut(|input| input.consume_key(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::Tab));
         let next_tab = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Tab));
         let new_tab = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::T));
+        let new_window = ctx.input(|input| !input.modifiers.shift && !input.modifiers.alt)
+            && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::N));
         let close_tab = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::W));
 
         if previous_tab {
@@ -1396,6 +1464,12 @@ impl HexplorerApp {
         }
         if new_tab {
             self.new_tab();
+        }
+        if new_window {
+            let path = self.active().current_dir.clone();
+            if let Err(error) = open_new_window(&path) {
+                self.set_error(error);
+            }
         }
         if close_tab {
             let index = self.active_tab;
@@ -1421,8 +1495,19 @@ impl HexplorerApp {
 
         let focus_path = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::L))
             || ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::D));
+        let focus_filter = ctx.input(|input| !input.modifiers.shift && !input.modifiers.alt)
+            && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F));
         if focus_path {
-            self.active_mut().focus_path_input = true;
+            let tab = self.active_mut();
+            tab.path_edit_mode = true;
+            tab.path_input = tab.current_dir.display().to_string();
+            tab.path_select_all = true;
+            tab.focus_path_input = true;
+        }
+        if focus_filter {
+            let tab = self.active_mut();
+            tab.filter_select_all = !tab.filter.is_empty();
+            tab.filter_focus_input = true;
         }
 
         let toggle_search = ctx
@@ -1451,6 +1536,29 @@ impl HexplorerApp {
         let popup_open = egui::Popup::is_any_open(&ctx);
 
         if !text_focus && !popup_open {
+            let typed = ctx.input(|input| {
+                if input.modifiers.ctrl || input.modifiers.alt || input.modifiers.command {
+                    String::new()
+                } else {
+                    input
+                        .events
+                        .iter()
+                        .filter_map(|event| {
+                            if let egui::Event::Text(text) = event {
+                                Some(text.as_str())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<String>()
+                }
+            });
+            let typed: String = typed.chars().filter(|ch| ch.is_alphanumeric()).collect();
+            if !typed.is_empty() {
+                let index = self.active_tab;
+                self.tabs[index].type_ahead(&typed);
+            }
+
             let ctrl_v_consumed = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::V));
             if clipboard_shortcut.is_none()
                 && (native_paste_edge || ctrl_v_consumed)
@@ -2098,19 +2206,20 @@ pub(crate) struct Notice {
 }
 
 fn initial_directory() -> PathBuf {
-    if let Some(argument) = env::args_os().nth(1) {
-        let path = PathBuf::from(argument);
-        if path.is_absolute() {
-            return path;
-        }
-        if let Ok(current) = env::current_dir() {
-            return current.join(path);
-        }
-    }
-
     user_home()
         .or_else(|| env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("C:\\"))
+}
+
+/// Inicia otra instancia de hexplorer en la carpeta indicada.
+pub(crate) fn open_new_window(path: &Path) -> Result<(), String> {
+    let exe = env::current_exe()
+        .map_err(|err| format!("No se pudo localizar el ejecutable de hexplorer: {err}"))?;
+    Command::new(exe)
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("No se pudo abrir una ventana nueva: {err}"))
 }
 
 #[cfg(test)]
