@@ -266,6 +266,11 @@ mod tests {
 
     #[test]
     fn trash_undo_restores_deleted_file() {
+        // El runner headless de Windows Server no conserva los archivos de
+        // tempfile en la Papelera de reciclaje.
+        if std::env::var_os("CI").is_some() {
+            return;
+        }
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -292,6 +297,11 @@ mod tests {
 
     #[test]
     fn create_undo_sends_new_file_to_trash() {
+        // El runner headless de Windows Server no conserva los archivos de
+        // tempfile en la Papelera de reciclaje.
+        if std::env::var_os("CI").is_some() {
+            return;
+        }
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
