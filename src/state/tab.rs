@@ -127,6 +127,7 @@ pub(crate) struct Tab {
     pub(crate) filter_glob: Option<GlobMatcher>,
     pub(crate) sort_column: SortColumn,
     pub(crate) sort_ascending: bool,
+    pub(crate) folders_first: bool,
     pub(crate) selected: HashSet<PathBuf>,
     pub(crate) anchor: Option<PathBuf>,
     pub(crate) loading: bool,
@@ -162,6 +163,7 @@ impl Tab {
             filter_glob: None,
             sort_column: SortColumn::Name,
             sort_ascending: true,
+            folders_first: true,
             selected: HashSet::new(),
             anchor: None,
             loading: false,
@@ -274,6 +276,7 @@ impl Tab {
     pub(crate) fn rebuild_order(&mut self) {
         let column = self.sort_column;
         let ascending = self.sort_ascending;
+        let folders_first = self.folders_first;
         let entries = if self.search.active {
             &self.search.results
         } else {
@@ -284,7 +287,13 @@ impl Tab {
         order.clear();
         order.extend(0..entries.len());
         order.sort_by(|&left, &right| {
-            compare_entries(&entries[left], &entries[right], column, ascending)
+            compare_entries(
+                &entries[left],
+                &entries[right],
+                column,
+                ascending,
+                folders_first,
+            )
         });
     }
 
@@ -636,11 +645,12 @@ fn compare_entries(
     right: &EntryInfo,
     column: SortColumn,
     ascending: bool,
+    folders_first: bool,
 ) -> Ordering {
     // Al ordenar por fecha se mezclan carpetas y archivos; en el resto de
-    // columnas las carpetas siguen apareciendo primero.
+    // columnas las carpetas aparecen primero si el ajuste está activo.
     let by_date = matches!(column, SortColumn::Modified | SortColumn::Created);
-    let folders = if by_date {
+    let folders = if by_date || !folders_first {
         Ordering::Equal
     } else {
         right.is_dir.cmp(&left.is_dir)

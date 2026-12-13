@@ -109,6 +109,7 @@ pub struct Config {
     pub show_hidden: bool,
     pub show_system: bool,
     pub hide_known_extensions: bool,
+    pub folders_first: bool,
     pub view_mode: ViewMode,
     pub columns: ColumnSettings,
     pub integrations: IntegrationsConfig,
@@ -126,6 +127,7 @@ impl Default for Config {
             show_hidden: false,
             show_system: false,
             hide_known_extensions: false,
+            folders_first: true,
             view_mode: ViewMode::Details,
             columns: ColumnSettings::default(),
             integrations: IntegrationsConfig::default(),
@@ -278,6 +280,7 @@ mod tests {
             show_hidden: true,
             show_system: false,
             hide_known_extensions: true,
+            folders_first: false,
             view_mode: ViewMode::LargeIcons,
             columns: ColumnSettings {
                 size: true,
@@ -308,6 +311,7 @@ mod tests {
         assert!(loaded.show_hidden);
         assert!(!loaded.show_system);
         assert!(loaded.hide_known_extensions);
+        assert!(!loaded.folders_first);
         assert_eq!(loaded.view_mode, ViewMode::LargeIcons);
         assert!(loaded.columns.created);
         assert!(loaded.columns.kind);

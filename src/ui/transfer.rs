@@ -1,4 +1,4 @@
-//! Panel anclado de progreso para copias y movimientos.
+//! Panel anclado de progreso para la cola de transferencias.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -10,51 +10,40 @@ use crate::fs_ops::TransferMode;
 use crate::ui::theme::text_edit_bg;
 use crate::util::{count_elements, format_size};
 
-const PANEL_WIDTH: f32 = 500.0;
+const PANEL_WIDTH: f32 = 520.0;
 const STATUS_BAR_OFFSET: f32 = 42.0;
 
 impl HexplorerApp {
     pub(crate) fn show_transfer_panel(&mut self) {
-        let ctx = self.ctx.clone();
-        let Some(operation) = &mut self.active_operation else {
-            return;
-        };
-        let Some(info) = &operation.transfer else {
-            return;
-        };
-        if operation.panel_minimized {
+        if self.transfer_panel_minimized
+            || (self.transfer_active.is_empty() && self.transfer_queue.is_empty())
+        {
             return;
         }
 
-        let visible = operation.started_at.elapsed() >= Duration::from_millis(400)
-            || operation.bytes_total > 50 * 1024 * 1024
-            || operation.total > 1;
+        let visible = !self.transfer_queue.is_empty()
+            || self.transfer_active.iter().any(|operation| {
+                operation.started_at.elapsed() >= Duration::from_millis(400)
+                    || operation.bytes_total > 50 * 1024 * 1024
+                    || operation.total > 1
+            });
         if !visible {
             return;
         }
 
-        let op_id = operation.id;
-        let mode = info.mode;
-        let verb = if mode == TransferMode::Copy {
-            "Copiando"
-        } else {
-            "Moviendo"
-        };
-        let short_header = format!("{verb} {}", count_elements(info.source_count));
-        let full_header = format!(
-            "{verb} {} de {} a {}",
-            count_elements(info.source_count),
-            info.origin.display(),
-            info.destination.display()
-        );
-        let details = self.config.transfer_details;
+        let ctx = self.ctx.clone();
         let dark_mode = self.dark_mode;
+        let details = self.config.transfer_details;
+        let active_count = self.transfer_active.len();
+        let queued_count = self.transfer_queue.len();
         let mut minimize_clicked = false;
         let mut details_clicked = false;
-        let mut pause_clicked = false;
-        let mut cancel_clicked = false;
+        let mut pause_toggles: Vec<u64> = Vec::new();
+        let mut cancel_actions: Vec<u64> = Vec::new();
+        let mut start_actions: Vec<u64> = Vec::new();
+        let mut remove_actions: Vec<u64> = Vec::new();
 
-        let area = egui::Area::new(egui::Id::unique(("hexplorer_transfer_panel", op_id)))
+        let area = egui::Area::new(egui::Id::unique("hexplorer_transfer_panel"))
             .order(egui::Order::Foreground)
             .interactable(true)
             .anchor(
@@ -62,196 +51,128 @@ impl HexplorerApp {
                 egui::vec2(-12.0, -STATUS_BAR_OFFSET),
             )
             .show(&ctx, |ui| {
-                egui::Frame::popup(ui.style())
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(PANEL_WIDTH);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&short_header).strong());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new("_").size(13.0))
-                                            .frame(false)
-                                            .small(),
-                                    )
-                                    .on_hover_text("Minimizar a la barra inferior")
-                                    .clicked()
-                                {
-                                    minimize_clicked = true;
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(if details {
-                                                "Menos detalles"
-                                            } else {
-                                                "Más detalles"
-                                            })
-                                            .size(10.5),
-                                        )
-                                        .frame(false)
-                                        .small(),
-                                    )
-                                    .clicked()
-                                {
-                                    details_clicked = true;
-                                }
-                            });
-                        });
+                transfer_frame(dark_mode).show(ui, |ui| {
+                    ui.set_width(PANEL_WIDTH);
+                    let title = if active_count == 0 {
+                        format!("Transferencias · {queued_count} en cola")
+                    } else if active_count == 1 {
+                        self.transfer_active[0].title.clone()
+                    } else {
+                        format!("Transfiriendo {active_count} elementos")
+                    };
 
-                        if details {
-                            ui.add(
-                                egui::Label::new(RichText::new(&full_header).weak().size(10.5))
-                                    .truncate(),
-                            )
-                            .on_hover_text(full_header);
-                        }
-
-                        let current = operation
-                            .current_file
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| operation.current_file.display().to_string());
-                        if current.is_empty() {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new("Calculando tamaños…").weak());
-                            });
-                        } else {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(current).monospace().size(11.0).weak(),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(operation.current_file.display().to_string());
-                        }
-
-                        let fraction = if operation.bytes_total > 0 {
-                            operation.bytes_done as f32 / operation.bytes_total as f32
-                        } else if operation.total > 0 {
-                            operation.done as f32 / operation.total as f32
-                        } else {
-                            0.0
-                        }
-                        .clamp(0.0, 1.0);
-                        let percent = fraction * 100.0;
-
-                        ui.add(
-                            egui::ProgressBar::new(fraction)
-                                .desired_width(ui.available_width())
-                                .text(if operation.bytes_total > 0 {
-                                    format!(
-                                        "{} / {} · {:.1} %",
-                                        format_size(
-                                            operation.bytes_done.min(operation.bytes_total)
-                                        ),
-                                        format_size(operation.bytes_total),
-                                        percent
-                                    )
-                                } else {
-                                    format!(
-                                        "{} / {} · {:.1} %",
-                                        operation.done.min(operation.total),
-                                        operation.total,
-                                        percent
-                                    )
-                                }),
-                        );
-
-                        if details {
-                            let speed = if operation.pause.load(Ordering::Relaxed) {
-                                0.0
-                            } else {
-                                operation.bytes_per_sec
-                            };
-                            let remaining =
-                                if speed > 1.0 && operation.bytes_total > operation.bytes_done {
-                                    (operation.bytes_total - operation.bytes_done) as f64 / speed
-                                } else {
-                                    0.0
-                                };
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Velocidad: {}",
-                                        format_speed(speed as f32)
-                                    ))
-                                    .strong()
-                                    .size(11.0),
-                                );
-                                ui.separator();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Tiempo restante: {}",
-                                        format_eta(remaining)
-                                    ))
-                                    .weak()
-                                    .size(11.0),
-                                );
-                                if operation.pause.load(Ordering::Relaxed) {
-                                    ui.separator();
-                                    ui.label(
-                                        RichText::new("Pausado")
-                                            .color(ui.visuals().hyperlink_color)
-                                            .strong()
-                                            .size(11.0),
-                                    );
-                                }
-                            });
-
-                            paint_speed_graph(
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_button(
                                 ui,
-                                &operation.speed_samples,
-                                operation.bytes_per_sec,
+                                if details { "⌃" } else { "⌄" },
+                                "Mostrar/ocultar detalles y gráfica",
                                 dark_mode,
-                            );
-                        }
-
-                        let paused = operation.pause.load(Ordering::Relaxed);
-                        let cancelling = operation.cancel.load(Ordering::Relaxed);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    !cancelling,
-                                    egui::Button::new(if paused { "Reanudar" } else { "Pausar" }),
-                                )
+                            )
+                            .clicked()
+                            {
+                                details_clicked = true;
+                            }
+                            if icon_button(ui, "—", "Minimizar a la barra inferior", dark_mode)
                                 .clicked()
                             {
-                                pause_clicked = true;
-                            }
-                            if ui
-                                .add_enabled(!cancelling, egui::Button::new("Cancelar"))
-                                .on_hover_text(
-                                    "Cancelar la operación (Esc si el panel tiene el foco)",
-                                )
-                                .clicked()
-                            {
-                                cancel_clicked = true;
-                            }
-                            if cancelling {
-                                ui.spinner();
-                                ui.label(RichText::new("Cancelando…").weak());
+                                minimize_clicked = true;
                             }
                         });
                     });
+
+                    for operation in &self.transfer_active {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        operation_card(
+                            ui,
+                            operation,
+                            details,
+                            dark_mode,
+                            &mut pause_toggles,
+                            &mut cancel_actions,
+                        );
+                    }
+
+                    if !self.transfer_queue.is_empty() {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("EN COLA · {}", self.transfer_queue.len()))
+                                .size(10.5)
+                                .weak(),
+                        );
+                        for queued in &self.transfer_queue {
+                            ui.horizontal(|ui| {
+                                let verb = if queued.mode == TransferMode::Copy {
+                                    "Copiar"
+                                } else {
+                                    "Mover"
+                                };
+                                let name = queued
+                                    .sources
+                                    .first()
+                                    .and_then(|path| path.file_name())
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| count_elements(queued.sources.len()));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{verb} {name}")).size(11.0).weak(),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_button(ui, "✕", "Quitar de la cola", dark_mode)
+                                        .clicked()
+                                    {
+                                        remove_actions.push(queued.id);
+                                    }
+                                    if icon_button(ui, "▶", "Iniciar ahora en paralelo", dark_mode)
+                                        .clicked()
+                                    {
+                                        start_actions.push(queued.id);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                });
             });
 
         if minimize_clicked {
-            operation.panel_minimized = true;
+            self.transfer_panel_minimized = true;
         }
         if details_clicked {
             self.config.transfer_details = !details;
             self.config.save_async();
         }
-        if pause_clicked {
-            let paused = operation.pause.load(Ordering::Relaxed);
-            operation.pause.store(!paused, Ordering::Relaxed);
-            self.taskbar.set_paused(!paused);
+        for id in pause_toggles {
+            if let Some(operation) = self
+                .transfer_active
+                .iter_mut()
+                .find(|operation| operation.id == id)
+            {
+                let paused = operation.pause.load(Ordering::Relaxed);
+                operation.pause.store(!paused, Ordering::Relaxed);
+            }
         }
-        if cancel_clicked {
-            operation.cancel.store(true, Ordering::Relaxed);
+        for id in cancel_actions {
+            if let Some(operation) = self
+                .transfer_active
+                .iter()
+                .find(|operation| operation.id == id)
+            {
+                operation.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        for id in start_actions {
+            self.start_queued_now(id);
+        }
+        for id in remove_actions {
+            self.remove_queued(id);
         }
 
         let area_rect = area.response.rect;
@@ -261,9 +182,249 @@ impl HexplorerApp {
                 .and_then(|id| ctx.read_response(id))
                 .is_some_and(|response| area_rect.contains(response.rect.center()));
         if panel_has_focus && ctx.input(|input| input.key_pressed(Key::Escape)) {
-            operation.cancel.store(true, Ordering::Relaxed);
+            for operation in &self.transfer_active {
+                operation.cancel.store(true, Ordering::Relaxed);
+            }
         }
     }
+}
+
+fn transfer_frame(dark_mode: bool) -> egui::Frame {
+    let fill = if dark_mode {
+        Color32::from_rgb(38, 42, 49)
+    } else {
+        Color32::from_rgb(250, 250, 252)
+    };
+    let border = if dark_mode {
+        Color32::from_rgb(76, 82, 94)
+    } else {
+        Color32::from_rgb(204, 208, 216)
+    };
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(Margin::same(12))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_black_alpha(if dark_mode { 80 } else { 36 }),
+        })
+}
+
+fn operation_card(
+    ui: &mut egui::Ui,
+    operation: &crate::app::OperationState,
+    details: bool,
+    dark_mode: bool,
+    pause_toggles: &mut Vec<u64>,
+    cancel_actions: &mut Vec<u64>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&operation.title).size(12.0).strong());
+        if operation.pause.load(Ordering::Relaxed) {
+            ui.label(
+                RichText::new("Pausado")
+                    .size(10.0)
+                    .color(ui.visuals().hyperlink_color),
+            );
+        }
+    });
+
+    let current = operation
+        .current_file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| operation.current_file.display().to_string());
+    if current.is_empty() {
+        ui.label(RichText::new("Calculando tamaños…").weak().size(10.5));
+    } else {
+        ui.add(egui::Label::new(RichText::new(current).monospace().size(10.5).weak()).truncate())
+            .on_hover_text(operation.current_file.display().to_string());
+    }
+
+    let fraction = if operation.bytes_total > 0 {
+        operation.bytes_done as f32 / operation.bytes_total as f32
+    } else if operation.total > 0 {
+        operation.done as f32 / operation.total as f32
+    } else {
+        0.0
+    }
+    .clamp(0.0, 1.0);
+    let percent = fraction * 100.0;
+    ui.add(
+        egui::ProgressBar::new(fraction)
+            .desired_width(ui.available_width())
+            .text(if operation.bytes_total > 0 {
+                format!(
+                    "{} / {} · {:.1} %",
+                    format_size(operation.bytes_done.min(operation.bytes_total)),
+                    format_size(operation.bytes_total),
+                    percent
+                )
+            } else {
+                format!(
+                    "{} / {} · {:.1} %",
+                    operation.done.min(operation.total),
+                    operation.total,
+                    percent
+                )
+            }),
+    );
+
+    if details {
+        let speed = if operation.pause.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            operation.bytes_per_sec
+        };
+        let remaining = if speed > 1.0 && operation.bytes_total > operation.bytes_done {
+            (operation.bytes_total - operation.bytes_done) as f64 / speed
+        } else {
+            0.0
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Velocidad: {}", format_speed(speed as f32)))
+                    .strong()
+                    .size(10.5),
+            );
+            ui.separator();
+            ui.label(
+                RichText::new(format!("Tiempo restante: {}", format_eta(remaining)))
+                    .weak()
+                    .size(10.5),
+            );
+        });
+        paint_speed_graph(
+            ui,
+            &operation.speed_samples,
+            operation.bytes_per_sec,
+            dark_mode,
+        );
+    }
+
+    let paused = operation.pause.load(Ordering::Relaxed);
+    let cancelling = operation.cancel.load(Ordering::Relaxed);
+    ui.horizontal(|ui| {
+        if action_button(
+            ui,
+            if paused { "▶ Reanudar" } else { "⏸ Pausar" },
+            if paused {
+                "Reanudar esta transferencia"
+            } else {
+                "Pausar esta transferencia"
+            },
+            false,
+            dark_mode,
+        )
+        .clicked()
+        {
+            pause_toggles.push(operation.id);
+        }
+        if action_button(
+            ui,
+            "✕ Cancelar",
+            "Cancelar esta transferencia",
+            true,
+            dark_mode,
+        )
+        .clicked()
+        {
+            cancel_actions.push(operation.id);
+        }
+        if cancelling {
+            ui.label(RichText::new("Cancelando…").weak());
+        }
+    });
+}
+
+fn action_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    tooltip: &str,
+    danger: bool,
+    dark_mode: bool,
+) -> egui::Response {
+    let base = if danger {
+        if dark_mode {
+            Color32::from_rgb(58, 42, 45)
+        } else {
+            Color32::from_rgb(253, 238, 239)
+        }
+    } else if dark_mode {
+        Color32::from_rgb(48, 53, 62)
+    } else {
+        Color32::from_rgb(238, 241, 246)
+    };
+    let hover = if danger {
+        if dark_mode {
+            Color32::from_rgb(92, 48, 52)
+        } else {
+            Color32::from_rgb(250, 214, 217)
+        }
+    } else if dark_mode {
+        Color32::from_rgb(61, 68, 80)
+    } else {
+        Color32::from_rgb(226, 230, 238)
+    };
+    let border = if dark_mode {
+        Color32::from_rgb(75, 82, 94)
+    } else {
+        Color32::from_rgb(200, 205, 214)
+    };
+    let accent = ui.visuals().hyperlink_color;
+
+    ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.inactive.weak_bg_fill = base;
+        widgets.inactive.bg_stroke = Stroke::new(1.0, border);
+        widgets.hovered.weak_bg_fill = hover;
+        widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
+        widgets.active.weak_bg_fill = hover;
+        ui.add(
+            egui::Button::new(RichText::new(text).size(11.0))
+                .corner_radius(4)
+                .min_size(Vec2::new(0.0, 24.0)),
+        )
+    })
+    .inner
+    .on_hover_text(tooltip)
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: &str, tooltip: &str, dark_mode: bool) -> egui::Response {
+    let base = if dark_mode {
+        Color32::from_rgb(48, 53, 62)
+    } else {
+        Color32::from_rgb(238, 241, 246)
+    };
+    let hover = if dark_mode {
+        Color32::from_rgb(61, 68, 80)
+    } else {
+        Color32::from_rgb(226, 230, 238)
+    };
+    let border = if dark_mode {
+        Color32::from_rgb(75, 82, 94)
+    } else {
+        Color32::from_rgb(200, 205, 214)
+    };
+    let accent = ui.visuals().hyperlink_color;
+    ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.inactive.weak_bg_fill = base;
+        widgets.inactive.bg_stroke = Stroke::new(1.0, border);
+        widgets.hovered.weak_bg_fill = hover;
+        widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
+        widgets.active.weak_bg_fill = hover;
+        ui.add(
+            egui::Button::new(RichText::new(icon).size(13.0))
+                .corner_radius(4)
+                .min_size(Vec2::splat(24.0)),
+        )
+    })
+    .inner
+    .on_hover_text(tooltip)
 }
 
 fn paint_speed_graph(
@@ -273,7 +434,7 @@ fn paint_speed_graph(
     dark_mode: bool,
 ) -> egui::Response {
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 88.0), Sense::click());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 78.0), Sense::click());
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -289,7 +450,7 @@ fn paint_speed_graph(
         egui::StrokeKind::Inside,
     );
 
-    let graph = rect.shrink2(Vec2::new(8.0, 10.0));
+    let graph = rect.shrink2(Vec2::new(8.0, 9.0));
     for fraction in [0.25_f32, 0.5, 0.75] {
         let y = graph.bottom() - graph.height() * fraction;
         painter.line_segment(
@@ -337,7 +498,7 @@ fn paint_speed_graph(
             graph.center(),
             egui::Align2::CENTER_CENTER,
             "Recopilando muestras…",
-            egui::FontId::proportional(10.5),
+            egui::FontId::proportional(10.0),
             ui.visuals().weak_text_color(),
         );
     }
@@ -346,7 +507,7 @@ fn paint_speed_graph(
         graph.right_top() + Vec2::new(0.0, 1.0),
         egui::Align2::RIGHT_TOP,
         format_speed(current_speed as f32),
-        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(10.5),
         ui.visuals().strong_text_color(),
     );
 

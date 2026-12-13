@@ -2,7 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,11 +24,11 @@ use crate::preview::{self, PreviewContent, PreviewData, PreviewMessage};
 use crate::search::{self, SearchMessage, SearchTask};
 use crate::state::clipboard::{ClipboardShortcut, FileClipboard, clipboard_shortcut_from_events};
 use crate::state::tab::{ContextAction, SearchState, Tab, TabAction};
-use crate::taskbar::TaskbarProgress;
+use crate::taskbar::TransferTelemetry;
 use crate::thumbnails::ThumbnailCache;
 use crate::ui::modals::{
     CloseConfirmationState, ConflictState, DefenderResultState, Dialog, PropertiesState,
-    SmbLoginState,
+    SettingsSection, SmbLoginState,
 };
 use crate::ui::sidebar::{QuickLink, default_quick_links, favorites_from_config};
 use crate::ui::theme::{apply_theme, chrome_bg, content_bg, detect_system_dark, effective_dark};
@@ -69,6 +69,7 @@ pub struct HexplorerApp {
     pub(crate) dark_mode: bool,
     pub(crate) system_dark: bool,
     pub(crate) settings_open: bool,
+    pub(crate) settings_section: SettingsSection,
     pub(crate) importing_pins: bool,
     pub(crate) file_clipboard: Option<FileClipboard>,
     pub(crate) active_operation: Option<OperationState>,
@@ -91,12 +92,20 @@ pub struct HexplorerApp {
     pub(crate) defender_scanning: bool,
     pub(crate) defender_result: Option<DefenderResultState>,
     pub(crate) smb_login: Option<SmbLoginState>,
-    pub(crate) conflict: Option<ConflictState>,
+    pub(crate) conflicts: VecDeque<ConflictState>,
     pub(crate) close_confirmation: Option<CloseConfirmationState>,
-    pub(crate) taskbar: TaskbarProgress,
     pub(crate) window_hwnd: isize,
     pub(crate) background_close: bool,
     pub(crate) close_when_operation_ends: bool,
+    pub(crate) transfer_active: Vec<OperationState>,
+    pub(crate) transfer_queue: VecDeque<QueuedTransfer>,
+    pub(crate) transfer_panel_minimized: bool,
+    pub(crate) transfer_registry: Arc<Mutex<Vec<Arc<TransferTelemetry>>>>,
+    pub(crate) taskbar_monitor_running: Arc<AtomicBool>,
+    pub(crate) transfers_in_flight: Arc<AtomicUsize>,
+    pub(crate) batch_total: Arc<AtomicUsize>,
+    pub(crate) batch_failures: Arc<AtomicUsize>,
+    pub(crate) ui_suspended: Arc<AtomicBool>,
 }
 
 impl HexplorerApp {
@@ -125,9 +134,6 @@ impl HexplorerApp {
                 RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
                 _ => None,
             });
-        let taskbar = hwnd
-            .map(TaskbarProgress::new)
-            .unwrap_or_else(TaskbarProgress::disabled);
 
         let mut app = Self {
             ctx,
@@ -154,6 +160,7 @@ impl HexplorerApp {
             dark_mode,
             system_dark,
             settings_open: false,
+            settings_section: SettingsSection::default(),
             importing_pins: false,
             file_clipboard: None,
             active_operation: None,
@@ -176,12 +183,20 @@ impl HexplorerApp {
             defender_scanning: false,
             defender_result: None,
             smb_login: None,
-            conflict: None,
+            conflicts: VecDeque::new(),
             close_confirmation: None,
-            taskbar,
             window_hwnd: hwnd.unwrap_or(0),
             background_close: false,
             close_when_operation_ends: false,
+            transfer_active: Vec::new(),
+            transfer_queue: VecDeque::new(),
+            transfer_panel_minimized: false,
+            transfer_registry: Arc::new(Mutex::new(Vec::new())),
+            taskbar_monitor_running: Arc::new(AtomicBool::new(false)),
+            transfers_in_flight: Arc::new(AtomicUsize::new(0)),
+            batch_total: Arc::new(AtomicUsize::new(0)),
+            batch_failures: Arc::new(AtomicUsize::new(0)),
+            ui_suspended: Arc::new(AtomicBool::new(false)),
         };
 
         let initial = initial_path.unwrap_or_else(initial_directory);
@@ -209,6 +224,7 @@ impl HexplorerApp {
         self.next_tab_id = self.next_tab_id.wrapping_add(1);
 
         self.tabs.push(Tab::new(tab_id, path.clone()));
+        self.tabs.last_mut().expect("tab").folders_first = self.config.folders_first;
         self.active_tab = self.tabs.len() - 1;
         let tab_index = self.active_tab;
         self.load_tab(tab_index, path, false);
@@ -685,7 +701,22 @@ impl HexplorerApp {
                     bytes_per_sec,
                     current_file,
                 } => {
-                    let mut taskbar_progress = None;
+                    if let Some(operation) = self
+                        .transfer_active
+                        .iter_mut()
+                        .find(|operation| operation.id == op_id)
+                    {
+                        operation.done = done;
+                        operation.total = total;
+                        operation.bytes_done = bytes_done;
+                        operation.bytes_total = bytes_total;
+                        operation.bytes_per_sec = bytes_per_sec;
+                        operation.current_file = current_file.clone();
+                        operation.speed_samples.push_back(bytes_per_sec as f32);
+                        while operation.speed_samples.len() > 60 {
+                            operation.speed_samples.pop_front();
+                        }
+                    }
                     if let Some(operation) = &mut self.active_operation
                         && operation.id == op_id
                     {
@@ -695,20 +726,6 @@ impl HexplorerApp {
                         operation.bytes_total = bytes_total;
                         operation.bytes_per_sec = bytes_per_sec;
                         operation.current_file = current_file;
-                        if operation.transfer.is_some() {
-                            operation.speed_samples.push_back(bytes_per_sec as f32);
-                            while operation.speed_samples.len() > 60 {
-                                operation.speed_samples.pop_front();
-                            }
-                            taskbar_progress = Some((
-                                bytes_done,
-                                bytes_total,
-                                operation.pause.load(AtomicOrdering::Relaxed),
-                            ));
-                        }
-                    }
-                    if let Some((completed, total, paused)) = taskbar_progress {
-                        self.taskbar.update(completed, total, paused);
                     }
                 }
                 FsMessage::ConflictRequest {
@@ -717,12 +734,11 @@ impl HexplorerApp {
                     response,
                 } => {
                     if self
-                        .active_operation
-                        .as_ref()
-                        .is_some_and(|operation| operation.id == op_id)
-                        && self.conflict.is_none()
+                        .transfer_active
+                        .iter()
+                        .any(|operation| operation.id == op_id)
                     {
-                        self.conflict = Some(ConflictState {
+                        self.conflicts.push_back(ConflictState {
                             op_id,
                             info,
                             response,
@@ -736,17 +752,51 @@ impl HexplorerApp {
                     }
                 }
                 FsMessage::OperationFinished { op_id, outcome } => {
-                    if self
-                        .conflict
-                        .as_ref()
-                        .is_some_and(|conflict| conflict.op_id == op_id)
-                        && let Some(conflict) = self.conflict.take()
-                    {
-                        let _ = conflict.response.send(ConflictResponse {
-                            choice: ConflictChoice::Cancel,
-                            apply_to_all: false,
-                        });
+                    let mut index = 0;
+                    while index < self.conflicts.len() {
+                        if self.conflicts[index].op_id == op_id {
+                            let conflict = self.conflicts.remove(index).expect("conflicto");
+                            let _ = conflict.response.send(ConflictResponse {
+                                choice: ConflictChoice::Cancel,
+                                apply_to_all: false,
+                            });
+                        } else {
+                            index += 1;
+                        }
                     }
+
+                    if let Some(position) = self
+                        .transfer_active
+                        .iter()
+                        .position(|operation| operation.id == op_id)
+                    {
+                        let operation = self.transfer_active.remove(position);
+                        let success = outcome.error.is_none()
+                            && outcome.errors.is_empty()
+                            && !outcome.cancelled;
+                        if success {
+                            if operation.clear_clipboard_on_success {
+                                self.file_clipboard = None;
+                            }
+                            if operation.clear_native_file_list_on_success {
+                                native_clipboard::clear_file_list_if_present();
+                                self.file_clipboard = None;
+                            }
+                        }
+
+                        if !self.background_close {
+                            self.refresh_tabs_for_dirs(&outcome.refresh_dirs);
+                            self.show_operation_outcome(&outcome);
+                        }
+                        if self.close_when_operation_ends
+                            && self.transfers_in_flight.load(AtomicOrdering::Acquire) == 0
+                        {
+                            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        self.pump_transfer_queue();
+                        continue;
+                    }
+
                     let Some(operation) = self.active_operation.take() else {
                         continue;
                     };
@@ -755,12 +805,8 @@ impl HexplorerApp {
                         continue;
                     }
 
-                    let was_transfer = operation.transfer.is_some();
                     let success =
                         outcome.error.is_none() && outcome.errors.is_empty() && !outcome.cancelled;
-                    if was_transfer {
-                        self.taskbar.clear();
-                    }
                     if success {
                         if operation.clear_clipboard_on_success {
                             self.file_clipboard = None;
@@ -782,11 +828,6 @@ impl HexplorerApp {
                                 self.file_clipboard = None;
                             }
                         }
-                    }
-
-                    if self.background_close && was_transfer {
-                        // El hilo observador muestra la notificación y cierra el proceso.
-                        continue;
                     }
 
                     if self.close_when_operation_ends {
@@ -952,10 +993,6 @@ impl HexplorerApp {
             started_at: Instant::now(),
             speed_samples: VecDeque::new(),
             transfer: None,
-            panel_minimized: false,
-            background_close: Arc::new(AtomicBool::new(false)),
-            finished: Arc::new(AtomicBool::new(false)),
-            result: Arc::new(Mutex::new(None)),
             clear_clipboard_on_success,
             clear_native_file_list_on_success: false,
             prune_clipboard_paths,
@@ -963,40 +1000,133 @@ impl HexplorerApp {
         Some(op_id)
     }
 
-    pub(crate) fn begin_transfer_operation(
+    pub(crate) fn enqueue_transfer(
         &mut self,
-        sources: &[PathBuf],
-        target_dir: &Path,
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
         mode: TransferMode,
         clear_clipboard_on_success: bool,
-    ) -> Option<TransferControl> {
-        let verb = if mode == TransferMode::Copy {
+        clear_native_file_list_on_success: bool,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+
+        let op_id = self.next_operation_id;
+        self.next_operation_id = self.next_operation_id.wrapping_add(1);
+        let queued = QueuedTransfer {
+            id: op_id,
+            sources,
+            target_dir,
+            mode,
+            clear_clipboard_on_success,
+            clear_native_file_list_on_success,
+        };
+
+        if self.transfer_active.is_empty() && self.transfer_queue.is_empty() {
+            self.batch_total.store(0, AtomicOrdering::Relaxed);
+            self.batch_failures.store(0, AtomicOrdering::Relaxed);
+        }
+
+        if self.transfer_active.is_empty() {
+            self.start_transfer(queued);
+        } else {
+            self.transfer_queue.push_back(queued);
+            let queued_count = self.transfer_queue.len();
+            self.set_notice(
+                format!(
+                    "Transferencia añadida a la cola · {} en cola.",
+                    queued_count
+                ),
+                false,
+            );
+        }
+    }
+
+    fn start_transfer(&mut self, queued: QueuedTransfer) {
+        let op_id = queued.id;
+        let verb = if queued.mode == TransferMode::Copy {
             "Copiando"
         } else {
             "Moviendo"
         };
-        let title = format!("{verb} {}…", count_elements(sources.len()));
-        let op_id = self.begin_operation(title, clear_clipboard_on_success, Vec::new())?;
-        let operation = self.active_operation.as_mut()?;
-        let origin = sources
-            .first()
-            .map(|source| source.parent().unwrap_or(source).to_path_buf())
-            .unwrap_or_else(|| target_dir.to_path_buf());
-        operation.transfer = Some(TransferInfo {
-            mode,
-            origin,
-            destination: target_dir.to_path_buf(),
-            source_count: sources.len(),
+        let title = format!("{verb} {}…", count_elements(queued.sources.len()));
+        let mode = queued.mode;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let telemetry = Arc::new(TransferTelemetry::new(pause.clone()));
+
+        self.transfer_active.push(OperationState {
+            id: op_id,
+            title,
+            done: 0,
+            total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            bytes_per_sec: 0.0,
+            current_file: PathBuf::new(),
+            cancel: cancel.clone(),
+            pause: pause.clone(),
+            started_at: Instant::now(),
+            speed_samples: VecDeque::new(),
+            transfer: Some(TransferInfo { mode }),
+            clear_clipboard_on_success: queued.clear_clipboard_on_success,
+            clear_native_file_list_on_success: queued.clear_native_file_list_on_success,
+            prune_clipboard_paths: Vec::new(),
         });
-        let control = TransferControl {
-            op_id,
-            cancel: operation.cancel.clone(),
-            pause: operation.pause.clone(),
-            finished: operation.finished.clone(),
-            result: operation.result.clone(),
-        };
-        self.taskbar.begin();
-        Some(control)
+
+        if let Ok(mut registry) = self.transfer_registry.lock() {
+            registry.push(telemetry.clone());
+        }
+        self.transfers_in_flight
+            .fetch_add(1, AtomicOrdering::AcqRel);
+        self.batch_total.fetch_add(1, AtomicOrdering::Relaxed);
+
+        crate::taskbar::start_monitor(
+            self.window_hwnd,
+            self.transfer_registry.clone(),
+            self.taskbar_monitor_running.clone(),
+        );
+
+        fs_ops::spawn_copy_move(
+            self.ctx.clone(),
+            self.fs_tx.clone(),
+            TransferRequest {
+                op_id,
+                sources: queued.sources,
+                target_dir: queued.target_dir,
+                mode,
+                cancel,
+                pause,
+                telemetry,
+                ui_suspended: self.ui_suspended.clone(),
+                in_flight: self.transfers_in_flight.clone(),
+                batch_failures: self.batch_failures.clone(),
+            },
+        );
+    }
+
+    pub(crate) fn pump_transfer_queue(&mut self) {
+        if self.transfer_active.is_empty()
+            && let Some(queued) = self.transfer_queue.pop_front()
+        {
+            self.start_transfer(queued);
+        }
+    }
+
+    pub(crate) fn start_queued_now(&mut self, id: u64) {
+        if let Some(position) = self
+            .transfer_queue
+            .iter()
+            .position(|queued| queued.id == id)
+            && let Some(queued) = self.transfer_queue.remove(position)
+        {
+            self.start_transfer(queued);
+        }
+    }
+
+    pub(crate) fn remove_queued(&mut self, id: u64) {
+        self.transfer_queue.retain(|queued| queued.id != id);
     }
 
     pub(crate) fn refresh_tabs_for_dirs(&mut self, dirs: &[PathBuf]) {
@@ -1622,36 +1752,7 @@ impl HexplorerApp {
         } else {
             TransferMode::Move
         };
-        let Some(TransferControl {
-            op_id,
-            cancel,
-            pause,
-            finished,
-            result,
-        }) = self.begin_transfer_operation(&paths, &target_dir, mode, false)
-        else {
-            return;
-        };
-        if from_native_move
-            && let Some(operation) = &mut self.active_operation
-            && operation.id == op_id
-        {
-            operation.clear_native_file_list_on_success = true;
-        }
-        fs_ops::spawn_copy_move(
-            self.ctx.clone(),
-            self.fs_tx.clone(),
-            TransferRequest {
-                op_id,
-                sources: paths,
-                target_dir,
-                mode,
-                cancel,
-                pause,
-                finished,
-                result,
-            },
-        );
+        self.enqueue_transfer(paths, target_dir, mode, false, from_native_move);
     }
 
     pub(crate) fn handle_shortcuts(&mut self) {
@@ -1668,7 +1769,7 @@ impl HexplorerApp {
             || self.settings_open
             || self.properties.is_some()
             || self.smb_login.is_some()
-            || self.conflict.is_some()
+            || !self.conflicts.is_empty()
             || self.close_confirmation.is_some()
         {
             return;
@@ -1967,28 +2068,73 @@ impl HexplorerApp {
 
                 ui.horizontal(|ui| {
                     if self.defender_scanning {
-                        ui.spinner();
-                        ui.label(RichText::new("Analizando con Windows Defender…").weak());
+                        ui.label(RichText::new("● Analizando con Windows Defender…").weak());
                         ui.separator();
                     }
-                    if let Some(operation) = &self.active_operation {
-                        ui.spinner();
-                        if operation.transfer.is_some() {
-                            let response = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(&operation.title).strong().size(12.0),
-                                    )
+                    if !self.transfer_active.is_empty() || !self.transfer_queue.is_empty() {
+                        let active = self.transfer_active.len();
+                        let queued = self.transfer_queue.len();
+                        let all_copy = self.transfer_active.iter().all(|operation| {
+                            operation
+                                .transfer
+                                .as_ref()
+                                .is_some_and(|info| info.mode == TransferMode::Copy)
+                        });
+                        let all_move = self.transfer_active.iter().all(|operation| {
+                            operation
+                                .transfer
+                                .as_ref()
+                                .is_some_and(|info| info.mode == TransferMode::Move)
+                        });
+                        let verb = if active == 0 {
+                            "Transferencias"
+                        } else if all_copy {
+                            "Copiando"
+                        } else if all_move {
+                            "Moviendo"
+                        } else {
+                            "Transfiriendo"
+                        };
+                        let summary = if queued > 0 {
+                            format!("{verb} {active} · {queued} en cola")
+                        } else {
+                            format!("{verb} {active}")
+                        };
+                        let response = ui
+                            .add(
+                                egui::Button::new(RichText::new(summary).strong().size(12.0))
                                     .frame(false)
                                     .small(),
-                                )
-                                .on_hover_text("Mostrar el panel de progreso");
-                            if response.clicked() {
-                                expand_transfer_panel = true;
-                            }
-                        } else {
-                            ui.label(RichText::new(&operation.title).strong());
+                            )
+                            .on_hover_text("Mostrar el panel de progreso");
+                        if response.clicked() {
+                            expand_transfer_panel = true;
                         }
+                        let bytes_done: u64 = self
+                            .transfer_active
+                            .iter()
+                            .map(|operation| operation.bytes_done)
+                            .sum();
+                        let bytes_total: u64 = self
+                            .transfer_active
+                            .iter()
+                            .map(|operation| operation.bytes_total)
+                            .sum();
+                        if bytes_total > 0 {
+                            let fraction = bytes_done as f32 / bytes_total as f32;
+                            ui.add(egui::ProgressBar::new(fraction).desired_width(170.0).text(
+                                format!(
+                                    "{} / {}",
+                                    format_size(bytes_done.min(bytes_total)),
+                                    format_size(bytes_total)
+                                ),
+                            ));
+                        } else {
+                            ui.label(RichText::new("Preparando…").weak());
+                        }
+                    } else if let Some(operation) = &self.active_operation {
+                        ui.label(RichText::new("●").weak());
+                        ui.label(RichText::new(&operation.title).strong());
                         if operation.total > 0 {
                             let fraction = operation.done as f32 / operation.total as f32;
                             ui.add(egui::ProgressBar::new(fraction).desired_width(170.0).text(
@@ -2002,7 +2148,6 @@ impl HexplorerApp {
                             ui.label(RichText::new("Preparando…").weak());
                         }
                     } else if tab.loading {
-                        ui.spinner();
                         ui.label(RichText::new("Leyendo carpeta…").weak());
                     } else if tab.error.is_some() {
                         let color = ui.visuals().error_fg_color;
@@ -2020,7 +2165,6 @@ impl HexplorerApp {
                                 .weak(),
                             );
                         } else if tab.search.loading {
-                            ui.spinner();
                             ui.label(
                                 RichText::new(format!(
                                     "Buscando en subcarpetas… {} encontrados",
@@ -2133,8 +2277,8 @@ impl HexplorerApp {
         if dismiss_notice {
             self.notice = None;
         }
-        if expand_transfer_panel && let Some(operation) = &mut self.active_operation {
-            operation.panel_minimized = false;
+        if expand_transfer_panel {
+            self.transfer_panel_minimized = false;
         }
     }
 
@@ -2427,7 +2571,7 @@ impl HexplorerApp {
             || self.settings_open
             || self.properties.is_some()
             || self.smb_login.is_some()
-            || self.conflict.is_some()
+            || !self.conflicts.is_empty()
             || self.defender_result.is_some()
             || self.close_confirmation.is_some()
     }
@@ -2441,11 +2585,7 @@ impl HexplorerApp {
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
         }
-        if self
-            .active_operation
-            .as_ref()
-            .is_some_and(|operation| operation.transfer.is_some())
-        {
+        if !self.transfer_active.is_empty() || !self.transfer_queue.is_empty() {
             self.ctx
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_confirmation = Some(CloseConfirmationState);
@@ -2453,80 +2593,70 @@ impl HexplorerApp {
     }
 
     pub(crate) fn continue_in_background(&mut self) {
-        let Some(operation) = &self.active_operation else {
+        while let Some(queued) = self.transfer_queue.pop_front() {
+            self.start_transfer(queued);
+        }
+        if self.transfer_active.is_empty() {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
-        };
-        let finished = operation.finished.clone();
-        let result = operation.result.clone();
-        let mode = operation
-            .transfer
-            .as_ref()
+        }
+
+        let in_flight = self.transfers_in_flight.clone();
+        let failures = self.batch_failures.clone();
+        let total = self.batch_total.clone();
+        let mode = self
+            .transfer_active
+            .first()
+            .and_then(|operation| operation.transfer.as_ref())
             .map(|info| info.mode)
             .unwrap_or(TransferMode::Copy);
         let hwnd = self.window_hwnd;
-        operation
-            .background_close
-            .store(true, AtomicOrdering::Relaxed);
 
         let spawned = std::thread::Builder::new()
             .name("hexplorer-background-close".to_owned())
             .spawn(move || {
-                while !finished.load(AtomicOrdering::Acquire) {
+                while in_flight.load(AtomicOrdering::Acquire) > 0 {
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                let outcome = result.lock().ok().and_then(|slot| slot.clone());
+
+                let total = total.load(AtomicOrdering::Relaxed);
+                let failures = failures.load(AtomicOrdering::Relaxed);
                 let moving = mode == TransferMode::Move;
-                let (title, body, is_error) = match outcome {
-                    Some(outcome) => {
-                        let success = outcome.error.is_none()
-                            && outcome.errors.is_empty()
-                            && !outcome.cancelled;
-                        let title = if outcome.cancelled {
-                            if moving {
-                                "Movimiento cancelado"
-                            } else {
-                                "Copia cancelada"
-                            }
-                        } else if success {
-                            if moving {
-                                "Movimiento completado"
-                            } else {
-                                "Copia completada"
-                            }
-                        } else if moving {
-                            "Error al mover"
-                        } else {
-                            "Error al copiar"
-                        };
-                        let body = outcome
-                            .error
-                            .clone()
-                            .or_else(|| outcome.errors.first().cloned())
-                            .unwrap_or(outcome.summary);
-                        (title, body, !success && !outcome.cancelled)
+                let title = if failures > 0 {
+                    if moving {
+                        "Error al mover"
+                    } else {
+                        "Error al copiar"
                     }
-                    None => (
-                        "Operación finalizada",
-                        "La operación en segundo plano ha terminado.".to_owned(),
-                        false,
-                    ),
+                } else if moving {
+                    "Movimiento completado"
+                } else {
+                    "Copia completada"
+                };
+                let body = if total <= 1 {
+                    if failures > 0 {
+                        "La transferencia no se completó correctamente.".to_owned()
+                    } else {
+                        "Transferencia completada.".to_owned()
+                    }
+                } else if failures > 0 {
+                    format!("{failures} de {total} transferencias con error.")
+                } else {
+                    format!("{total} transferencias completadas.")
                 };
 
-                crate::taskbar::notify_native(hwnd, title, &body, is_error);
+                crate::taskbar::notify_native(hwnd, title, &body, failures > 0);
                 std::thread::sleep(Duration::from_secs(5));
                 std::process::exit(0);
             });
 
         if spawned.is_err() {
-            operation
-                .background_close
-                .store(false, AtomicOrdering::Relaxed);
             self.set_error("No se pudo iniciar el cierre en segundo plano.");
             return;
         }
 
         self.background_close = true;
+        self.ui_suspended.store(true, AtomicOrdering::Relaxed);
         self.ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
@@ -2592,9 +2722,14 @@ impl HexplorerApp {
 
 impl eframe::App for HexplorerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let minimized = self
+            .ctx
+            .input(|input| input.viewport().minimized.unwrap_or(false));
+        let suspended = minimized || self.background_close;
+        self.ui_suspended.store(suspended, AtomicOrdering::Relaxed);
         self.handle_close_request();
         self.poll_fs_messages();
-        if self.background_close {
+        if suspended {
             return;
         }
 
@@ -2635,12 +2770,13 @@ impl eframe::App for HexplorerApp {
     }
 }
 
-pub(crate) struct TransferControl {
-    pub(crate) op_id: u64,
-    pub(crate) cancel: Arc<AtomicBool>,
-    pub(crate) pause: Arc<AtomicBool>,
-    pub(crate) finished: Arc<AtomicBool>,
-    pub(crate) result: Arc<Mutex<Option<OperationOutcome>>>,
+pub(crate) struct QueuedTransfer {
+    pub(crate) id: u64,
+    pub(crate) sources: Vec<PathBuf>,
+    pub(crate) target_dir: PathBuf,
+    pub(crate) mode: TransferMode,
+    pub(crate) clear_clipboard_on_success: bool,
+    pub(crate) clear_native_file_list_on_success: bool,
 }
 
 pub(crate) struct OperationState {
@@ -2657,10 +2793,6 @@ pub(crate) struct OperationState {
     pub(crate) started_at: Instant,
     pub(crate) speed_samples: VecDeque<f32>,
     pub(crate) transfer: Option<TransferInfo>,
-    pub(crate) panel_minimized: bool,
-    pub(crate) background_close: Arc<AtomicBool>,
-    pub(crate) finished: Arc<AtomicBool>,
-    pub(crate) result: Arc<Mutex<Option<OperationOutcome>>>,
     pub(crate) clear_clipboard_on_success: bool,
     pub(crate) clear_native_file_list_on_success: bool,
     pub(crate) prune_clipboard_paths: Vec<PathBuf>,
@@ -2668,9 +2800,6 @@ pub(crate) struct OperationState {
 
 pub(crate) struct TransferInfo {
     pub(crate) mode: TransferMode,
-    pub(crate) origin: PathBuf,
-    pub(crate) destination: PathBuf,
-    pub(crate) source_count: usize,
 }
 
 #[derive(Default)]

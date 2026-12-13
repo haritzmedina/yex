@@ -6,8 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -17,6 +16,7 @@ use sysinfo::Disks;
 use walkdir::WalkDir;
 
 use crate::network::{self, SmbAuthRequest};
+use crate::taskbar::TransferTelemetry;
 use crate::util::{same_path, same_volume};
 
 #[cfg(windows)]
@@ -273,8 +273,10 @@ pub struct TransferRequest {
     pub mode: TransferMode,
     pub cancel: Arc<AtomicBool>,
     pub pause: Arc<AtomicBool>,
-    pub finished: Arc<AtomicBool>,
-    pub result: Arc<Mutex<Option<OperationOutcome>>>,
+    pub telemetry: Arc<TransferTelemetry>,
+    pub ui_suspended: Arc<AtomicBool>,
+    pub in_flight: Arc<AtomicUsize>,
+    pub batch_failures: Arc<AtomicUsize>,
 }
 
 /// Lee un directorio en un hilo aparte y devuelve los metadatos ya recopilados.
@@ -534,17 +536,22 @@ pub fn spawn_open_path(ctx: egui::Context, tx: Sender<FsMessage>, path: PathBuf)
 pub fn spawn_copy_move(ctx: egui::Context, tx: Sender<FsMessage>, request: TransferRequest) {
     thread::spawn(move || {
         let op_id = request.op_id;
-        let finished = request.finished.clone();
-        let result_slot = request.result.clone();
+        let telemetry = request.telemetry.clone();
+        let ui_suspended = request.ui_suspended.clone();
+        let in_flight = request.in_flight.clone();
+        let batch_failures = request.batch_failures.clone();
         let outcome = run_transfer(&ctx, &tx, request, None);
 
-        if let Ok(mut slot) = result_slot.lock() {
-            *slot = Some(outcome.clone());
+        telemetry.finish();
+        if outcome.error.is_some() || !outcome.errors.is_empty() {
+            batch_failures.fetch_add(1, Ordering::Relaxed);
         }
-        finished.store(true, Ordering::Release);
+        in_flight.fetch_sub(1, Ordering::AcqRel);
 
         let _ = tx.send(FsMessage::OperationFinished { op_id, outcome });
-        ctx.request_repaint();
+        if !ui_suspended.load(Ordering::Relaxed) {
+            ctx.request_repaint();
+        }
     });
 }
 
@@ -684,6 +691,8 @@ fn run_transfer(
         mode,
         cancel,
         pause,
+        telemetry,
+        ui_suspended,
         ..
     } = request;
 
@@ -719,7 +728,8 @@ fn run_transfer(
         );
     }
 
-    let mut session = TransferContext::new(ctx, tx, op_id, cancel, pause, auto_conflict);
+    let mut session = TransferContext::new(ctx, tx, op_id, cancel, pause, telemetry, ui_suspended);
+    session.auto_conflict = auto_conflict;
     let mut errors = Vec::new();
     let mut source_info = Vec::new();
     let mut total_items = 0usize;
@@ -1140,6 +1150,8 @@ struct TransferContext<'a> {
     last_emit: Instant,
     last_speed_time: Instant,
     last_speed_bytes: u64,
+    telemetry: Arc<TransferTelemetry>,
+    ui_suspended: Arc<AtomicBool>,
     auto_conflict: Option<ConflictChoice>,
     apply_to_all: Option<ConflictChoice>,
     skipped_conflicts: usize,
@@ -1153,7 +1165,8 @@ impl<'a> TransferContext<'a> {
         op_id: u64,
         cancel: Arc<AtomicBool>,
         pause: Arc<AtomicBool>,
-        auto_conflict: Option<ConflictChoice>,
+        telemetry: Arc<TransferTelemetry>,
+        ui_suspended: Arc<AtomicBool>,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -1171,7 +1184,9 @@ impl<'a> TransferContext<'a> {
             last_emit: now.checked_sub(PROGRESS_INTERVAL).unwrap_or(now),
             last_speed_time: now,
             last_speed_bytes: 0,
-            auto_conflict,
+            telemetry,
+            ui_suspended,
+            auto_conflict: None,
             apply_to_all: None,
             skipped_conflicts: 0,
             kept_both: 0,
@@ -1233,7 +1248,11 @@ impl<'a> TransferContext<'a> {
             bytes_per_sec: self.bytes_per_sec,
             current_file: self.current_file.clone(),
         });
-        self.ctx.request_repaint();
+        self.telemetry
+            .update(self.bytes_done, self.total_bytes.max(1));
+        if !self.ui_suspended.load(Ordering::Relaxed) {
+            self.ctx.request_repaint();
+        }
     }
 
     fn resolve_conflict(&mut self, info: ConflictInfo) -> ConflictChoice {
@@ -2094,15 +2113,18 @@ mod tests {
         target_dir: PathBuf,
         mode: TransferMode,
     ) -> TransferRequest {
+        let pause = Arc::new(AtomicBool::new(false));
         TransferRequest {
             op_id,
             sources,
             target_dir,
             mode,
             cancel: Arc::new(AtomicBool::new(false)),
-            pause: Arc::new(AtomicBool::new(false)),
-            finished: Arc::new(AtomicBool::new(false)),
-            result: Arc::new(Mutex::new(None)),
+            pause: pause.clone(),
+            telemetry: Arc::new(TransferTelemetry::new(pause)),
+            ui_suspended: Arc::new(AtomicBool::new(false)),
+            in_flight: Arc::new(AtomicUsize::new(1)),
+            batch_failures: Arc::new(AtomicUsize::new(0)),
         }
     }
 

@@ -1,6 +1,9 @@
 //! Integración con la barra de tareas de Windows y notificaciones nativas.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
@@ -13,6 +16,83 @@ use windows::Win32::UI::Shell::{
 use windows::core::{GUID, IUnknown};
 
 const CLSID_TASKBAR_LIST: GUID = GUID::from_u128(0x56fd_f344_fd6d_11d0_958a_0060_97c9_a090);
+
+pub(crate) struct TransferTelemetry {
+    bytes_done: AtomicU64,
+    bytes_total: AtomicU64,
+    finished: AtomicBool,
+    pause: Arc<AtomicBool>,
+}
+
+impl TransferTelemetry {
+    pub(crate) fn new(pause: Arc<AtomicBool>) -> Self {
+        Self {
+            bytes_done: AtomicU64::new(0),
+            bytes_total: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
+            pause,
+        }
+    }
+
+    pub(crate) fn update(&self, done: u64, total: u64) {
+        self.bytes_done.store(done, Ordering::Relaxed);
+        self.bytes_total.store(total, Ordering::Relaxed);
+    }
+
+    pub(crate) fn finish(&self) {
+        self.finished.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) fn start_monitor(
+    hwnd: isize,
+    registry: Arc<Mutex<Vec<Arc<TransferTelemetry>>>>,
+    running: Arc<AtomicBool>,
+) {
+    if running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let _ = thread::Builder::new()
+        .name("hexplorer-taskbar".to_owned())
+        .spawn(move || {
+            let mut taskbar = TaskbarProgress::new(hwnd);
+            loop {
+                let (done, total, paused, empty) = {
+                    let Ok(mut entries) = registry.lock() else {
+                        break;
+                    };
+                    entries.retain(|entry| !entry.finished.load(Ordering::Acquire));
+                    if entries.is_empty() {
+                        (0, 0, false, true)
+                    } else {
+                        let done = entries
+                            .iter()
+                            .map(|entry| entry.bytes_done.load(Ordering::Relaxed))
+                            .sum();
+                        let total = entries
+                            .iter()
+                            .map(|entry| entry.bytes_total.load(Ordering::Relaxed))
+                            .sum();
+                        let paused = entries
+                            .iter()
+                            .all(|entry| entry.pause.load(Ordering::Relaxed));
+                        (done, total, paused, false)
+                    }
+                };
+
+                if empty {
+                    taskbar.clear();
+                    running.store(false, Ordering::SeqCst);
+                    return;
+                }
+
+                taskbar.update(done, total.max(1), paused);
+                thread::sleep(Duration::from_millis(200));
+            }
+            running.store(false, Ordering::SeqCst);
+        });
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum TaskbarState {
@@ -53,26 +133,6 @@ impl TaskbarProgress {
         }
     }
 
-    pub(crate) fn disabled() -> Self {
-        Self {
-            hwnd: 0,
-            taskbar: None,
-            initialized_com: false,
-            state: TaskbarState::NoProgress,
-            last_percent: -1,
-            last_value_update: Instant::now(),
-        }
-    }
-
-    pub(crate) fn begin(&mut self) {
-        self.set_state(TaskbarState::Normal);
-        if let Some(taskbar) = &self.taskbar {
-            let _ = unsafe { taskbar.SetProgressValue(self.hwnd(), 0, 1) };
-        }
-        self.last_percent = 0;
-        self.last_value_update = Instant::now();
-    }
-
     pub(crate) fn update(&mut self, completed: u64, total: u64, paused: bool) {
         if self.taskbar.is_none() {
             return;
@@ -103,14 +163,6 @@ impl TaskbarProgress {
             self.last_percent = percent;
             self.last_value_update = now;
         }
-    }
-
-    pub(crate) fn set_paused(&mut self, paused: bool) {
-        self.set_state(if paused {
-            TaskbarState::Paused
-        } else {
-            TaskbarState::Normal
-        });
     }
 
     pub(crate) fn clear(&mut self) {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::Sender;
 
-use eframe::egui::{self, Align, Key, Layout, RichText, TextStyle, Vec2};
+use eframe::egui::{self, Align, Color32, Key, Layout, RichText, Vec2};
 
 use crate::app::HexplorerApp;
 use crate::config::{ThemeMode, ViewMode};
@@ -51,6 +51,15 @@ pub(crate) struct ConflictState {
 }
 
 pub(crate) struct CloseConfirmationState;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SettingsSection {
+    #[default]
+    Appearance,
+    Files,
+    Integrations,
+    QuickAccess,
+}
 
 /// Mantiene el foco dentro del modal y dibuja un anillo visible en el control
 /// activo. Si Tab o las flechas llevan el foco fuera, lo devuelve al primero.
@@ -131,31 +140,6 @@ pub(crate) enum DialogSubmit {
     NewNotepadFile { parent: PathBuf, name: String },
     ConnectNetwork { path: PathBuf, save: bool },
     ConfirmDelete { paths: Vec<PathBuf> },
-}
-
-fn integration_path_row(
-    ui: &mut egui::Ui,
-    title: &str,
-    hint: &str,
-    enabled: &mut bool,
-    path: &mut String,
-    dark_mode: bool,
-) {
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.checkbox(enabled, RichText::new(title).strong());
-    });
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Ruta:").weak());
-        ui.add_sized(
-            Vec2::new(440.0, 24.0),
-            egui::TextEdit::singleline(path)
-                .font(TextStyle::Monospace)
-                .hint_text("Ruta del ejecutable")
-                .background_color(text_edit_bg(dark_mode)),
-        );
-    });
-    ui.label(RichText::new(hint).weak().size(10.5));
 }
 
 fn yes_no(value: bool) -> &'static str {
@@ -534,6 +518,7 @@ impl HexplorerApp {
         let mut show_hidden = self.config.show_hidden;
         let mut show_system = self.config.show_system;
         let mut hide_known_extensions = self.config.hide_known_extensions;
+        let mut folders_first = self.config.folders_first;
         let mut view_mode = self.config.view_mode;
         let mut columns = self.config.columns;
         let mut integrations = self.config.integrations.clone();
@@ -553,246 +538,385 @@ impl HexplorerApp {
             .favorites
             .iter()
             .any(|path| same_path(path, &current_dir));
+        let mut section = self.settings_section;
+        let available = self.available_integrations.clone();
+        let detecting_integrations = self.detecting_integrations;
+        let importing_pins = self.importing_pins;
 
-        let modal =
-            egui::Modal::new(egui::Id::unique("hexplorer_settings")).show(&self.ctx, |ui| {
-                ui.set_width(560.0);
+        let modal = egui::Modal::new(egui::Id::unique("hexplorer_settings")).show(
+            &self.ctx,
+            |ui| {
+                ui.set_width(660.0);
+                ui.set_min_height(460.0);
                 let mut modal_focus = ModalFocus::default();
-                let scroll_height = (ui.ctx().content_rect().height() - 150.0).max(320.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("hexplorer_settings_scroll")
-                    .max_height(scroll_height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                ui.heading("Ajustes");
-                ui.add_space(8.0);
 
-                ui.label(RichText::new("Tema").strong());
                 ui.horizontal(|ui| {
-                    let system_radio = ui.radio_value(&mut theme, ThemeMode::System, "Sistema");
-                    modal_focus.set_first(&system_radio);
-                    ui.radio_value(&mut theme, ThemeMode::Light, "Claro");
-                    ui.radio_value(&mut theme, ThemeMode::Dark, "Oscuro");
-                });
-                if theme == ThemeMode::System {
-                    ui.label(
-                        RichText::new(
-                            "Usa el tema claro u oscuro configurado actualmente en Windows.",
-                        )
-                        .weak()
-                        .size(10.5),
-                    );
-                }
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Visibilidad en Windows").strong());
-                ui.checkbox(&mut show_hidden, "Mostrar archivos ocultos");
-                ui.checkbox(&mut show_system, "Mostrar archivos protegidos del sistema");
-                ui.checkbox(&mut hide_known_extensions, "Ocultar extensiones conocidas");
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Vista y columnas").strong());
-                ui.horizontal(|ui| {
-                    ui.label("Modo de vista:");
-                    egui::ComboBox::from_id_salt("hexplorer_settings_view_mode")
-                        .width(150.0)
-                        .selected_text(view_mode.label())
-                        .show_ui(ui, |ui| {
-                            for mode in ViewMode::ALL {
-                                ui.selectable_value(&mut view_mode, mode, mode.label());
-                            }
-                        });
-                });
-                ui.label(
-                    RichText::new("Columnas en modo Detalles")
-                        .size(11.0)
-                        .weak(),
-                );
-                ui.checkbox(&mut columns.size, "Tamaño");
-                ui.checkbox(&mut columns.modified, "Fecha de modificación");
-                ui.checkbox(&mut columns.created, "Fecha de creación");
-                ui.checkbox(&mut columns.kind, "Tipo");
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Integraciones").strong());
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.detecting_integrations,
-                            egui::Button::new("Detectar programas"),
-                        )
-                        .clicked()
-                    {
-                        detect_integrations = true;
-                    }
-                    if self.detecting_integrations {
-                        ui.spinner();
-                        ui.label(RichText::new("Buscando programas instalados…").weak());
-                    }
-                });
-                ui.label(
-                    RichText::new(
-                        "Se buscan rutas estándar, Program Files, LocalAppData y PATH. \
-                         Solo se muestran en el menú contextual las integraciones activas \
-                         cuyo ejecutable existe.",
-                    )
-                    .weak()
-                    .size(10.5),
-                );
-
-                integration_path_row(
-                    ui,
-                    "7-Zip",
-                    "Ruta a 7zFM.exe o 7zG.exe. Se usa el otro ejecutable del mismo directorio.",
-                    &mut integrations.seven_zip.enabled,
-                    &mut seven_zip_path,
-                    dark_mode,
-                );
-                integration_path_row(
-                    ui,
-                    "Notepad++",
-                    "Ruta a notepad++.exe.",
-                    &mut integrations.notepad_plus_plus.enabled,
-                    &mut notepad_path,
-                    dark_mode,
-                );
-                integration_path_row(
-                    ui,
-                    "VLC",
-                    "Ruta a vlc.exe.",
-                    &mut integrations.vlc.enabled,
-                    &mut vlc_path,
-                    dark_mode,
-                );
-                integration_path_row(
-                    ui,
-                    "Windows Defender",
-                    "Ruta a MpCmdRun.exe.",
-                    &mut integrations.windows_defender.enabled,
-                    &mut defender_path,
-                    dark_mode,
-                );
-                integration_path_row(
-                    ui,
-                    "Visual Studio Code",
-                    "Ruta a Code.exe o code.cmd.",
-                    &mut integrations.vscode.enabled,
-                    &mut vscode_path,
-                    dark_mode,
-                );
-                ui.checkbox(
-                    &mut integrations.terminal,
-                    "Terminal de Windows (CMD y PowerShell)",
-                );
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Accesos rápidos").strong());
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.importing_pins,
-                            egui::Button::new(if self.importing_pins {
-                                "Importando…"
-                            } else {
-                                "Importar de Windows"
-                            }),
-                        )
-                        .on_hover_text(
-                            "Lee una vez los accesos fijados en el Explorador de Windows",
-                        )
-                        .clicked()
-                    {
-                        import_pins = true;
-                    }
-                    if self.importing_pins {
-                        ui.spinner();
-                    }
-                });
-                ui.add_space(6.0);
-                ui.label(RichText::new("Carpetas fijadas").size(11.0).weak());
-                if pinned_before.is_empty() {
-                    ui.label(RichText::new("Todavía no hay carpetas fijadas.").weak());
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("hexplorer_settings_pins")
-                        .max_height(150.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for path in &pinned_before {
-                                ui.horizontal(|ui| {
-                                    let label = path
-                                        .file_name()
-                                        .map(|name| name.to_string_lossy().into_owned())
-                                        .filter(|name| !name.is_empty())
-                                        .unwrap_or_else(|| path.display().to_string());
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(label).monospace().size(10.5),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(path.display().to_string());
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if ui.small_button("Quitar").clicked() {
-                                                remove_pin = Some(path.clone());
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-                        });
-                }
-                if ui
-                    .add_enabled(
-                        !current_is_pinned,
-                        egui::Button::new("Fijar carpeta actual"),
-                    )
-                    .on_hover_text(current_dir.display().to_string())
-                    .clicked()
-                {
-                    pin_current = true;
-                }
-                ui.label(
-                    RichText::new(
-                        "También puedes fijar o desfijar carpetas desde el menú contextual de la lista.",
-                    )
-                    .weak()
-                    .size(10.5),
-                );
-                if let Some(notice) = &self.notice {
-                    ui.add_space(4.0);
-                    let color = if notice.is_error {
-                        ui.visuals().error_fg_color
-                    } else {
-                        ui.visuals().weak_text_color()
-                    };
-                    ui.add(egui::Label::new(RichText::new(&notice.text).color(color)).wrap());
-                }
-
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                if ui.button("Cerrar").clicked() {
-                    close = true;
-                }
+                    ui.heading("Ajustes");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("✕").size(14.0))
+                                    .frame(false)
+                                    .small(),
+                            )
+                            .on_hover_text("Cerrar ajustes (Esc)")
+                            .clicked()
+                        {
+                            close = true;
+                        }
                     });
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(155.0, 410.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            for (value, icon, label) in [
+                                (SettingsSection::Appearance, "◐", "Apariencia"),
+                                (SettingsSection::Files, "▤", "Archivos y vistas"),
+                                (SettingsSection::Integrations, "⚙", "Integraciones"),
+                                (SettingsSection::QuickAccess, "★", "Accesos rápidos"),
+                            ] {
+                                let response = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{icon}  {label}")).size(12.5),
+                                    )
+                                    .selected(section == value)
+                                    .frame(true)
+                                    .min_size(Vec2::new(145.0, 30.0)),
+                                );
+                                modal_focus.set_first(&response);
+                                if response.clicked() {
+                                    section = value;
+                                }
+                                ui.add_space(3.0);
+                            }
+                        },
+                    );
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(455.0, 410.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("hexplorer_settings_content")
+                                .max_height(410.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    match section {
+                                        SettingsSection::Appearance => {
+                                            ui.label(RichText::new("Apariencia").strong().size(15.0));
+                                            ui.add_space(4.0);
+                                            Self::settings_row(
+                                                ui,
+                                                "Tema",
+                                                "Sistema usa el tema claro u oscuro configurado en Windows.",
+                                                |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        let system = ui.add(
+                                                            egui::Button::new("Sistema")
+                                                                .selected(theme == ThemeMode::System)
+                                                                .min_size(Vec2::new(82.0, 26.0)),
+                                                        );
+                                                        modal_focus.set_first(&system);
+                                                        if system.clicked() {
+                                                            theme = ThemeMode::System;
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new("Claro")
+                                                                    .selected(theme == ThemeMode::Light)
+                                                                    .min_size(Vec2::new(70.0, 26.0)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            theme = ThemeMode::Light;
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new("Oscuro")
+                                                                    .selected(theme == ThemeMode::Dark)
+                                                                    .min_size(Vec2::new(70.0, 26.0)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            theme = ThemeMode::Dark;
+                                                        }
+                                                    });
+                                                },
+                                            );
+                                            Self::settings_row(
+                                                ui,
+                                                "Modo de vista por defecto",
+                                                "Se aplica a las pestañas nuevas.",
+                                                |ui| {
+                                                    egui::ComboBox::from_id_salt(
+                                                        "hexplorer_settings_view_mode",
+                                                    )
+                                                    .width(150.0)
+                                                    .selected_text(view_mode.label())
+                                                    .show_ui(ui, |ui| {
+                                                        for mode in ViewMode::ALL {
+                                                            ui.selectable_value(
+                                                                &mut view_mode,
+                                                                mode,
+                                                                mode.label(),
+                                                            );
+                                                        }
+                                                    });
+                                                },
+                                            );
+                                        }
+                                        SettingsSection::Files => {
+                                            ui.label(
+                                                RichText::new("Archivos y vistas").strong().size(15.0),
+                                            );
+                                            ui.add_space(4.0);
+                                            Self::settings_row(
+                                                ui,
+                                                "Mostrar archivos ocultos",
+                                                "Incluye elementos con el atributo oculto de Windows.",
+                                                |ui| {
+                                                    Self::toggle_switch(ui, &mut show_hidden);
+                                                },
+                                            );
+                                            Self::settings_row(
+                                                ui,
+                                                "Mostrar archivos del sistema",
+                                                "Incluye archivos protegidos del sistema.",
+                                                |ui| {
+                                                    Self::toggle_switch(ui, &mut show_system);
+                                                },
+                                            );
+                                            Self::settings_row(
+                                                ui,
+                                                "Ocultar extensiones conocidas",
+                                                "Muestra el nombre sin la extensión en la tabla.",
+                                                |ui| {
+                                                    Self::toggle_switch(ui, &mut hide_known_extensions);
+                                                },
+                                            );
+                                            Self::settings_row(
+                                                ui,
+                                                "Carpetas primero",
+                                                "Agrupa las carpetas antes que los archivos al ordenar.",
+                                                |ui| {
+                                                    Self::toggle_switch(ui, &mut folders_first);
+                                                },
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new("Columnas en modo Detalles")
+                                                    .size(11.0)
+                                                    .weak(),
+                                            );
+                                            Self::settings_row(ui, "Tamaño", "Muestra el tamaño de cada elemento.", |ui| {
+                                                Self::toggle_switch(ui, &mut columns.size);
+                                            });
+                                            Self::settings_row(ui, "Fecha de modificación", "Fecha del último cambio.", |ui| {
+                                                Self::toggle_switch(ui, &mut columns.modified);
+                                            });
+                                            Self::settings_row(ui, "Fecha de creación", "Fecha de creación del elemento.", |ui| {
+                                                Self::toggle_switch(ui, &mut columns.created);
+                                            });
+                                            Self::settings_row(ui, "Tipo", "Tipo de archivo o carpeta.", |ui| {
+                                                Self::toggle_switch(ui, &mut columns.kind);
+                                            });
+                                        }
+                                        SettingsSection::Integrations => {
+                                            ui.label(
+                                                RichText::new("Integraciones").strong().size(15.0),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !detecting_integrations,
+                                                        egui::Button::new("Detectar programas"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    detect_integrations = true;
+                                                }
+                                                if detecting_integrations {
+                                                    ui.label(
+                                                        RichText::new("Buscando…").weak(),
+                                                    );
+                                                }
+                                            });
+                                            ui.add_space(4.0);
+                                            Self::integration_setting_row(
+                                                ui,
+                                                "7-Zip",
+                                                "7zFM.exe o 7zG.exe",
+                                                &mut integrations.seven_zip.enabled,
+                                                &mut seven_zip_path,
+                                                available.seven_zip_fm.is_some()
+                                                    || available.seven_zip_g.is_some(),
+                                                dark_mode,
+                                            );
+                                            Self::integration_setting_row(
+                                                ui,
+                                                "Notepad++",
+                                                "notepad++.exe",
+                                                &mut integrations.notepad_plus_plus.enabled,
+                                                &mut notepad_path,
+                                                available.notepad_plus_plus.is_some(),
+                                                dark_mode,
+                                            );
+                                            Self::integration_setting_row(
+                                                ui,
+                                                "VLC",
+                                                "vlc.exe",
+                                                &mut integrations.vlc.enabled,
+                                                &mut vlc_path,
+                                                available.vlc.is_some(),
+                                                dark_mode,
+                                            );
+                                            Self::integration_setting_row(
+                                                ui,
+                                                "Windows Defender",
+                                                "MpCmdRun.exe",
+                                                &mut integrations.windows_defender.enabled,
+                                                &mut defender_path,
+                                                available.windows_defender.is_some(),
+                                                dark_mode,
+                                            );
+                                            Self::integration_setting_row(
+                                                ui,
+                                                "Visual Studio Code",
+                                                "Code.exe o code.cmd",
+                                                &mut integrations.vscode.enabled,
+                                                &mut vscode_path,
+                                                available.vscode.is_some(),
+                                                dark_mode,
+                                            );
+                                            Self::settings_row(
+                                                ui,
+                                                "Terminal de Windows",
+                                                "CMD y PowerShell en el menú contextual.",
+                                                |ui| {
+                                                    Self::toggle_switch(ui, &mut integrations.terminal);
+                                                },
+                                            );
+                                        }
+                                        SettingsSection::QuickAccess => {
+                                            ui.label(
+                                                RichText::new("Accesos rápidos").strong().size(15.0),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !importing_pins,
+                                                        egui::Button::new(if importing_pins {
+                                                            "Importando…"
+                                                        } else {
+                                                            "Importar de Windows"
+                                                        }),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Lee una vez los accesos fijados en el Explorador de Windows",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    import_pins = true;
+                                                }
+                                                if importing_pins {
+                                                    ui.label(RichText::new("Buscando accesos…").weak());
+                                                }
+                                            });
+                                            ui.add_space(8.0);
+                                            ui.label(RichText::new("Carpetas fijadas").size(11.0).weak());
+                                            if pinned_before.is_empty() {
+                                                ui.label(
+                                                    RichText::new("Todavía no hay carpetas fijadas.").weak(),
+                                                );
+                                            } else {
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("hexplorer_settings_pins")
+                                                    .max_height(210.0)
+                                                    .auto_shrink([false, true])
+                                                    .show(ui, |ui| {
+                                                        for path in &pinned_before {
+                                                            ui.horizontal(|ui| {
+                                                                let label = path
+                                                                    .file_name()
+                                                                    .map(|name| {
+                                                                        name.to_string_lossy().into_owned()
+                                                                    })
+                                                                    .filter(|name| !name.is_empty())
+                                                                    .unwrap_or_else(|| {
+                                                                        path.display().to_string()
+                                                                    });
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(label)
+                                                                            .monospace()
+                                                                            .size(10.5),
+                                                                    )
+                                                                    .truncate(),
+                                                                )
+                                                                .on_hover_text(path.display().to_string());
+                                                                ui.with_layout(
+                                                                    Layout::right_to_left(Align::Center),
+                                                                    |ui| {
+                                                                        if ui.small_button("Quitar").clicked() {
+                                                                            remove_pin = Some(path.clone());
+                                                                        }
+                                                                    },
+                                                                );
+                                                            });
+                                                        }
+                                                    });
+                                            }
+                                            ui.add_space(6.0);
+                                            if ui
+                                                .add_enabled(
+                                                    !current_is_pinned,
+                                                    egui::Button::new("Fijar carpeta actual"),
+                                                )
+                                                .on_hover_text(current_dir.display().to_string())
+                                                .clicked()
+                                            {
+                                                pin_current = true;
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(notice) = &self.notice {
+                                        ui.add_space(10.0);
+                                        ui.separator();
+                                        let color = if notice.is_error {
+                                            ui.visuals().error_fg_color
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&notice.text).color(color),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                        },
+                    );
+                });
+
                 modal_focus.finish(ui);
-            });
+            },
+        );
 
         if modal.should_close() {
             close = true;
         }
 
+        self.settings_section = section;
         integrations.seven_zip.path = PathBuf::from(seven_zip_path.trim());
         integrations.notepad_plus_plus.path = PathBuf::from(notepad_path.trim());
         integrations.vlc.path = PathBuf::from(vlc_path.trim());
@@ -813,6 +937,16 @@ impl HexplorerApp {
 
         if hide_known_extensions != self.config.hide_known_extensions {
             self.config.hide_known_extensions = hide_known_extensions;
+            changed = true;
+        }
+
+        if folders_first != self.config.folders_first {
+            self.config.folders_first = folders_first;
+            for tab in &mut self.tabs {
+                tab.folders_first = folders_first;
+                tab.rebuild_order();
+                tab.rebuild_visible();
+            }
             changed = true;
         }
 
@@ -876,6 +1010,106 @@ impl HexplorerApp {
         }
     }
 
+    fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> egui::Response {
+        let (rect, mut response) =
+            ui.allocate_exact_size(Vec2::new(40.0, 22.0), egui::Sense::click());
+        if response.clicked() {
+            *value = !*value;
+            response.mark_changed();
+        }
+        let t = ui.ctx().animate_bool(response.id, *value);
+        let fill = if *value {
+            ui.visuals().selection.bg_fill
+        } else if ui.visuals().dark_mode {
+            Color32::from_rgb(58, 63, 72)
+        } else {
+            Color32::from_rgb(205, 210, 218)
+        };
+        let border = if *value {
+            fill
+        } else if ui.visuals().dark_mode {
+            Color32::from_rgb(105, 112, 124)
+        } else {
+            Color32::from_rgb(160, 166, 176)
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(11), fill);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(11),
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let radius = 8.0;
+        let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
+        painter.circle_filled(egui::pos2(x, rect.center().y), radius, Color32::WHITE);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::CheckBox,
+                true,
+                *value,
+                if *value { "Activado" } else { "Desactivado" },
+            )
+        });
+        response
+    }
+
+    fn settings_row(
+        ui: &mut egui::Ui,
+        title: &str,
+        description: &str,
+        control: impl FnOnce(&mut egui::Ui),
+    ) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).size(12.5).strong());
+                ui.label(RichText::new(description).weak().size(10.0));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                control(ui);
+            });
+        });
+        ui.add_space(4.0);
+        ui.separator();
+    }
+
+    fn integration_setting_row(
+        ui: &mut egui::Ui,
+        title: &str,
+        hint: &str,
+        enabled: &mut bool,
+        path: &mut String,
+        detected: bool,
+        dark_mode: bool,
+    ) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).size(12.5).strong());
+                ui.label(RichText::new(hint).weak().size(10.0));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                Self::toggle_switch(ui, enabled);
+                let (text, color) = if detected {
+                    ("Detectado", Color32::from_rgb(86, 190, 120))
+                } else {
+                    ("No encontrado", ui.visuals().weak_text_color())
+                };
+                ui.label(RichText::new(text).color(color).size(10.0));
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Ruta:").weak().size(10.0));
+            ui.add_sized(
+                Vec2::new(360.0, 23.0),
+                egui::TextEdit::singleline(path)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("Ruta del ejecutable")
+                    .background_color(text_edit_bg(dark_mode)),
+            );
+        });
+        ui.add_space(4.0);
+        ui.separator();
+    }
     pub(crate) fn show_properties(&mut self) {
         let Some(properties) = &self.properties else {
             return;
@@ -1048,7 +1282,7 @@ impl HexplorerApp {
             || self.properties.is_some()
             || self.dialog.is_some()
             || self.smb_login.is_some()
-            || self.conflict.is_some()
+            || !self.conflicts.is_empty()
         {
             return;
         }
@@ -1141,7 +1375,7 @@ impl HexplorerApp {
     }
 
     pub(crate) fn show_smb_login(&mut self) {
-        if self.conflict.is_some() {
+        if !self.conflicts.is_empty() {
             return;
         }
         let Some(mut state) = self.smb_login.take() else {
@@ -1267,7 +1501,7 @@ impl HexplorerApp {
     }
 
     pub(crate) fn show_conflict(&mut self) {
-        let Some(mut state) = self.conflict.take() else {
+        let Some(mut state) = self.conflicts.pop_front() else {
             return;
         };
 
@@ -1400,7 +1634,7 @@ impl HexplorerApp {
         }
 
         let Some(choice) = choice else {
-            self.conflict = Some(state);
+            self.conflicts.push_front(state);
             return;
         };
 
@@ -1484,17 +1718,18 @@ impl HexplorerApp {
 
         if cancel_and_close {
             self.close_confirmation = None;
-            if let Some(operation) = &self.active_operation {
+            for operation in &self.transfer_active {
                 operation.cancel.store(true, AtomicOrdering::Relaxed);
             }
-            if let Some(conflict) = self.conflict.take() {
+            self.transfer_queue.clear();
+            while let Some(conflict) = self.conflicts.pop_front() {
                 let _ = conflict.response.send(ConflictResponse {
                     choice: ConflictChoice::Cancel,
                     apply_to_all: false,
                 });
             }
             self.close_when_operation_ends = true;
-            if self.active_operation.is_none() {
+            if self.transfers_in_flight.load(AtomicOrdering::Acquire) == 0 {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             return;
@@ -1502,7 +1737,7 @@ impl HexplorerApp {
 
         if background {
             self.close_confirmation = None;
-            if let Some(conflict) = self.conflict.take() {
+            while let Some(conflict) = self.conflicts.pop_front() {
                 let _ = conflict.response.send(ConflictResponse {
                     choice: ConflictChoice::KeepBoth,
                     apply_to_all: true,

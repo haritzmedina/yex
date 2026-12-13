@@ -3,7 +3,7 @@
 Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 `eframe`/`egui`.
 
-## Estado actual: Fase 12 completada
+## Estado actual: Fase 13 completada
 
 ### Navegación
 
@@ -71,18 +71,27 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
   cancelar se elimina el archivo parcial y nunca se espera a terminar un archivo
   grande. Los movimientos dentro de la misma unidad siguen usando `rename`.
 - Panel de progreso anclado en la esquina inferior derecha, no bloqueante y con
-  botón `_` para minimizarlo al indicador de la barra inferior. Al pulsar ese
+  botón `—` para minimizarlo al indicador de la barra inferior. Al pulsar ese
   indicador se vuelve a desplegar.
+- **Cola de transferencias**: las nuevas copias/movimientos esperan turno y
+  arrancan al terminar la anterior. Cada tarea en cola ofrece `▶` para iniciarla
+  en paralelo y `✕` para quitarla. La barra inferior resume el estado global
+  (`Copiando 1 · 2 en cola`).
+- Botones del panel con fondo sutil, esquinas redondeadas, hover claro y tooltip;
+  cabecera con iconos de detalles/gráfica y minimizar. Las tareas activas tienen
+  controles `⏸ Pausar` / `▶ Reanudar` y `✕ Cancelar`.
 - Modo **compacto** por defecto y modo **detalles** opcional, guardado en
   `config.toml`, con velocidad, ETA y gráfica en tiempo real. El modo compacto
   no dibuja la gráfica y el panel minimizado no consume pintura.
-- Progreso nativo en el icono de la barra de tareas (`ITaskbarList3`), con barra
-  amarilla al pausar y limpieza al terminar o cancelar. Las muestras se emiten
-  como máximo cada 200 ms.
-- Al cerrar la ventana con una copia o movimiento activo se ofrece mantenerla
+- Progreso nativo **combinado** en el icono de la barra de tareas
+  (`ITaskbarList3`), actualizado por un monitor independiente incluso con la
+  ventana minimizada u oculta. Barra amarilla al pausar y limpieza al terminar.
+- Con la ventana minimizada u oculta no se repinta la UI ni se ejecutan spinners
+  animados; los repintados se limitan a las actualizaciones reales (~200 ms).
+- Al cerrar la ventana con copias o movimientos activos se ofrece mantenerla
   abierta, cancelar y cerrar, o cerrar y continuar en segundo plano. En segundo
-  plano la ventana se oculta, el trabajo continúa y al terminar se muestra una
-  notificación nativa de Windows antes de cerrar el proceso.
+  plano se inician las tareas pendientes, la ventana se oculta y al terminar se
+  muestra una notificación nativa de Windows antes de cerrar el proceso.
 - Diálogo de conflicto de nombres con comparativa de origen y destino. Permite
   **Reemplazar** (`R`), **Omitir** (`O`) o **Mantener ambos** (`M`), creando
   `nombre (2).ext`; `A` activa la decisión para los siguientes conflictos.
@@ -153,11 +162,16 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 
 ### Interfaz y ajustes
 
-- Botón de ajustes `⚙` en la barra superior, con modal persistente.
-- Tema **Sistema** (detectado con `dark-light`), **Claro** u **Oscuro**.
-- Visibilidad de archivos ocultos y protegidos del sistema, desactivada por
-  defecto y aplicada también a la búsqueda recursiva.
-- Opción para ocultar extensiones conocidas en la tabla.
+- Botón de ajustes `⚙` en la barra superior, con modal de **640×460** y pestañas
+  laterales: **Apariencia**, **Archivos y vistas**, **Integraciones** y
+  **Accesos rápidos**. Botón `✕` y `Esc` para cerrar.
+- Tema **Sistema** (detectado con `dark-light`), **Claro** u **Oscuro** mediante
+  botones segmentados.
+- Interruptores estilo Windows 11 para visibilidad de archivos ocultos y del
+  sistema, extensiones conocidas, carpetas primero, columnas e integraciones.
+- Filas de ajuste con título y descripción a la izquierda y control a la derecha,
+  separadas por divisores sutiles. Las integraciones muestran **Detectado** o
+  **No encontrado** con estado visual verde/gris.
 - Modo de vista y columnas visibles persistentes en la configuración.
 - Sección **Integraciones** con botón de detección, activación y rutas editables.
 - Botón **Importar de Windows** para traer los accesos fijados del Explorador
