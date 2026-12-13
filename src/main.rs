@@ -11,6 +11,7 @@ mod preview;
 mod search;
 mod shell;
 mod state;
+mod taskbar;
 mod thumbnails;
 mod ui;
 mod util;

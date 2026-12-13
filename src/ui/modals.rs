@@ -50,6 +50,8 @@ pub(crate) struct ConflictState {
     pub(crate) apply_to_all: bool,
 }
 
+pub(crate) struct CloseConfirmationState;
+
 /// Mantiene el foco dentro del modal y dibuja un anillo visible en el control
 /// activo. Si Tab o las flechas llevan el foco fuera, lo devuelve al primero.
 #[derive(Default)]
@@ -1413,5 +1415,101 @@ impl HexplorerApp {
             choice,
             apply_to_all: state.apply_to_all,
         });
+    }
+
+    pub(crate) fn show_close_confirmation(&mut self) {
+        if self.close_confirmation.is_none() {
+            return;
+        }
+
+        let mut keep_open = false;
+        let mut cancel_and_close = false;
+        let mut background = false;
+
+        let modal = egui::Modal::new(egui::Id::unique("hexplorer_close_confirmation")).show(
+            &self.ctx,
+            |ui| {
+                ui.set_width(560.0);
+                let mut modal_focus = ModalFocus::default();
+                ui.heading("Cerrar hexplorer");
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Hay una copia o un movimiento en curso. ¿Qué quieres hacer?")
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Si cierras y continúas en segundo plano, la operación seguirá \
+                             hasta terminar y recibirás una notificación de Windows.",
+                    )
+                    .weak()
+                    .size(10.5),
+                );
+                ui.add_space(10.0);
+
+                let keep = ui.button(RichText::new("Mantener abierta (Esc)").strong());
+                modal_focus.set_first(&keep);
+                if keep.clicked() {
+                    keep_open = true;
+                }
+                if ui.button("Cancelar operación y cerrar").clicked() {
+                    cancel_and_close = true;
+                }
+                if ui
+                    .button("Cerrar ventana y continuar en segundo plano")
+                    .clicked()
+                {
+                    background = true;
+                }
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Tab o flechas para moverte; Enter o Espacio para elegir.")
+                        .weak()
+                        .size(10.0),
+                );
+                modal_focus.finish(ui);
+            },
+        );
+
+        if modal.should_close() {
+            keep_open = true;
+        }
+
+        if keep_open {
+            self.close_confirmation = None;
+            return;
+        }
+
+        if cancel_and_close {
+            self.close_confirmation = None;
+            if let Some(operation) = &self.active_operation {
+                operation.cancel.store(true, AtomicOrdering::Relaxed);
+            }
+            if let Some(conflict) = self.conflict.take() {
+                let _ = conflict.response.send(ConflictResponse {
+                    choice: ConflictChoice::Cancel,
+                    apply_to_all: false,
+                });
+            }
+            self.close_when_operation_ends = true;
+            if self.active_operation.is_none() {
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+
+        if background {
+            self.close_confirmation = None;
+            if let Some(conflict) = self.conflict.take() {
+                let _ = conflict.response.send(ConflictResponse {
+                    choice: ConflictChoice::KeepBoth,
+                    apply_to_all: true,
+                });
+            }
+            self.close_when_operation_ends = false;
+            self.continue_in_background();
+        }
     }
 }

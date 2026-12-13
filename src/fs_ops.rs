@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
@@ -41,7 +42,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const COPY_BUFFER_SIZE: usize = 512 * 1024;
 const CONFLICT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_ERRORS: usize = 25;
@@ -203,7 +204,7 @@ pub enum FsMessage {
 }
 
 /// Resultado de una operación de archivos completa.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct OperationOutcome {
     pub summary: String,
     pub error: Option<String>,
@@ -272,6 +273,8 @@ pub struct TransferRequest {
     pub mode: TransferMode,
     pub cancel: Arc<AtomicBool>,
     pub pause: Arc<AtomicBool>,
+    pub finished: Arc<AtomicBool>,
+    pub result: Arc<Mutex<Option<OperationOutcome>>>,
 }
 
 /// Lee un directorio en un hilo aparte y devuelve los metadatos ya recopilados.
@@ -531,7 +534,15 @@ pub fn spawn_open_path(ctx: egui::Context, tx: Sender<FsMessage>, path: PathBuf)
 pub fn spawn_copy_move(ctx: egui::Context, tx: Sender<FsMessage>, request: TransferRequest) {
     thread::spawn(move || {
         let op_id = request.op_id;
+        let finished = request.finished.clone();
+        let result_slot = request.result.clone();
         let outcome = run_transfer(&ctx, &tx, request, None);
+
+        if let Ok(mut slot) = result_slot.lock() {
+            *slot = Some(outcome.clone());
+        }
+        finished.store(true, Ordering::Release);
+
         let _ = tx.send(FsMessage::OperationFinished { op_id, outcome });
         ctx.request_repaint();
     });
@@ -673,6 +684,7 @@ fn run_transfer(
         mode,
         cancel,
         pause,
+        ..
     } = request;
 
     let mut refresh_dirs = Vec::new();
@@ -2089,6 +2101,8 @@ mod tests {
             mode,
             cancel: Arc::new(AtomicBool::new(false)),
             pause: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(false)),
+            result: Arc::new(Mutex::new(None)),
         }
     }
 

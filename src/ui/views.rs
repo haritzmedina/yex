@@ -1592,6 +1592,10 @@ impl Tab {
             && pos.y >= header_bottom
             && pos.x <= content_rect.right() - 18.0
             && !items.iter().any(|(_, rect)| rect.contains(pos))
+            && ui
+                .ctx()
+                .layer_id_at(pos)
+                .is_none_or(|layer| layer == ui.layer_id())
         {
             self.marquee = Some(Marquee {
                 start: pos,
@@ -1605,7 +1609,16 @@ impl Tab {
             return;
         };
 
-        if let Some(pos) = pointer_pos {
+        let pointer_in_view = pointer_pos.is_some_and(|pos| {
+            content_rect.contains(pos)
+                && ui
+                    .ctx()
+                    .layer_id_at(pos)
+                    .is_none_or(|layer| layer == ui.layer_id())
+        });
+        if let Some(pos) = pointer_pos
+            && pointer_in_view
+        {
             marquee.current = pos;
             if marquee.start.distance(pos) > 3.0 {
                 marquee.dragging = true;

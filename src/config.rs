@@ -114,6 +114,8 @@ pub struct Config {
     pub integrations: IntegrationsConfig,
     /// Enlaces de red guardados manualmente en la barra lateral.
     pub network_links: Vec<PathBuf>,
+    /// Muestra velocidad, ETA y gráfica en el panel de transferencias.
+    pub transfer_details: bool,
 }
 
 impl Default for Config {
@@ -128,6 +130,7 @@ impl Default for Config {
             columns: ColumnSettings::default(),
             integrations: IntegrationsConfig::default(),
             network_links: Vec::new(),
+            transfer_details: false,
         }
     }
 }
@@ -294,6 +297,7 @@ mod tests {
                 terminal: false,
             },
             network_links: vec![PathBuf::from(r"\\servidor\recurso")],
+            transfer_details: true,
         };
 
         let text = toml::to_string_pretty(&config).expect("serializar configuración");
@@ -315,5 +319,6 @@ mod tests {
         );
         assert!(!loaded.integrations.terminal);
         assert_eq!(loaded.network_links, config.network_links);
+        assert!(loaded.transfer_details);
     }
 }

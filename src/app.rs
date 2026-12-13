@@ -2,12 +2,13 @@ use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, Key, Layout, Margin, Modifiers, RichText, Vec2};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::config::{Config, IntegrationEntry};
 use crate::fs_ops::{
@@ -23,9 +24,11 @@ use crate::preview::{self, PreviewContent, PreviewData, PreviewMessage};
 use crate::search::{self, SearchMessage, SearchTask};
 use crate::state::clipboard::{ClipboardShortcut, FileClipboard, clipboard_shortcut_from_events};
 use crate::state::tab::{ContextAction, SearchState, Tab, TabAction};
+use crate::taskbar::TaskbarProgress;
 use crate::thumbnails::ThumbnailCache;
 use crate::ui::modals::{
-    ConflictState, DefenderResultState, Dialog, PropertiesState, SmbLoginState,
+    CloseConfirmationState, ConflictState, DefenderResultState, Dialog, PropertiesState,
+    SmbLoginState,
 };
 use crate::ui::sidebar::{QuickLink, default_quick_links, favorites_from_config};
 use crate::ui::theme::{apply_theme, chrome_bg, content_bg, detect_system_dark, effective_dark};
@@ -89,6 +92,11 @@ pub struct HexplorerApp {
     pub(crate) defender_result: Option<DefenderResultState>,
     pub(crate) smb_login: Option<SmbLoginState>,
     pub(crate) conflict: Option<ConflictState>,
+    pub(crate) close_confirmation: Option<CloseConfirmationState>,
+    pub(crate) taskbar: TaskbarProgress,
+    pub(crate) window_hwnd: isize,
+    pub(crate) background_close: bool,
+    pub(crate) close_when_operation_ends: bool,
 }
 
 impl HexplorerApp {
@@ -110,6 +118,16 @@ impl HexplorerApp {
         let (integration_tx, integration_rx) = mpsc::channel();
         let favorites = favorites_from_config(&config);
         let available_integrations = AvailableIntegrations::from_config(&config.integrations);
+        let hwnd = cc
+            .window_handle()
+            .ok()
+            .and_then(|handle| match handle.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                _ => None,
+            });
+        let taskbar = hwnd
+            .map(TaskbarProgress::new)
+            .unwrap_or_else(TaskbarProgress::disabled);
 
         let mut app = Self {
             ctx,
@@ -159,6 +177,11 @@ impl HexplorerApp {
             defender_result: None,
             smb_login: None,
             conflict: None,
+            close_confirmation: None,
+            taskbar,
+            window_hwnd: hwnd.unwrap_or(0),
+            background_close: false,
+            close_when_operation_ends: false,
         };
 
         let initial = initial_path.unwrap_or_else(initial_directory);
@@ -662,6 +685,7 @@ impl HexplorerApp {
                     bytes_per_sec,
                     current_file,
                 } => {
+                    let mut taskbar_progress = None;
                     if let Some(operation) = &mut self.active_operation
                         && operation.id == op_id
                     {
@@ -676,7 +700,15 @@ impl HexplorerApp {
                             while operation.speed_samples.len() > 60 {
                                 operation.speed_samples.pop_front();
                             }
+                            taskbar_progress = Some((
+                                bytes_done,
+                                bytes_total,
+                                operation.pause.load(AtomicOrdering::Relaxed),
+                            ));
                         }
+                    }
+                    if let Some((completed, total, paused)) = taskbar_progress {
+                        self.taskbar.update(completed, total, paused);
                     }
                 }
                 FsMessage::ConflictRequest {
@@ -723,8 +755,12 @@ impl HexplorerApp {
                         continue;
                     }
 
+                    let was_transfer = operation.transfer.is_some();
                     let success =
                         outcome.error.is_none() && outcome.errors.is_empty() && !outcome.cancelled;
+                    if was_transfer {
+                        self.taskbar.clear();
+                    }
                     if success {
                         if operation.clear_clipboard_on_success {
                             self.file_clipboard = None;
@@ -746,6 +782,16 @@ impl HexplorerApp {
                                 self.file_clipboard = None;
                             }
                         }
+                    }
+
+                    if self.background_close && was_transfer {
+                        // El hilo observador muestra la notificación y cierra el proceso.
+                        continue;
+                    }
+
+                    if self.close_when_operation_ends {
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        continue;
                     }
 
                     self.refresh_tabs_for_dirs(&outcome.refresh_dirs);
@@ -906,6 +952,10 @@ impl HexplorerApp {
             started_at: Instant::now(),
             speed_samples: VecDeque::new(),
             transfer: None,
+            panel_minimized: false,
+            background_close: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(false)),
+            result: Arc::new(Mutex::new(None)),
             clear_clipboard_on_success,
             clear_native_file_list_on_success: false,
             prune_clipboard_paths,
@@ -919,7 +969,7 @@ impl HexplorerApp {
         target_dir: &Path,
         mode: TransferMode,
         clear_clipboard_on_success: bool,
-    ) -> Option<(u64, Arc<AtomicBool>, Arc<AtomicBool>)> {
+    ) -> Option<TransferControl> {
         let verb = if mode == TransferMode::Copy {
             "Copiando"
         } else {
@@ -938,9 +988,15 @@ impl HexplorerApp {
             destination: target_dir.to_path_buf(),
             source_count: sources.len(),
         });
-        let cancel = operation.cancel.clone();
-        let pause = operation.pause.clone();
-        Some((op_id, cancel, pause))
+        let control = TransferControl {
+            op_id,
+            cancel: operation.cancel.clone(),
+            pause: operation.pause.clone(),
+            finished: operation.finished.clone(),
+            result: operation.result.clone(),
+        };
+        self.taskbar.begin();
+        Some(control)
     }
 
     pub(crate) fn refresh_tabs_for_dirs(&mut self, dirs: &[PathBuf]) {
@@ -1566,8 +1622,13 @@ impl HexplorerApp {
         } else {
             TransferMode::Move
         };
-        let Some((op_id, cancel, pause)) =
-            self.begin_transfer_operation(&paths, &target_dir, mode, false)
+        let Some(TransferControl {
+            op_id,
+            cancel,
+            pause,
+            finished,
+            result,
+        }) = self.begin_transfer_operation(&paths, &target_dir, mode, false)
         else {
             return;
         };
@@ -1587,6 +1648,8 @@ impl HexplorerApp {
                 mode,
                 cancel,
                 pause,
+                finished,
+                result,
             },
         );
     }
@@ -1606,6 +1669,7 @@ impl HexplorerApp {
             || self.properties.is_some()
             || self.smb_login.is_some()
             || self.conflict.is_some()
+            || self.close_confirmation.is_some()
         {
             return;
         }
@@ -1888,6 +1952,7 @@ impl HexplorerApp {
 
     pub(crate) fn show_status_bar(&mut self, ui: &mut egui::Ui) {
         let mut dismiss_notice = false;
+        let mut expand_transfer_panel = false;
         let dark_mode = self.dark_mode;
         let chrome = chrome_bg(dark_mode);
 
@@ -1908,7 +1973,22 @@ impl HexplorerApp {
                     }
                     if let Some(operation) = &self.active_operation {
                         ui.spinner();
-                        ui.label(RichText::new(&operation.title).strong());
+                        if operation.transfer.is_some() {
+                            let response = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&operation.title).strong().size(12.0),
+                                    )
+                                    .frame(false)
+                                    .small(),
+                                )
+                                .on_hover_text("Mostrar el panel de progreso");
+                            if response.clicked() {
+                                expand_transfer_panel = true;
+                            }
+                        } else {
+                            ui.label(RichText::new(&operation.title).strong());
+                        }
                         if operation.total > 0 {
                             let fraction = operation.done as f32 / operation.total as f32;
                             ui.add(egui::ProgressBar::new(fraction).desired_width(170.0).text(
@@ -2052,6 +2132,9 @@ impl HexplorerApp {
 
         if dismiss_notice {
             self.notice = None;
+        }
+        if expand_transfer_panel && let Some(operation) = &mut self.active_operation {
+            operation.panel_minimized = false;
         }
     }
 
@@ -2346,6 +2429,106 @@ impl HexplorerApp {
             || self.smb_login.is_some()
             || self.conflict.is_some()
             || self.defender_result.is_some()
+            || self.close_confirmation.is_some()
+    }
+
+    fn handle_close_request(&mut self) {
+        if !self.ctx.input(|input| input.viewport().close_requested()) {
+            return;
+        }
+        if self.close_confirmation.is_some() {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        if self
+            .active_operation
+            .as_ref()
+            .is_some_and(|operation| operation.transfer.is_some())
+        {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_confirmation = Some(CloseConfirmationState);
+        }
+    }
+
+    pub(crate) fn continue_in_background(&mut self) {
+        let Some(operation) = &self.active_operation else {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        };
+        let finished = operation.finished.clone();
+        let result = operation.result.clone();
+        let mode = operation
+            .transfer
+            .as_ref()
+            .map(|info| info.mode)
+            .unwrap_or(TransferMode::Copy);
+        let hwnd = self.window_hwnd;
+        operation
+            .background_close
+            .store(true, AtomicOrdering::Relaxed);
+
+        let spawned = std::thread::Builder::new()
+            .name("hexplorer-background-close".to_owned())
+            .spawn(move || {
+                while !finished.load(AtomicOrdering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let outcome = result.lock().ok().and_then(|slot| slot.clone());
+                let moving = mode == TransferMode::Move;
+                let (title, body, is_error) = match outcome {
+                    Some(outcome) => {
+                        let success = outcome.error.is_none()
+                            && outcome.errors.is_empty()
+                            && !outcome.cancelled;
+                        let title = if outcome.cancelled {
+                            if moving {
+                                "Movimiento cancelado"
+                            } else {
+                                "Copia cancelada"
+                            }
+                        } else if success {
+                            if moving {
+                                "Movimiento completado"
+                            } else {
+                                "Copia completada"
+                            }
+                        } else if moving {
+                            "Error al mover"
+                        } else {
+                            "Error al copiar"
+                        };
+                        let body = outcome
+                            .error
+                            .clone()
+                            .or_else(|| outcome.errors.first().cloned())
+                            .unwrap_or(outcome.summary);
+                        (title, body, !success && !outcome.cancelled)
+                    }
+                    None => (
+                        "Operación finalizada",
+                        "La operación en segundo plano ha terminado.".to_owned(),
+                        false,
+                    ),
+                };
+
+                crate::taskbar::notify_native(hwnd, title, &body, is_error);
+                std::thread::sleep(Duration::from_secs(5));
+                std::process::exit(0);
+            });
+
+        if spawned.is_err() {
+            operation
+                .background_close
+                .store(false, AtomicOrdering::Relaxed);
+            self.set_error("No se pudo iniciar el cierre en segundo plano.");
+            return;
+        }
+
+        self.background_close = true;
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     pub(crate) fn restore_view_focus(&mut self) {
@@ -2409,8 +2592,13 @@ impl HexplorerApp {
 
 impl eframe::App for HexplorerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let overlay_before = self.overlay_open();
+        self.handle_close_request();
         self.poll_fs_messages();
+        if self.background_close {
+            return;
+        }
+
+        let overlay_before = self.overlay_open();
         self.poll_search_messages();
         self.poll_preview_messages();
         self.poll_integration_messages();
@@ -2425,13 +2613,16 @@ impl eframe::App for HexplorerApp {
         self.show_sidebar(ui);
         self.show_preview_panel(ui);
         self.show_central(ui);
-        self.show_transfer_window();
-        self.show_dialog();
-        self.show_settings();
-        self.show_properties();
-        self.show_defender_result();
-        self.show_smb_login();
-        self.show_conflict();
+        if self.close_confirmation.is_none() {
+            self.show_transfer_panel();
+            self.show_dialog();
+            self.show_settings();
+            self.show_properties();
+            self.show_defender_result();
+            self.show_smb_login();
+            self.show_conflict();
+        }
+        self.show_close_confirmation();
         self.maybe_start_native_drag(frame);
         if overlay_before && !self.overlay_open() {
             self.restore_view_focus();
@@ -2442,6 +2633,14 @@ impl eframe::App for HexplorerApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         self.content_bg().to_normalized_gamma_f32()
     }
+}
+
+pub(crate) struct TransferControl {
+    pub(crate) op_id: u64,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) pause: Arc<AtomicBool>,
+    pub(crate) finished: Arc<AtomicBool>,
+    pub(crate) result: Arc<Mutex<Option<OperationOutcome>>>,
 }
 
 pub(crate) struct OperationState {
@@ -2458,6 +2657,10 @@ pub(crate) struct OperationState {
     pub(crate) started_at: Instant,
     pub(crate) speed_samples: VecDeque<f32>,
     pub(crate) transfer: Option<TransferInfo>,
+    pub(crate) panel_minimized: bool,
+    pub(crate) background_close: Arc<AtomicBool>,
+    pub(crate) finished: Arc<AtomicBool>,
+    pub(crate) result: Arc<Mutex<Option<OperationOutcome>>>,
     pub(crate) clear_clipboard_on_success: bool,
     pub(crate) clear_native_file_list_on_success: bool,
     pub(crate) prune_clipboard_paths: Vec<PathBuf>,

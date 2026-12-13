@@ -3,7 +3,7 @@
 Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 `eframe`/`egui`.
 
-## Estado actual: Fase 11 completada
+## Estado actual: Fase 12 completada
 
 ### Navegación
 
@@ -70,9 +70,19 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 - Copia y movimiento por bloques de 512 KB con cancelación instantánea: al
   cancelar se elimina el archivo parcial y nunca se espera a terminar un archivo
   grande. Los movimientos dentro de la misma unidad siguen usando `rename`.
-- Ventana flotante no bloqueante para transferencias que superan 400 ms, 50 MB o
-  varios elementos: archivo actual, porcentaje, bytes, ETA, gráfica de velocidad
-  en tiempo real, pausa/reanudación y cancelación con `Esc` si tiene el foco.
+- Panel de progreso anclado en la esquina inferior derecha, no bloqueante y con
+  botón `_` para minimizarlo al indicador de la barra inferior. Al pulsar ese
+  indicador se vuelve a desplegar.
+- Modo **compacto** por defecto y modo **detalles** opcional, guardado en
+  `config.toml`, con velocidad, ETA y gráfica en tiempo real. El modo compacto
+  no dibuja la gráfica y el panel minimizado no consume pintura.
+- Progreso nativo en el icono de la barra de tareas (`ITaskbarList3`), con barra
+  amarilla al pausar y limpieza al terminar o cancelar. Las muestras se emiten
+  como máximo cada 200 ms.
+- Al cerrar la ventana con una copia o movimiento activo se ofrece mantenerla
+  abierta, cancelar y cerrar, o cerrar y continuar en segundo plano. En segundo
+  plano la ventana se oculta, el trabajo continúa y al terminar se muestra una
+  notificación nativa de Windows antes de cerrar el proceso.
 - Diálogo de conflicto de nombres con comparativa de origen y destino. Permite
   **Reemplazar** (`R`), **Omitir** (`O`) o **Mantener ambos** (`M`), creando
   `nombre (2).ext`; `A` activa la decisión para los siguientes conflictos.
@@ -116,6 +126,9 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 - Clic izquierdo en una zona vacía de la vista de archivos para deseleccionar.
 - Selección por arrastre (*rubber-band*) desde un hueco libre, con rectángulo
   semitransparente azul y selección de todas las entradas que intersecta.
+- La selección por rectángulo solo se inicia y actualiza si el puntero está en la
+  capa del visor; nunca atraviesa modales, menús, barra lateral ni el panel de
+  progreso.
 - Los iconos grandes cargan miniaturas de imágenes en segundo plano con una
   caché LRU de 200 texturas como máximo.
 - `Alt+Enter` o **Propiedades** en el menú contextual abre un modal con ruta,
@@ -318,7 +331,8 @@ configuración.
 - `src/ui/icons.rs`: iconos vectoriales.
 - `src/ui/theme.rs`: temas, colores y estilos.
 - `src/ui/toolbar.rs`: barra superior, pestañas y navegación.
-- `src/ui/transfer.rs`: ventana flotante de progreso, velocidad y controles.
+- `src/ui/transfer.rs`: panel anclado de progreso, velocidad y controles.
+- `src/taskbar.rs`: progreso en la barra de tareas y notificaciones nativas.
 - `src/ui/sidebar.rs`: accesos rápidos, fijados, unidades y red.
 - `src/ui/views.rs`: vistas Detalles/Lista/Iconos, drag & drop y menús.
 - `src/ui/modals.rs`: Ajustes, diálogos y Propiedades.

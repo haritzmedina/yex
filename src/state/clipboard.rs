@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::app::HexplorerApp;
+use crate::app::{HexplorerApp, TransferControl};
 use crate::fs_ops::{self, TransferMode};
 use crate::native_clipboard;
 use crate::util::{count_elements, count_paths, paths_as_text};
@@ -135,8 +135,13 @@ impl HexplorerApp {
             ClipboardMode::Cut => TransferMode::Move,
         };
         let moving = matches!(clipboard.mode, ClipboardMode::Cut);
-        let Some((op_id, cancel, pause)) =
-            self.begin_transfer_operation(&clipboard.paths, &target_dir, mode, moving)
+        let Some(TransferControl {
+            op_id,
+            cancel,
+            pause,
+            finished,
+            result,
+        }) = self.begin_transfer_operation(&clipboard.paths, &target_dir, mode, moving)
         else {
             return;
         };
@@ -151,6 +156,8 @@ impl HexplorerApp {
                 mode,
                 cancel,
                 pause,
+                finished,
+                result,
             },
         );
     }
