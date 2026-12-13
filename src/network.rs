@@ -1,5 +1,6 @@
 //! Rutas UNC, enumeración de recursos compartidos y autenticación SMB.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Códigos Win32 para los que tiene sentido pedir credenciales SMB.
@@ -67,6 +68,41 @@ pub fn normalize_path_input(input: &str) -> String {
 
 pub fn is_unc_path(path: &Path) -> bool {
     unc_parts(path).is_some()
+}
+
+/// Letra de unidad de una ruta (`C:\...`, `Y:\...`), en mayúscula.
+pub fn drive_letter(path: &Path) -> Option<char> {
+    let text = path.as_os_str().to_string_lossy();
+    let mut chars = text.chars();
+    let letter = chars.next()?;
+    (letter.is_ascii_alphabetic() && chars.next()? == ':').then(|| letter.to_ascii_uppercase())
+}
+
+/// Indica si `path` está en una unidad remota mapeada, consultando Windows.
+///
+/// Solo debe usarse desde hilos de trabajo: nunca desde la UI.
+#[cfg(windows)]
+pub fn is_remote_drive(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    let mut root: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if root.last() != Some(&(b'\\' as u16)) {
+        root.push(b'\\' as u16);
+    }
+    root.push(0);
+    let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+    drive_type == 4
+}
+
+#[cfg(not(windows))]
+pub fn is_remote_drive(_path: &Path) -> bool {
+    false
+}
+
+/// Ruta de red: UNC o una letra de unidad mapeada a un recurso remoto.
+pub fn is_network_path(path: &Path, remote_drives: &HashSet<char>) -> bool {
+    is_unc_path(path) || drive_letter(path).is_some_and(|letter| remote_drives.contains(&letter))
 }
 
 pub fn is_unc_server_root(path: &Path) -> bool {
@@ -332,6 +368,17 @@ unsafe fn wide_ptr_to_string(pointer: *const u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_paths_include_unc_and_mapped_drives() {
+        let remote: HashSet<char> = ['Y', 'Z'].into_iter().collect();
+
+        assert!(is_network_path(Path::new(r"\\servidor\recurso"), &remote));
+        assert!(is_network_path(Path::new(r"Y:\carpeta"), &remote));
+        assert!(is_network_path(Path::new(r"z:\archivo.txt"), &remote));
+        assert!(!is_network_path(Path::new(r"C:\Windows"), &remote));
+        assert!(!is_network_path(Path::new(r"D:\datos"), &remote));
+    }
 
     #[test]
     fn smb_urls_are_normalized_to_unc() {

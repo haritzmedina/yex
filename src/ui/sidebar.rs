@@ -129,6 +129,7 @@ fn sidebar_drive_row(
     usage: Option<&str>,
     used_fraction: Option<f32>,
     selected: bool,
+    remote: bool,
 ) -> egui::Response {
     let height = if usage.is_some() { 42.0 } else { 26.0 };
     let (rect, response) =
@@ -155,7 +156,21 @@ fn sidebar_drive_row(
             egui::Pos2::new(rect.left() + 18.0, rect.top() + 15.0),
             Vec2::splat(15.0),
         );
-        paint_link_icon(LinkIcon::Drive, &painter, icon_rect, color);
+        let icon_color = if remote && !selected {
+            ui.visuals().hyperlink_color
+        } else {
+            color
+        };
+        paint_link_icon(
+            if remote {
+                LinkIcon::Network
+            } else {
+                LinkIcon::Drive
+            },
+            &painter,
+            icon_rect,
+            icon_color,
+        );
         painter.text(
             egui::Pos2::new(rect.left() + 34.0, rect.top() + 12.0),
             Align2::LEFT_CENTER,
@@ -334,19 +349,32 @@ impl HexplorerApp {
                         } else {
                             for drive in &self.drives {
                                 let label = drive.display_name();
-                                let usage = (drive.total_space > 0).then(|| {
-                                    format!(
-                                        "{} libres de {}",
-                                        format_size(drive.available_space),
-                                        format_size(drive.total_space)
-                                    )
-                                });
+                                let usage = if drive.remote {
+                                    if drive.total_space > 0 {
+                                        Some(format!(
+                                            "Red · {} libres de {}",
+                                            format_size(drive.available_space),
+                                            format_size(drive.total_space)
+                                        ))
+                                    } else {
+                                        Some("Unidad de red".to_owned())
+                                    }
+                                } else {
+                                    (drive.total_space > 0).then(|| {
+                                        format!(
+                                            "{} libres de {}",
+                                            format_size(drive.available_space),
+                                            format_size(drive.total_space)
+                                        )
+                                    })
+                                };
                                 let response = sidebar_drive_row(
                                     ui,
                                     &label,
                                     usage.as_deref(),
                                     drive.used_fraction(),
                                     same_path(&drive.path, &current_dir),
+                                    drive.remote,
                                 );
                                 if response.clicked() {
                                     navigate_to = Some(drive.path.clone());

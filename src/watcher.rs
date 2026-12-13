@@ -3,6 +3,7 @@
 //! La UI solo envía la lista deseada por un canal. El hilo dedicado es quien
 //! comprueba `is_dir`, registra y retira las rutas del sistema de notificación.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -18,15 +19,16 @@ use crate::util::{path_is_within, same_path};
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 pub struct FileWatcher {
-    path_tx: Sender<Vec<PathBuf>>,
+    path_tx: Sender<(Vec<PathBuf>, HashSet<char>)>,
     receiver: Receiver<DebounceEventResult>,
     watched: Vec<PathBuf>,
+    remote_drives: HashSet<char>,
 }
 
 impl FileWatcher {
     pub fn new(ctx: &eframe::egui::Context) -> Result<Self, String> {
         let (event_sender, receiver) = mpsc::channel();
-        let (path_tx, path_rx) = mpsc::channel::<Vec<PathBuf>>();
+        let (path_tx, path_rx) = mpsc::channel::<(Vec<PathBuf>, HashSet<char>)>();
         let repaint_ctx = ctx.clone();
 
         thread::Builder::new()
@@ -45,10 +47,10 @@ impl FileWatcher {
                 };
 
                 let mut watched: Vec<PathBuf> = Vec::new();
-                while let Ok(desired) = path_rx.recv() {
+                while let Ok((desired, remote_drives)) = path_rx.recv() {
                     // Todo el trabajo pesado (stat, watch, unwatch) ocurre aquí,
                     // nunca en el hilo que pinta la interfaz.
-                    let wanted: Vec<PathBuf> = filter_watched_paths(&desired)
+                    let wanted: Vec<PathBuf> = filter_watched_paths(&desired, &remote_drives)
                         .into_iter()
                         .filter(|path| path.is_dir())
                         .collect();
@@ -76,15 +78,27 @@ impl FileWatcher {
             path_tx,
             receiver,
             watched: Vec::new(),
+            remote_drives: HashSet::new(),
         })
+    }
+
+    /// Actualiza las letras de unidad remotas conocidas.
+    pub fn set_network_drives(&mut self, remote_drives: HashSet<char>) {
+        if self.remote_drives == remote_drives {
+            return;
+        }
+        self.remote_drives = remote_drives;
+        // Fuerza a reenviar la lista para dejar de vigilar unidades que acaban
+        // de identificarse como remotas.
+        self.watched.clear();
     }
 
     /// Solicita al hilo observador que sincronice los paneles visibles.
     ///
-    /// Solo hace trabajo en memoria: filtra rutas UNC, elimina duplicados y
-    /// compara con la lista anterior antes de enviar el mensaje.
+    /// Solo hace trabajo en memoria: filtra rutas UNC/remotas, elimina
+    /// duplicados y compara con la lista anterior antes de enviar el mensaje.
     pub fn update_paths(&mut self, desired: &[PathBuf]) {
-        let wanted = filter_watched_paths(desired);
+        let wanted = filter_watched_paths(desired, &self.remote_drives);
         let unchanged = wanted.len() == self.watched.len()
             && wanted.iter().all(|path| {
                 self.watched
@@ -96,7 +110,7 @@ impl FileWatcher {
         }
 
         self.watched = wanted.clone();
-        let _ = self.path_tx.send(wanted);
+        let _ = self.path_tx.send((wanted, self.remote_drives.clone()));
     }
 
     /// Devuelve los directorios vigilados afectados por cambios pendientes.
@@ -134,11 +148,13 @@ impl FileWatcher {
     }
 }
 
-/// Rutas que nunca deben llegar al observador: las UNC se ignoran siempre.
-fn filter_watched_paths(desired: &[PathBuf]) -> Vec<PathBuf> {
+/// Rutas que nunca deben llegar al observador: UNC y unidades remotas.
+fn filter_watched_paths(desired: &[PathBuf], remote_drives: &HashSet<char>) -> Vec<PathBuf> {
     let mut wanted: Vec<PathBuf> = Vec::with_capacity(desired.len());
     for path in desired {
-        if network::is_unc_path(path) || wanted.iter().any(|existing| same_path(existing, path)) {
+        if network::is_network_path(path, remote_drives)
+            || wanted.iter().any(|existing| same_path(existing, path))
+        {
             continue;
         }
         wanted.push(path.clone());
@@ -152,10 +168,14 @@ mod tests {
 
     #[test]
     fn unc_paths_are_never_watched() {
-        let wanted = filter_watched_paths(&[
-            PathBuf::from(r"\\servidor\recurso"),
-            PathBuf::from(r"C:\temp"),
-        ]);
+        let wanted = filter_watched_paths(
+            &[
+                PathBuf::from(r"\\servidor\recurso"),
+                PathBuf::from(r"C:\temp"),
+                PathBuf::from(r"Y:\carpeta"),
+            ],
+            &['Y'].into_iter().collect(),
+        );
 
         assert_eq!(wanted, vec![PathBuf::from(r"C:\temp")]);
     }

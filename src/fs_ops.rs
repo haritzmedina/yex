@@ -17,6 +17,7 @@ use walkdir::WalkDir;
 
 use crate::network::{self, SmbAuthRequest};
 use crate::taskbar::TransferTelemetry;
+use crate::undo::{UndoAction, unix_now};
 use crate::util::{same_path, same_volume};
 
 #[cfg(windows)]
@@ -40,7 +41,13 @@ unsafe extern "system" {
         file_system_name_buffer: *mut u16,
         file_system_name_size: u32,
     ) -> i32;
+
+    fn GetDriveTypeW(root_path_name: *const u16) -> u32;
 }
+
+const DRIVE_UNKNOWN: u32 = 0;
+const DRIVE_NO_ROOT_DIR: u32 = 1;
+const DRIVE_REMOTE: u32 = 4;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const COPY_BUFFER_SIZE: usize = 512 * 1024;
@@ -64,6 +71,7 @@ pub struct DriveInfo {
     pub label: String,
     pub total_space: u64,
     pub available_space: u64,
+    pub remote: bool,
 }
 
 impl DriveInfo {
@@ -197,6 +205,9 @@ pub enum FsMessage {
         op_id: u64,
         outcome: OperationOutcome,
     },
+    UndoFinished {
+        outcome: crate::undo::UndoOutcome,
+    },
     Notice {
         text: String,
         is_error: bool,
@@ -211,6 +222,7 @@ pub struct OperationOutcome {
     pub errors: Vec<String>,
     pub refresh_dirs: Vec<PathBuf>,
     pub cancelled: bool,
+    pub undo: Option<UndoAction>,
 }
 
 impl OperationOutcome {
@@ -221,6 +233,7 @@ impl OperationOutcome {
             errors: Vec::new(),
             refresh_dirs,
             cancelled: false,
+            undo: None,
         }
     }
 
@@ -231,6 +244,7 @@ impl OperationOutcome {
             errors: Vec::new(),
             refresh_dirs,
             cancelled: false,
+            undo: None,
         }
     }
 }
@@ -333,30 +347,60 @@ pub fn spawn_load_drives(ctx: egui::Context, tx: Sender<FsMessage>) {
     thread::spawn(move || {
         let disks = Disks::new_with_refreshed_list().ok();
         let drives = ('A'..='Z')
-            .map(|letter| PathBuf::from(format!("{letter}:\\")))
-            .filter(|path| path.exists())
-            .map(|path| {
+            .filter_map(|letter| {
+                let path = PathBuf::from(format!("{letter}:\\"));
+                let drive_type = drive_type_from_api(&path);
+                if matches!(drive_type, DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR) {
+                    return None;
+                }
+                let remote = drive_type == DRIVE_REMOTE;
                 let disk = disks.as_ref().and_then(|disks| {
                     disks
                         .iter()
                         .find(|disk| same_path(disk.mount_point(), &path))
                 });
+                // En unidades remotas desconectadas no consultamos etiqueta ni
+                // espacio: la consulta puede quedarse esperando a la red.
                 let label = disk
                     .map(|disk| disk.name().to_string_lossy().trim().to_owned())
                     .filter(|label| !label.is_empty())
-                    .or_else(|| volume_label_from_api(&path))
+                    .or_else(|| (!remote).then(|| volume_label_from_api(&path)).flatten())
                     .unwrap_or_default();
-                DriveInfo {
+                let total_space = disk.map(|disk| disk.total_space()).unwrap_or(0);
+                let available_space = if total_space > 0 {
+                    disk.map(|disk| disk.available_space()).unwrap_or(0)
+                } else {
+                    0
+                };
+
+                Some(DriveInfo {
                     path,
                     label,
-                    total_space: disk.map(|disk| disk.total_space()).unwrap_or(0),
-                    available_space: disk.map(|disk| disk.available_space()).unwrap_or(0),
-                }
+                    total_space,
+                    available_space,
+                    remote,
+                })
             })
             .collect();
         let _ = tx.send(FsMessage::DrivesLoaded { drives });
         ctx.request_repaint();
     });
+}
+
+#[cfg(windows)]
+fn drive_type_from_api(path: &Path) -> u32 {
+    let mut root: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if root.last() != Some(&(b'\\' as u16)) {
+        root.push(b'\\' as u16);
+    }
+    root.push(0);
+
+    unsafe { GetDriveTypeW(root.as_ptr()) }
+}
+
+#[cfg(not(windows))]
+fn drive_type_from_api(_path: &Path) -> u32 {
+    DRIVE_UNKNOWN
 }
 
 /// Ejecuta una única consulta PowerShell para leer los accesos fijados en Explorer.
@@ -763,6 +807,7 @@ fn run_transfer(
             errors,
             refresh_dirs,
             cancelled: false,
+            undo: None,
         };
     }
 
@@ -772,6 +817,8 @@ fn run_transfer(
     let mut successes = 0usize;
     let mut skipped = 0usize;
     let mut cancelled = false;
+    let mut copied_paths = Vec::new();
+    let mut moved_pairs = Vec::new();
 
     for (source, items, bytes, is_dir) in source_info {
         if session.cancelled() {
@@ -824,8 +871,15 @@ fn run_transfer(
         }
 
         let errors_before = errors.len();
+        let mut record = TransferRecord::default();
         let result = match mode {
-            TransferMode::Copy => copy_tree(&mut session, &source, &destination, &mut errors),
+            TransferMode::Copy => copy_tree(
+                &mut session,
+                &source,
+                &destination,
+                &mut errors,
+                Some(&mut record),
+            ),
             TransferMode::Move => move_tree(
                 &mut session,
                 &source,
@@ -833,6 +887,7 @@ fn run_transfer(
                 items,
                 bytes,
                 &mut errors,
+                Some(&mut record),
             ),
         };
 
@@ -840,6 +895,17 @@ fn run_transfer(
             TreeResult::Completed => {
                 if errors.len() == errors_before {
                     successes += 1;
+                    if record.created
+                        && !record.overwrote
+                        && let Some(destination) = record.destination
+                    {
+                        match mode {
+                            TransferMode::Copy => copied_paths.push(destination),
+                            TransferMode::Move => {
+                                moved_pairs.push((source.clone(), destination));
+                            }
+                        }
+                    }
                 }
             }
             TreeResult::Skipped => {}
@@ -893,12 +959,23 @@ fn run_transfer(
         ));
     }
 
+    let undo = match mode {
+        TransferMode::Copy if !copied_paths.is_empty() => Some(UndoAction::Copy {
+            created: copied_paths,
+        }),
+        TransferMode::Move if !moved_pairs.is_empty() => {
+            Some(UndoAction::Move { pairs: moved_pairs })
+        }
+        _ => None,
+    };
+
     OperationOutcome {
         summary,
         error: None,
         errors,
         refresh_dirs,
         cancelled,
+        undo,
     }
 }
 
@@ -909,7 +986,78 @@ fn cancelled_outcome(refresh_dirs: Vec<PathBuf>, errors: Vec<String>) -> Operati
         errors,
         refresh_dirs,
         cancelled: true,
+        undo: None,
     }
+}
+
+/// Deshace un movimiento usando el mismo motor de copia/movimiento, pero en
+/// un hilo de trabajo y sin mostrar progreso en la UI.
+pub(crate) fn undo_move_pairs(
+    pairs: Vec<(PathBuf, PathBuf)>,
+) -> Result<(usize, Vec<String>, Vec<PathBuf>), String> {
+    let ctx = egui::Context::default();
+    let (tx, _rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let pause = Arc::new(AtomicBool::new(false));
+    let telemetry = Arc::new(TransferTelemetry::new(pause.clone()));
+    let ui_suspended = Arc::new(AtomicBool::new(true));
+    let mut session = TransferContext::new(&ctx, &tx, 0, cancel, pause, telemetry, ui_suspended);
+    session.auto_conflict = Some(ConflictChoice::Skip);
+
+    let mut moved = 0usize;
+    let mut errors = Vec::new();
+    let mut refresh_dirs = Vec::new();
+
+    for (from, to) in pairs {
+        if let Some(parent) = from.parent() {
+            push_unique_path(&mut refresh_dirs, parent.to_path_buf());
+        }
+        if let Some(parent) = to.parent() {
+            push_unique_path(&mut refresh_dirs, parent.to_path_buf());
+        }
+
+        if !from.exists() {
+            push_error(&mut errors, format!("«{}» ya no existe.", from.display()));
+            continue;
+        }
+        if to.exists() && !same_path(&from, &to) {
+            push_error(
+                &mut errors,
+                format!(
+                    "No se puede restaurar «{}»: «{}» ya existe.",
+                    from.display(),
+                    to.display()
+                ),
+            );
+            continue;
+        }
+
+        let metadata = match fs::symlink_metadata(&from) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                push_error(
+                    &mut errors,
+                    format!(
+                        "No se pudo leer «{}»: {}",
+                        from.display(),
+                        friendly_reason(&err)
+                    ),
+                );
+                continue;
+            }
+        };
+        let Some((items, bytes)) = scan_tree(&from, &metadata, &session.cancel) else {
+            break;
+        };
+
+        let errors_before = errors.len();
+        let result = move_tree(&mut session, &from, &to, items, bytes, &mut errors, None);
+        if result == TreeResult::Completed && errors.len() == errors_before {
+            moved += 1;
+        }
+    }
+
+    Ok((moved, errors, refresh_dirs))
 }
 
 fn run_trash(
@@ -948,6 +1096,7 @@ fn run_trash(
             errors,
             refresh_dirs,
             cancelled: false,
+            undo: None,
         };
     }
 
@@ -972,6 +1121,10 @@ fn run_trash(
                 errors,
                 refresh_dirs,
                 cancelled: false,
+                undo: Some(UndoAction::Trash {
+                    paths: existing,
+                    deleted_at: unix_now(),
+                }),
             }
         }
         Err(err) => OperationOutcome {
@@ -980,6 +1133,7 @@ fn run_trash(
             errors,
             refresh_dirs,
             cancelled: false,
+            undo: None,
         },
     }
 }
@@ -1023,6 +1177,7 @@ fn run_delete_permanent(
             errors,
             refresh_dirs,
             cancelled: false,
+            undo: None,
         };
     }
 
@@ -1058,6 +1213,7 @@ fn run_delete_permanent(
         errors,
         refresh_dirs,
         cancelled: false,
+        undo: None,
     }
 }
 
@@ -1095,7 +1251,15 @@ fn run_rename(source: &Path, new_name: String) -> OperationOutcome {
     }
 
     match fs::rename(source, &destination) {
-        Ok(()) => OperationOutcome::success(format!("Renombrado a «{}».", new_name), refresh_dirs),
+        Ok(()) => {
+            let mut outcome =
+                OperationOutcome::success(format!("Renombrado a «{new_name}»."), refresh_dirs);
+            outcome.undo = Some(UndoAction::Rename {
+                from: source.to_path_buf(),
+                to: destination,
+            });
+            outcome
+        }
         Err(err) => OperationOutcome::failure(
             format!(
                 "No se pudo renombrar «{}»: {}",
@@ -1123,7 +1287,14 @@ fn run_create_folder(parent: &Path, name: String) -> OperationOutcome {
     }
 
     match fs::create_dir(&destination) {
-        Ok(()) => OperationOutcome::success(format!("Carpeta «{name}» creada."), refresh_dirs),
+        Ok(()) => {
+            let mut outcome =
+                OperationOutcome::success(format!("Carpeta «{name}» creada."), refresh_dirs);
+            outcome.undo = Some(UndoAction::Create {
+                created: vec![destination],
+            });
+            outcome
+        }
         Err(err) => OperationOutcome::failure(
             format!(
                 "No se pudo crear «{}»: {}",
@@ -1325,6 +1496,13 @@ enum TreeResult {
     Failed,
 }
 
+#[derive(Default)]
+struct TransferRecord {
+    destination: Option<PathBuf>,
+    created: bool,
+    overwrote: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CopyStatus {
     Completed,
@@ -1427,6 +1605,7 @@ fn copy_tree(
     source: &Path,
     destination: &Path,
     errors: &mut Vec<String>,
+    mut record: Option<&mut TransferRecord>,
 ) -> TreeResult {
     if session.cancelled() {
         return TreeResult::Cancelled;
@@ -1463,6 +1642,9 @@ fn copy_tree(
                     }
                     ConflictChoice::Cancel => return TreeResult::Cancelled,
                     ConflictChoice::Replace => {
+                        if let Some(record) = record.as_deref_mut() {
+                            record.overwrote = true;
+                        }
                         if let Err(err) = remove_any(&target) {
                             push_error(
                                 errors,
@@ -1490,6 +1672,10 @@ fn copy_tree(
                     }
                     ConflictChoice::KeepBoth => {
                         target = keep_both_destination(&target, true);
+                        if let Some(record) = record.as_deref_mut() {
+                            record.destination = Some(target.clone());
+                            record.created = true;
+                        }
                         if let Err(err) = fs::create_dir(&target) {
                             push_error(
                                 errors,
@@ -1504,17 +1690,26 @@ fn copy_tree(
                         }
                     }
                 }
+            } else if let Some(record) = record.as_deref_mut() {
+                // Copiar sobre una carpeta existente fusiona el contenido.
+                record.overwrote = true;
             }
-        } else if let Err(err) = fs::create_dir(&target) {
-            push_error(
-                errors,
-                format!(
-                    "No se pudo crear «{}»: {}",
-                    target.display(),
-                    friendly_reason(&err)
-                ),
-            );
-            return TreeResult::Failed;
+        } else {
+            if let Some(record) = record.as_deref_mut() {
+                record.destination = Some(target.clone());
+                record.created = true;
+            }
+            if let Err(err) = fs::create_dir(&target) {
+                push_error(
+                    errors,
+                    format!(
+                        "No se pudo crear «{}»: {}",
+                        target.display(),
+                        friendly_reason(&err)
+                    ),
+                );
+                return TreeResult::Failed;
+            }
         }
         session.advance_items(1);
 
@@ -1542,7 +1737,7 @@ fn copy_tree(
                 Ok(entry) => {
                     let child_source = entry.path();
                     let child_destination = target.join(entry.file_name());
-                    match copy_tree(session, &child_source, &child_destination, errors) {
+                    match copy_tree(session, &child_source, &child_destination, errors, None) {
                         TreeResult::Completed | TreeResult::Skipped => {}
                         TreeResult::Cancelled => return TreeResult::Cancelled,
                         TreeResult::Failed => success = false,
@@ -1579,6 +1774,9 @@ fn copy_tree(
                 }
                 ConflictChoice::Cancel => return TreeResult::Cancelled,
                 ConflictChoice::Replace => {
+                    if let Some(record) = record.as_deref_mut() {
+                        record.overwrote = true;
+                    }
                     if fs::metadata(&target)
                         .map(|metadata| metadata.is_dir())
                         .unwrap_or(false)
@@ -1598,8 +1796,15 @@ fn copy_tree(
                 }
                 ConflictChoice::KeepBoth => {
                     target = keep_both_destination(&target, false);
+                    if let Some(record) = record.as_deref_mut() {
+                        record.destination = Some(target.clone());
+                        record.created = true;
+                    }
                 }
             }
+        } else if let Some(record) = record {
+            record.destination = Some(target.clone());
+            record.created = true;
         }
 
         if same_path(source, &target) {
@@ -1648,12 +1853,19 @@ fn move_tree(
     items: usize,
     bytes: u64,
     errors: &mut Vec<String>,
+    mut record: Option<&mut TransferRecord>,
 ) -> TreeResult {
     if session.cancelled() {
         return TreeResult::Cancelled;
     }
 
+    let destination_existed = destination.exists();
     if same_volume(source, destination) && fs::rename(source, destination).is_ok() {
+        if let Some(record) = record.as_deref_mut() {
+            record.destination = Some(destination.to_path_buf());
+            record.created = true;
+            record.overwrote = destination_existed;
+        }
         session.advance_items(items);
         session.add_bytes(bytes);
         return TreeResult::Completed;
@@ -1661,7 +1873,7 @@ fn move_tree(
 
     let skipped_before = session.skipped_conflicts;
     let errors_before = errors.len();
-    let result = copy_tree(session, source, destination, errors);
+    let result = copy_tree(session, source, destination, errors, record);
     if result != TreeResult::Completed {
         return result;
     }
@@ -2265,6 +2477,12 @@ mod tests {
         assert!(outcome.error.is_none());
         assert!(outcome.errors.is_empty());
         assert!(!outcome.cancelled);
+        match &outcome.undo {
+            Some(UndoAction::Copy { created }) => {
+                assert_eq!(created, &vec![destination.join("origen")]);
+            }
+            other => panic!("undo de copia inesperado: {other:?}"),
+        }
         assert_eq!(
             fs::read(destination.join("origen").join("a.txt")).unwrap(),
             b"a"
@@ -2549,6 +2767,12 @@ mod tests {
         assert!(moved.errors.is_empty());
         assert!(!source.exists());
         assert_eq!(fs::read(destination.join("mover.txt")).unwrap(), b"mover");
+        match &moved.undo {
+            Some(UndoAction::Move { pairs }) => {
+                assert_eq!(pairs, &vec![(source, destination.join("mover.txt"))]);
+            }
+            other => panic!("undo de movimiento inesperado: {other:?}"),
+        }
 
         fs::remove_dir_all(dir).ok();
     }
@@ -2563,11 +2787,20 @@ mod tests {
         assert!(created.error.is_none());
         let original = dir.join("carpeta");
         assert!(original.is_dir());
+        assert!(matches!(
+            created.undo,
+            Some(UndoAction::Create { ref created }) if created == &vec![original.clone()]
+        ));
 
         let renamed = run_rename(&original, "carpeta nueva".to_owned());
         assert!(renamed.error.is_none());
         let renamed_path = dir.join("carpeta nueva");
         assert!(renamed_path.is_dir());
+        assert!(matches!(
+            renamed.undo,
+            Some(UndoAction::Rename { ref from, ref to })
+                if from == &original && to == &renamed_path
+        ));
         fs::write(renamed_path.join("archivo.txt"), b"x").expect("crear archivo");
 
         let deleted = run_delete_permanent(&ctx, &tx, 1, vec![renamed_path.clone()]);
@@ -2623,6 +2856,23 @@ mod tests {
         );
         assert!(outcome.error.is_none());
         assert!(!outcome.errors.is_empty());
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn undo_move_pairs_restores_original_paths() {
+        let dir = temp_dir("undo_move");
+        let source = dir.join("original.txt");
+        let destination = dir.join("movido.txt");
+        fs::write(&destination, b"datos").expect("crear destino");
+
+        let (moved, errors, _) =
+            undo_move_pairs(vec![(destination.clone(), source.clone())]).expect("deshacer");
+        assert_eq!(moved, 1);
+        assert!(errors.is_empty());
+        assert!(!destination.exists());
+        assert_eq!(fs::read(&source).expect("origen restaurado"), b"datos");
 
         fs::remove_dir_all(dir).ok();
     }

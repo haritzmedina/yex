@@ -54,13 +54,14 @@ impl FileIconCache {
         ctx: &egui::Context,
         path: &Path,
         large: bool,
+        remote_drives: &HashSet<char>,
     ) -> Option<TextureHandle> {
         let extension = path
             .extension()
             .map(|extension| extension.to_string_lossy().to_lowercase())
             .unwrap_or_default();
 
-        if uses_path_specific_icon(&extension, path) {
+        if uses_path_specific_icon(&extension, path, remote_drives) {
             let key = (path.to_path_buf(), large);
             if let Some(cached) = self.path_icons.get(&key) {
                 return cached.clone();
@@ -71,10 +72,11 @@ impl FileIconCache {
             {
                 let tx = tx.clone();
                 let worker_path = path.to_path_buf();
+                let remote_drives = remote_drives.clone();
                 let ctx = ctx.clone();
                 self.pending.insert(key);
                 thread::spawn(move || {
-                    let data = load_path_icon(&worker_path, large);
+                    let data = load_path_icon(&worker_path, large, &remote_drives);
                     let _ = tx.send(PathIconMessage {
                         path: worker_path,
                         large,
@@ -131,10 +133,11 @@ fn is_path_specific(extension: &str) -> bool {
     matches!(extension, "exe" | "ico" | "lnk")
 }
 
-/// Los iconos por ruta solo se usan en discos locales; en UNC se resuelve la
-/// extensión con `SHGFI_USEFILEATTRIBUTES` para no tocar la red.
-fn uses_path_specific_icon(extension: &str, path: &Path) -> bool {
-    is_path_specific(extension) && !crate::network::is_unc_path(path)
+/// Los iconos por ruta solo se usan en discos locales; en UNC o unidades
+/// mapeadas se resuelve la extensión con `SHGFI_USEFILEATTRIBUTES` para no
+/// tocar la red.
+fn uses_path_specific_icon(extension: &str, path: &Path, remote_drives: &HashSet<char>) -> bool {
+    is_path_specific(extension) && !crate::network::is_network_path(path, remote_drives)
 }
 
 fn load_extension_icon(extension: &str, large: bool) -> Option<IconData> {
@@ -146,8 +149,9 @@ fn load_extension_icon(extension: &str, large: bool) -> Option<IconData> {
     load_icon(&file_name, true, large)
 }
 
-fn load_path_icon(path: &Path, large: bool) -> Option<IconData> {
-    if crate::network::is_unc_path(path) {
+fn load_path_icon(path: &Path, large: bool, remote_drives: &HashSet<char>) -> Option<IconData> {
+    if crate::network::is_network_path(path, remote_drives) || crate::network::is_remote_drive(path)
+    {
         let extension = path
             .extension()
             .map(|extension| extension.to_string_lossy().to_lowercase())
@@ -389,21 +393,33 @@ mod tests {
 
     #[test]
     fn unc_paths_never_use_path_specific_icons() {
+        let no_remote = HashSet::new();
+        let remote: HashSet<char> = ['Y', 'Z'].into_iter().collect();
+
         assert!(!uses_path_specific_icon(
             "exe",
-            Path::new(r"\\servidor\recurso\programa.exe")
+            Path::new(r"\\servidor\recurso\programa.exe"),
+            &no_remote
         ));
         assert!(!uses_path_specific_icon(
             "ico",
-            Path::new(r"\\servidor\recurso\icono.ico")
+            Path::new(r"\\servidor\recurso\icono.ico"),
+            &no_remote
         ));
         assert!(!uses_path_specific_icon(
             "lnk",
-            Path::new(r"\\servidor\recurso\acceso.lnk")
+            Path::new(r"\\servidor\recurso\acceso.lnk"),
+            &no_remote
+        ));
+        assert!(!uses_path_specific_icon(
+            "exe",
+            Path::new(r"Y:\programa.exe"),
+            &remote
         ));
         assert!(uses_path_specific_icon(
             "exe",
-            Path::new(r"C:\Windows\notepad.exe")
+            Path::new(r"C:\Windows\notepad.exe"),
+            &remote
         ));
     }
 

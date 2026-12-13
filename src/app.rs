@@ -34,6 +34,7 @@ use crate::ui::sidebar::{QuickLink, default_quick_links, favorites_from_config};
 use crate::ui::theme::{apply_theme, chrome_bg, content_bg, detect_system_dark, effective_dark};
 use crate::ui::toolbar::ToolbarAction;
 use crate::ui::views::{DragPayload, pinned_key};
+use crate::undo::{self, UndoAction};
 use crate::util::{
     count_elements, count_selected, format_modified, format_size, path_is_within, same_path,
     user_home,
@@ -57,6 +58,7 @@ pub struct HexplorerApp {
     pub(crate) fs_tx: Sender<FsMessage>,
     pub(crate) fs_rx: Receiver<FsMessage>,
     pub(crate) drives: Vec<DriveInfo>,
+    pub(crate) remote_drives: HashSet<char>,
     pub(crate) drives_loading: bool,
     pub(crate) file_watcher: Option<FileWatcher>,
     pub(crate) native_paste_down: bool,
@@ -100,6 +102,8 @@ pub struct HexplorerApp {
     pub(crate) transfer_active: Vec<OperationState>,
     pub(crate) transfer_queue: VecDeque<QueuedTransfer>,
     pub(crate) transfer_panel_minimized: bool,
+    pub(crate) undo_stack: VecDeque<UndoAction>,
+    pub(crate) undo_in_progress: bool,
     pub(crate) transfer_registry: Arc<Mutex<Vec<Arc<TransferTelemetry>>>>,
     pub(crate) taskbar_monitor_running: Arc<AtomicBool>,
     pub(crate) transfers_in_flight: Arc<AtomicUsize>,
@@ -147,6 +151,7 @@ impl HexplorerApp {
             fs_tx,
             fs_rx,
             drives: Vec::new(),
+            remote_drives: HashSet::new(),
             drives_loading: false,
             file_watcher,
             native_paste_down: false,
@@ -190,6 +195,8 @@ impl HexplorerApp {
             transfer_active: Vec::new(),
             transfer_queue: VecDeque::new(),
             transfer_panel_minimized: false,
+            undo_stack: VecDeque::new(),
+            undo_in_progress: false,
             transfer_registry: Arc::new(Mutex::new(Vec::new())),
             taskbar_monitor_running: Arc::new(AtomicBool::new(false)),
             transfers_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -664,6 +671,18 @@ impl HexplorerApp {
                 FsMessage::DrivesLoaded { drives } => {
                     self.drives = drives;
                     self.drives_loading = false;
+                    self.remote_drives = self
+                        .drives
+                        .iter()
+                        .filter(|drive| drive.remote)
+                        .filter_map(|drive| network::drive_letter(&drive.path))
+                        .collect();
+                    self.thumbnails
+                        .set_network_drives(self.remote_drives.clone());
+                    if let Some(watcher) = &mut self.file_watcher {
+                        watcher.set_network_drives(self.remote_drives.clone());
+                    }
+                    self.sync_file_watcher();
                 }
                 FsMessage::OpenFinished { error } => {
                     if let Some(error) = error {
@@ -680,6 +699,9 @@ impl HexplorerApp {
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string());
                         self.set_notice(format!("Archivo «{name}» creado."), false);
+                        self.record_undo(Some(UndoAction::Create {
+                            created: vec![path.clone()],
+                        }));
                         if let Some(parent) = path.parent() {
                             self.refresh_tabs_for_dirs(&[parent.to_path_buf()]);
                         }
@@ -786,6 +808,7 @@ impl HexplorerApp {
 
                         if !self.background_close {
                             self.refresh_tabs_for_dirs(&outcome.refresh_dirs);
+                            self.record_undo(outcome.undo.clone());
                             self.show_operation_outcome(&outcome);
                         }
                         if self.close_when_operation_ends
@@ -836,7 +859,17 @@ impl HexplorerApp {
                     }
 
                     self.refresh_tabs_for_dirs(&outcome.refresh_dirs);
+                    self.record_undo(outcome.undo.clone());
                     self.show_operation_outcome(&outcome);
+                }
+                FsMessage::UndoFinished { outcome } => {
+                    self.undo_in_progress = false;
+                    self.refresh_tabs_for_dirs(&outcome.refresh_dirs);
+                    if let Some(error) = outcome.error {
+                        self.set_error(error);
+                    } else {
+                        self.set_notice(outcome.summary, false);
+                    }
                 }
                 FsMessage::Notice { text, is_error } => {
                     self.notice = Some(Notice { text, is_error });
@@ -944,6 +977,35 @@ impl HexplorerApp {
 
     pub(crate) fn set_error(&mut self, text: impl Into<String>) {
         self.set_notice(text, true);
+    }
+
+    fn record_undo(&mut self, undo: Option<UndoAction>) {
+        const UNDO_LIMIT: usize = 30;
+        let Some(action) = undo else {
+            return;
+        };
+        if self.undo_stack.len() >= UNDO_LIMIT {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(action);
+    }
+
+    pub(crate) fn undo_last(&mut self) {
+        if self.undo_in_progress {
+            self.set_notice(
+                "Espera a que termine de deshacerse la última acción.",
+                false,
+            );
+            return;
+        }
+        let Some(action) = self.undo_stack.pop_back() else {
+            self.set_notice("No hay acciones que deshacer.", false);
+            return;
+        };
+
+        self.undo_in_progress = true;
+        self.set_notice("Deshaciendo…", false);
+        undo::spawn_undo(self.ctx.clone(), self.fs_tx.clone(), action);
     }
 
     pub(crate) fn show_operation_outcome(&mut self, outcome: &OperationOutcome) {
@@ -1872,6 +1934,12 @@ impl HexplorerApp {
         let popup_open = egui::Popup::is_any_open(&ctx);
 
         if !text_focus && !popup_open {
+            let undo = ctx.input(|input| !input.modifiers.shift)
+                && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Z));
+            if undo {
+                self.undo_last();
+            }
+
             let switch_pane_tab =
                 ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab));
             if switch_pane_tab && self.split_view {

@@ -50,6 +50,8 @@ pub struct ThumbnailCache {
     lru: VecDeque<PathBuf>,
     pending: HashSet<PathBuf>,
     file_icons: FileIconCache,
+    remote_drives: HashSet<char>,
+    network_drives_known: bool,
 }
 
 impl Default for ThumbnailCache {
@@ -68,7 +70,15 @@ impl ThumbnailCache {
             lru: VecDeque::new(),
             pending: HashSet::new(),
             file_icons: FileIconCache::new(),
+            remote_drives: HashSet::new(),
+            network_drives_known: false,
         }
+    }
+
+    /// Actualiza las letras de unidad remotas conocidas.
+    pub fn set_network_drives(&mut self, remote_drives: HashSet<char>) {
+        self.remote_drives = remote_drives;
+        self.network_drives_known = true;
     }
 
     /// Pide una miniatura si aún no está en caché y hay hueco para más trabajo.
@@ -76,11 +86,12 @@ impl ThumbnailCache {
         if self.entries.contains_key(path) || self.pending.contains(path) {
             return;
         }
-        let max_in_flight = if network::is_unc_path(path) {
-            MAX_IN_FLIGHT_UNC
-        } else {
-            MAX_IN_FLIGHT
-        };
+        let max_in_flight =
+            if !self.network_drives_known || network::is_network_path(path, &self.remote_drives) {
+                MAX_IN_FLIGHT_UNC
+            } else {
+                MAX_IN_FLIGHT
+            };
         if self.pending.len() >= max_in_flight {
             return;
         }
@@ -89,9 +100,11 @@ impl ThumbnailCache {
         let worker_path = path.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let network =
+            !self.network_drives_known || network::is_network_path(&path, &self.remote_drives);
         self.pending.insert(path);
         thread::spawn(move || {
-            let result = load_thumbnail(&worker_path);
+            let result = load_thumbnail(&worker_path, network);
             let _ = tx.send(ThumbnailMessage::Loaded {
                 path: worker_path,
                 result,
@@ -136,7 +149,8 @@ impl ThumbnailCache {
         path: &Path,
         large: bool,
     ) -> Option<TextureHandle> {
-        self.file_icons.texture(ctx, path, large)
+        self.file_icons
+            .texture(ctx, path, large, &self.remote_drives)
     }
 
     /// Devuelve la textura marcándola como la más reciente de la LRU.
@@ -180,10 +194,11 @@ pub fn is_thumbnailable(name: &str) -> bool {
     )
 }
 
-fn load_thumbnail(path: &Path) -> Result<ThumbnailData, String> {
+fn load_thumbnail(path: &Path, network: bool) -> Result<ThumbnailData, String> {
     let metadata =
         fs::metadata(path).map_err(|err| format!("No se pudo leer «{}»: {err}", path.display()))?;
-    let max_bytes = if network::is_unc_path(path) {
+    let network = network || network::is_unc_path(path) || network::is_remote_drive(path);
+    let max_bytes = if network {
         MAX_FILE_BYTES_UNC
     } else {
         MAX_FILE_BYTES

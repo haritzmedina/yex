@@ -14,6 +14,7 @@ mod state;
 mod taskbar;
 mod thumbnails;
 mod ui;
+mod undo;
 mod util;
 mod watcher;
 
