@@ -3,6 +3,8 @@
 //! `SHGetFileInfoW` con `SHGFI_USEFILEATTRIBUTES` resuelve el icono asociado a
 //! una extensión sin tocar el disco. Los iconos de `.exe`, `.ico` y `.lnk`
 //! dependen del archivo concreto, así que se cargan en un hilo de trabajo.
+//! En rutas de red (UNC) nunca se consulta el archivo real: se usa siempre el
+//! icono genérico de la extensión.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -58,7 +60,7 @@ impl FileIconCache {
             .map(|extension| extension.to_string_lossy().to_lowercase())
             .unwrap_or_default();
 
-        if is_path_specific(&extension) {
+        if uses_path_specific_icon(&extension, path) {
             let key = (path.to_path_buf(), large);
             if let Some(cached) = self.path_icons.get(&key) {
                 return cached.clone();
@@ -129,6 +131,12 @@ fn is_path_specific(extension: &str) -> bool {
     matches!(extension, "exe" | "ico" | "lnk")
 }
 
+/// Los iconos por ruta solo se usan en discos locales; en UNC se resuelve la
+/// extensión con `SHGFI_USEFILEATTRIBUTES` para no tocar la red.
+fn uses_path_specific_icon(extension: &str, path: &Path) -> bool {
+    is_path_specific(extension) && !crate::network::is_unc_path(path)
+}
+
 fn load_extension_icon(extension: &str, large: bool) -> Option<IconData> {
     let file_name = if extension.is_empty() {
         "archivo".to_owned()
@@ -139,6 +147,14 @@ fn load_extension_icon(extension: &str, large: bool) -> Option<IconData> {
 }
 
 fn load_path_icon(path: &Path, large: bool) -> Option<IconData> {
+    if crate::network::is_unc_path(path) {
+        let extension = path
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        return load_extension_icon(&extension, large);
+    }
+
     let path = path.to_string_lossy();
     load_icon(&path, false, large)
 }
@@ -369,6 +385,26 @@ mod tests {
         assert!(is_path_specific("ico"));
         assert!(is_path_specific("lnk"));
         assert!(!is_path_specific("txt"));
+    }
+
+    #[test]
+    fn unc_paths_never_use_path_specific_icons() {
+        assert!(!uses_path_specific_icon(
+            "exe",
+            Path::new(r"\\servidor\recurso\programa.exe")
+        ));
+        assert!(!uses_path_specific_icon(
+            "ico",
+            Path::new(r"\\servidor\recurso\icono.ico")
+        ));
+        assert!(!uses_path_specific_icon(
+            "lnk",
+            Path::new(r"\\servidor\recurso\acceso.lnk")
+        ));
+        assert!(uses_path_specific_icon(
+            "exe",
+            Path::new(r"C:\Windows\notepad.exe")
+        ));
     }
 
     #[cfg(windows)]

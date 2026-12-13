@@ -126,7 +126,6 @@ impl HexplorerApp {
         let (preview_tx, preview_rx) = mpsc::channel();
         let (integration_tx, integration_rx) = mpsc::channel();
         let favorites = favorites_from_config(&config);
-        let available_integrations = AvailableIntegrations::from_config(&config.integrations);
         let hwnd = cc
             .window_handle()
             .ok()
@@ -179,7 +178,7 @@ impl HexplorerApp {
             integration_rx,
             detecting_integrations: false,
             detecting_integrations_manual: false,
-            available_integrations,
+            available_integrations: AvailableIntegrations::default(),
             defender_scanning: false,
             defender_result: None,
             smb_login: None,
@@ -207,6 +206,7 @@ impl HexplorerApp {
             tab.pending_select = Some(select);
         }
         app.request_drives();
+        app.refresh_available_integrations();
         app.start_integration_detection(false);
         app
     }
@@ -856,6 +856,9 @@ impl HexplorerApp {
                     }
                     self.refresh_available_integrations();
                 }
+                IntegrationMessage::Available { available } => {
+                    self.available_integrations = available;
+                }
                 IntegrationMessage::Notice { text, is_error } => {
                     self.set_notice(text, is_error);
                 }
@@ -912,7 +915,11 @@ impl HexplorerApp {
     }
 
     pub(crate) fn refresh_available_integrations(&mut self) {
-        self.available_integrations = AvailableIntegrations::from_config(&self.config.integrations);
+        integrations::spawn_refresh_available(
+            self.ctx.clone(),
+            self.integration_tx.clone(),
+            self.config.integrations.clone(),
+        );
     }
 
     pub(crate) fn run_integration_action(&mut self, action: IntegrationAction) {
@@ -1743,7 +1750,7 @@ impl HexplorerApp {
         copy: bool,
         from_native_move: bool,
     ) {
-        if paths.is_empty() || !target_dir.is_dir() {
+        if paths.is_empty() {
             return;
         }
 

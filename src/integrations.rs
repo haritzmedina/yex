@@ -35,6 +35,9 @@ pub enum IntegrationMessage {
     Detected {
         detected: DetectedIntegrations,
     },
+    Available {
+        available: AvailableIntegrations,
+    },
     Notice {
         text: String,
         is_error: bool,
@@ -178,6 +181,19 @@ pub fn spawn_detect_integrations(ctx: egui::Context, tx: Sender<IntegrationMessa
     thread::spawn(move || {
         let detected = detect_integrations();
         let _ = tx.send(IntegrationMessage::Detected { detected });
+        ctx.request_repaint();
+    });
+}
+
+/// Resuelve en segundo plano qué integraciones configuradas existen realmente.
+pub fn spawn_refresh_available(
+    ctx: egui::Context,
+    tx: Sender<IntegrationMessage>,
+    config: IntegrationsConfig,
+) {
+    thread::spawn(move || {
+        let available = AvailableIntegrations::from_config(&config);
+        let _ = tx.send(IntegrationMessage::Available { available });
         ctx.request_repaint();
     });
 }
