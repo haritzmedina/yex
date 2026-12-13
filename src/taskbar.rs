@@ -193,8 +193,8 @@ impl TaskbarProgress {
 
 pub(crate) fn notify_native(hwnd: isize, title: &str, body: &str, error: bool) {
     use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_MODIFY, NOTIFYICONDATAW,
-        NOTIFYICONDATAW_0, Shell_NotifyIconW,
+        NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
 
@@ -215,6 +215,13 @@ pub(crate) fn notify_native(hwnd: isize, title: &str, body: &str, error: bool) {
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
     if added == 0 {
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
+
+    // El icono solo existe para mostrar la notificación. Se retira tras un
+    // breve margen para no dejar una entrada huérfana en la bandeja.
+    std::thread::sleep(std::time::Duration::from_millis(750));
+    unsafe {
+        Shell_NotifyIconW(NIM_DELETE, &data);
     }
 }
 

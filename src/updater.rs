@@ -81,9 +81,14 @@ pub fn spawn_check(ctx: eframe::egui::Context, tx: Sender<UpdateMessage>, silent
 
 /// Descarga y aplica la actualización. Si termina bien, relanza el proceso y
 /// cierra la instancia actual.
-pub fn spawn_download(ctx: eframe::egui::Context, tx: Sender<UpdateMessage>, url: String) {
+pub fn spawn_download(
+    ctx: eframe::egui::Context,
+    tx: Sender<UpdateMessage>,
+    url: String,
+    expected_size: u64,
+) {
     thread::spawn(move || {
-        if let Err(error) = download_and_apply_update(&url) {
+        if let Err(error) = download_and_apply_update(&url, expected_size) {
             let _ = tx.send(UpdateMessage::DownloadFailed(error));
             ctx.request_repaint();
         }
@@ -140,7 +145,7 @@ fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
     }))
 }
 
-fn download_and_apply_update(download_url: &str) -> Result<(), String> {
+fn download_and_apply_update(download_url: &str, expected_size: u64) -> Result<(), String> {
     let prefix = format!("https://github.com/{GITHUB_REPO}/releases/download/");
     if !download_url.starts_with(&prefix) {
         return Err("La URL de descarga no pertenece a las releases del repositorio.".to_owned());
@@ -162,6 +167,13 @@ fn download_and_apply_update(download_url: &str) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("La actualización descargada está vacía.".to_owned());
     }
+    if expected_size > 0 && bytes.len() as u64 != expected_size {
+        return Err(format!(
+            "El tamaño descargado ({} bytes) no coincide con el de la release ({} bytes).",
+            bytes.len(),
+            expected_size
+        ));
+    }
     if bytes.len() < 2 || &bytes[..2] != b"MZ" {
         return Err("El archivo descargado no es un ejecutable PE válido.".to_owned());
     }
@@ -171,8 +183,10 @@ fn download_and_apply_update(download_url: &str) -> Result<(), String> {
     fs::write(&temp_path, &bytes)
         .map_err(|err| format!("No se pudo guardar la actualización: {err}"))?;
 
-    self_replace::self_replace(&temp_path)
-        .map_err(|err| format!("No se pudo reemplazar el ejecutable: {err}"))?;
+    if let Err(error) = self_replace::self_replace(&temp_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("No se pudo reemplazar el ejecutable: {error}"));
+    }
     let _ = fs::remove_file(&temp_path);
 
     let exe = std::env::current_exe()

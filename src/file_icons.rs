@@ -270,9 +270,17 @@ unsafe fn icon_to_rgba(
 
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS,
-        GetDIBits, GetObjectW, HGDIOBJ,
+        GetDIBits, GetObjectW, HGDIOBJ, RGBQUAD,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+
+    /// `BITMAPINFO` solo reserva un `RGBQUAD`, pero `GetDIBits` con 1 bpp
+    /// necesita espacio para las dos entradas de la paleta.
+    #[repr(C)]
+    struct BitmapInfo1Bpp {
+        header: BITMAPINFOHEADER,
+        colors: [RGBQUAD; 2],
+    }
 
     let mut info: ICONINFO = unsafe { std::mem::zeroed() };
     if unsafe { GetIconInfo(icon, &mut info) } == 0 {
@@ -333,9 +341,12 @@ unsafe fn icon_to_rgba(
     let all_alpha_zero = pixels.chunks_exact(4).all(|pixel| pixel[3] == 0);
     if all_alpha_zero {
         let mask_stride = (width as usize).div_ceil(32) * 4;
-        let mut mask_info = bitmap_info;
-        mask_info.bmiHeader.biBitCount = 1;
-        mask_info.bmiHeader.biSizeImage = (mask_stride * height as usize) as u32;
+        let mut mask_info = BitmapInfo1Bpp {
+            header: bitmap_info.bmiHeader,
+            colors: [RGBQUAD::default(); 2],
+        };
+        mask_info.header.biBitCount = 1;
+        mask_info.header.biSizeImage = (mask_stride * height as usize) as u32;
         let mut mask_bits = vec![0u8; mask_stride * height as usize];
         let mask_lines = if mask.0.is_null() {
             0
@@ -347,7 +358,7 @@ unsafe fn icon_to_rgba(
                     0,
                     height,
                     mask_bits.as_mut_ptr() as *mut c_void,
-                    &mut mask_info,
+                    &mut mask_info as *mut BitmapInfo1Bpp as *mut BITMAPINFO,
                     DIB_RGB_COLORS,
                 )
             }

@@ -165,8 +165,8 @@ Repositorio: <https://github.com/haritzmedina/hexplorer>
 ### Interfaz y ajustes
 
 - Botón de ajustes `⚙` en la barra superior, con modal de **640×460** y pestañas
-  laterales: **Apariencia**, **Archivos y vistas**, **Integraciones** y
-  **Accesos rápidos**. Botón `✕` y `Esc` para cerrar.
+  laterales: **Apariencia**, **Archivos y vistas**, **Integraciones**,
+  **Accesos rápidos** y **Actualizaciones**. Botón `✕` y `Esc` para cerrar.
 - Tema **Sistema** (detectado con `dark-light`), **Claro** u **Oscuro** mediante
   botones segmentados.
 - Interruptores estilo Windows 11 para visibilidad de archivos ocultos y del
@@ -207,6 +207,7 @@ escritor dedicado. La UI solo recibe mensajes y repinta cuando llegan resultados
 | `F5` | Recargar |
 | `Ctrl+A` | Seleccionar todo |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copiar / cortar / pegar |
+| `Ctrl+Z` | Deshacer la última operación |
 | `F2` | Renombrar |
 | `Ctrl+Shift+N` | Nueva carpeta |
 | `Supr` | Enviar a la Papelera |
@@ -365,9 +366,9 @@ iscc .\installer\hexplorer.iss
 ```
 
 El instalador resultante queda en `dist\hexplorer-setup.exe`. No requiere
-permisos de administrador y el desinstalador elimina la carpeta de instalación,
-los accesos directos y las entradas del menú contextual, conservando la
-configuración.
+permisos de administrador y el desinstalador elimina únicamente los archivos que
+instaló, los accesos directos y las entradas del menú contextual; no vacía la
+carpeta si contiene archivos ajenos y conserva la configuración.
 
 > El atajo **Ctrl + Alt + H** forma parte del acceso directo del Menú Inicio. Si
 > otro programa ya usa esa combinación, Windows puede no registrarlo; en ese caso
@@ -389,11 +390,13 @@ configuración.
 - `src/ui/modals.rs`: Ajustes, diálogos y Propiedades.
 - `src/util.rs`: utilidades compartidas de rutas, volúmenes y formato.
 - `src/fs_ops.rs`: operaciones de sistema de archivos en segundo plano.
+- `src/undo.rs`: historial de deshacer y restauración en segundo plano.
 - `src/watcher.rs`: observador `notify` con debounce.
 - `src/native_clipboard.rs`: integración `CF_HDROP` con Windows.
 - `src/file_icons.rs`: iconos nativos de Windows con caché por extensión/ruta.
 - `src/network.rs`: rutas UNC, enumeración de recursos y autenticación SMB.
 - `src/shell.rs`: diálogo nativo de propiedades de Windows (`ShellExecuteExW`).
+- `src/updater.rs`: comprobación y aplicación de actualizaciones desde GitHub.
 - `build.rs`: icono y metadatos del ejecutable con `winresource`.
 - `.cargo/config.toml`: enlace estático del runtime de C en Windows.
 - `assets/icon.ico`: icono de la aplicación y del instalador.

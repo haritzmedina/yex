@@ -1005,9 +1005,9 @@ impl HexplorerApp {
         updater::spawn_check(self.ctx.clone(), self.update_tx.clone(), silent);
     }
 
-    pub(crate) fn start_update_download(&mut self, url: String) {
+    pub(crate) fn start_update_download(&mut self, url: String, expected_size: u64) {
         self.update_status = UpdateStatus::Downloading;
-        updater::spawn_download(self.ctx.clone(), self.update_tx.clone(), url);
+        updater::spawn_download(self.ctx.clone(), self.update_tx.clone(), url, expected_size);
     }
 
     pub(crate) fn poll_update_messages(&mut self) {

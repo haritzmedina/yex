@@ -57,9 +57,6 @@ Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInHexplorer
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,hexplorer}"; Flags: nowait postinstall skipifsilent
 
-[UninstallDelete]
-Type: filesandordirs; Name: "{app}"
-
 [Code]
 procedure SetShortcutHotkey(const ShortcutPath: String);
 var
