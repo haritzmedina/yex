@@ -3,14 +3,22 @@
 Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 `eframe`/`egui`.
 
-## Estado actual: Fase 6C completada
+## Estado actual: Fase 8 completada
 
 ### Navegación
 
 - Historial por pestaña (Atrás / Adelante / Subir / Recargar).
+- Barra de dirección con *breadcrumbs* clicables; `Ctrl+L` / `Alt+D` la convierte
+  en un campo editable con la ruta completa seleccionada automáticamente.
+- `Ctrl+F` enfoca el filtro o la búsqueda y selecciona su contenido.
 - Barra de ruta editable con soporte de variables de entorno (`%USERPROFILE%`).
+- *Type-ahead*: escribe una letra o prefijo para seleccionar el primer elemento
+  correspondiente; repetir la misma letra salta al siguiente.
 - Filtro rápido y búsqueda recursiva en subcarpetas, con comodines `*` y `?`
   (sin distinguir mayúsculas y minúsculas).
+- `Ctrl+N` abre una nueva ventana; arrastrar una pestaña fuera de la barra también
+  la abre en otra ventana. Menú contextual de pestaña para duplicar, cerrar otras
+  o cerrar la actual.
 - Vista de **doble panel** independiente con `F3`; `F6` cambia el panel activo.
 - Cada panel puede mostrar una pestaña distinta y navegar por su cuenta.
 - Los paneles visibles se vigilan con `notify` (debounce de 300 ms) y se
@@ -48,6 +56,12 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 - Copia de rutas como texto con `arboard`.
 - Menú contextual con Abrir, Copiar, Cortar, Pegar, Renombrar, Copiar ruta,
   integraciones de Windows, Propiedades y Eliminar.
+- Menú contextual en el hueco vacío del visor: **Nuevo** (carpeta o archivo con
+  Notepad++), Pegar, Terminal, Abrir en VS Code y Propiedades.
+- Menús contextuales en accesos rápidos, fijados y unidades, con espacio libre y
+  total de cada unidad y propiedades de disco con barra de uso.
+- Botón **Propiedades de Windows…** en el diálogo de Propiedades, que abre el
+  diálogo nativo del Explorador para archivos, carpetas y unidades.
 - Barra inferior con progreso, número de elementos procesados y avisos de error.
 
 ### Integraciones de Windows
@@ -142,7 +156,11 @@ dedicado. La UI solo recibe mensajes y repinta cuando llegan resultados.
 | `Ctrl+L` / `Alt+D` | Enfocar la barra de ruta |
 | `Alt+Enter` | Propiedades del elemento seleccionado |
 | `Ctrl+T` / `Ctrl+W` | Nueva pestaña / cerrar pestaña |
+| `Ctrl+N` | Abrir una ventana nueva |
 | `Ctrl+Tab` | Cambiar de pestaña |
+| `Ctrl+F` | Enfocar y seleccionar el filtro o búsqueda |
+| Escribir letras/números | Salto rápido al primer elemento que empieza por el prefijo |
+| `Ctrl+Alt+H` | Abrir hexplorer globalmente (con el acceso directo instalado) |
 
 ## Ejecutar
 
@@ -162,6 +180,76 @@ cargo build --release
 
 El ejecutable final queda en `target\release\hexplorer.exe`.
 
+`build.rs` incrusta el icono y los metadatos con `winresource`; para compilar
+necesitas el compilador de recursos `rc.exe` del Windows SDK (incluido con
+Visual Studio Build Tools).
+
+## Distribución e instalación
+
+`cargo build --release` genera un único `hexplorer.exe` autocontenido. El archivo
+`.cargo/config.toml` enlaza el runtime de C de forma estática
+(`target-feature=+crt-static`), así que el equipo destino no necesita Rust ni el
+Visual C++ Redistributable. `build.rs` incrusta el icono de `assets/icon.ico` y
+los metadatos del ejecutable (nombre, versión y descripción).
+
+La configuración se guarda siempre en `%APPDATA%\hexplorer\config.toml`, nunca en
+el directorio de trabajo.
+
+### Instalador rápido con PowerShell (sin administrador)
+
+Copia `hexplorer.exe` junto a `installer\install.ps1` o ejecuta el script desde el
+repositorio después de compilar:
+
+```powershell
+cargo build --release
+powershell -ExecutionPolicy Bypass -File .\installer\install.ps1
+```
+
+También acepta un acceso directo opcional en el Escritorio y modo silencioso:
+
+```powershell
+.\installer\install.ps1 -Desktop
+.\installer\install.ps1 -Quiet
+```
+
+El script copia el ejecutable a `%LOCALAPPDATA%\Programs\hexplorer\hexplorer.exe`
+y crea `%APPDATA%\Microsoft\Windows\Start Menu\Programs\hexplorer.lnk` con el
+atajo global **Ctrl + Alt + H**. Windows registra ese atajo desde el acceso
+directo del Menú Inicio, sin dejar ningún proceso en segundo plano.
+
+Para desinstalar:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\installer\uninstall.ps1
+```
+
+Cierra `hexplorer.exe`, elimina los accesos directos y la carpeta de instalación.
+La configuración de `%APPDATA%\hexplorer` se conserva por si vuelves a instalarlo.
+
+### Instalador con Inno Setup
+
+El script `installer\hexplorer.iss` instala por usuario en
+`{localappdata}\Programs\hexplorer` (`PrivilegesRequired=lowest`), empaqueta
+`target\release\hexplorer.exe`, crea los accesos del Menú Inicio y Escritorio
+opcional y asigna `Ctrl + Alt + H` mediante `IShellLink`/`WScript.Shell` en
+`[Code]`.
+
+1. Instala [Inno Setup 6](https://jrsoftware.org/isinfo.php).
+2. Compila `cargo build --release`.
+3. Abre `installer\hexplorer.iss` con Inno Setup y pulsa **Compile**, o ejecuta:
+
+```powershell
+iscc .\installer\hexplorer.iss
+```
+
+El instalador resultante queda en `dist\hexplorer-setup.exe`. No requiere
+permisos de administrador y el desinstalador elimina la carpeta de instalación y
+los accesos directos, conservando la configuración.
+
+> El atajo **Ctrl + Alt + H** forma parte del acceso directo del Menú Inicio. Si
+> otro programa ya usa esa combinación, Windows puede no registrarlo; en ese caso
+> cambia el atajo en las propiedades del acceso directo.
+
 ## Estructura
 
 - `src/main.rs`: entrada y opciones de ventana.
@@ -178,6 +266,11 @@ El ejecutable final queda en `target\release\hexplorer.exe`.
 - `src/fs_ops.rs`: operaciones de sistema de archivos en segundo plano.
 - `src/watcher.rs`: observador `notify` con debounce.
 - `src/native_clipboard.rs`: integración `CF_HDROP` con Windows.
+- `src/shell.rs`: diálogo nativo de propiedades de Windows (`ShellExecuteExW`).
+- `build.rs`: icono y metadatos del ejecutable con `winresource`.
+- `.cargo/config.toml`: enlace estático del runtime de C en Windows.
+- `assets/icon.ico`: icono de la aplicación y del instalador.
+- `installer/`: `install.ps1`, `uninstall.ps1` y `hexplorer.iss` para Inno Setup.
 - `src/search.rs`: búsqueda recursiva cancelable con `ignore`.
 - `src/preview.rs`: previsualizaciones asíncronas de texto e imágenes.
 - `src/thumbnails.rs`: miniaturas asíncronas con caché LRU acotada.

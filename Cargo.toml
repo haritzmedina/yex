@@ -31,6 +31,9 @@ notify-debouncer-mini = "0.8"
 clipboard-win = { version = "5.5", features = ["std"] }
 windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell"] }
 
+[build-dependencies]
+winresource = "0.1"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -1,6 +1,7 @@
 /target
-config.toml
-config.toml.tmp
+/dist
+/config.toml
+/config.toml.tmp
 .env
 .env.*
 /.idea

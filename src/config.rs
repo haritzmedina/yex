@@ -216,10 +216,13 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
 }
 
 pub fn config_path() -> PathBuf {
-    let base = env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let base = dirs::config_dir()
+        .or_else(|| env::var_os("APPDATA").map(PathBuf::from))
+        .or_else(|| {
+            env::var_os("USERPROFILE")
+                .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
+        })
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
 
     base.join("hexplorer").join("config.toml")
 }
@@ -228,6 +231,13 @@ pub fn config_path() -> PathBuf {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn config_path_is_absolute_and_outside_the_working_directory() {
+        let path = config_path();
+        assert!(path.is_absolute());
+        assert!(path.ends_with(Path::new("hexplorer").join("config.toml")));
+    }
 
     #[test]
     fn atomic_write_replaces_the_target_and_removes_the_temp_file() {
