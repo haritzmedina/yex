@@ -2181,7 +2181,7 @@ fn read_directory(
 
     let read_dir = fs::read_dir(path).map_err(|err| directory_error(path, &err))?;
 
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(64);
 
     for entry in read_dir.flatten() {
         let entry_path = entry.path();
@@ -2290,14 +2290,7 @@ fn share_visible(name: &str, visibility: VisibilityOptions) -> bool {
 }
 
 /// Comprueba los atributos de Windows para decidir si una entrada debe mostrarse.
-pub fn path_visible(path: &Path, visibility: VisibilityOptions) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata_visible(&metadata, visibility),
-        Err(_) => true,
-    }
-}
-
-fn metadata_visible(metadata: &fs::Metadata, visibility: VisibilityOptions) -> bool {
+pub(crate) fn metadata_visible(metadata: &fs::Metadata, visibility: VisibilityOptions) -> bool {
     #[cfg(windows)]
     {
         let attributes = metadata.file_attributes();
@@ -2326,23 +2319,22 @@ fn metadata_attributes(metadata: &fs::Metadata) -> u32 {
 
 /// Construye los datos de una entrada a partir de su ruta. Se usa en segundo
 /// plano para los resultados de búsqueda.
-pub fn make_entry_info(path: PathBuf) -> io::Result<EntryInfo> {
-    let metadata = fs::metadata(&path)?;
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    Ok(EntryInfo {
+pub(crate) fn entry_info_from_metadata(
+    path: PathBuf,
+    name: String,
+    metadata: &fs::Metadata,
+) -> EntryInfo {
+    let is_dir = metadata.is_dir();
+    EntryInfo {
         name_lower: name.to_lowercase(),
         name,
         path,
-        is_dir: metadata.is_dir(),
-        size: if metadata.is_dir() { 0 } else { metadata.len() },
+        is_dir,
+        size: if is_dir { 0 } else { metadata.len() },
         created: metadata.created().ok(),
         modified: metadata.modified().ok(),
         relative_location: None,
-    })
+    }
 }
 
 fn format_error(action: &str, path: &Path, err: &io::Error) -> String {

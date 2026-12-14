@@ -679,6 +679,8 @@ impl Tab {
         };
         let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
 
+        let collect_marquee_rects =
+            self.marquee.is_some() || ui.input(|input| input.pointer.primary_down());
         let mut table = TableBuilder::new(ui)
             .id_salt((
                 "yex_table",
@@ -878,11 +880,13 @@ impl Tab {
                                 });
                             } else {
                                 let response = ui.add(
-                                    egui::Label::new(display_name.clone())
+                                    egui::Label::new(display_name.as_str())
                                         .truncate()
                                         .selectable(false),
                                 );
-                                response.on_hover_text(entry.path.display().to_string());
+                                response.on_hover_ui(|ui| {
+                                    ui.label(entry.path.display().to_string());
+                                });
                             }
                         });
                     });
@@ -934,7 +938,9 @@ impl Tab {
                     }
 
                     let response = row.response();
-                    item_rects.push((entry.path.clone(), response.rect));
+                    if collect_marquee_rects {
+                        item_rects.push((entry.path.clone(), response.rect));
+                    }
                     if response.double_clicked() {
                         row_click = Some((visible_position, true, modifiers));
                     } else if response.clicked() {

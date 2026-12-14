@@ -2,15 +2,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use globset::{GlobBuilder, GlobMatcher};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 
 use crate::fs_ops::{self, EntryInfo, VisibilityOptions};
 
@@ -131,7 +131,7 @@ fn run_search_inner(
     visibility: VisibilityOptions,
     max_results: usize,
     cancel: &AtomicBool,
-    mut on_progress: impl FnMut(usize),
+    on_progress: impl FnMut(usize) + Send,
 ) -> Option<Result<SearchOutcome, String>> {
     let query = query.trim();
     if query.is_empty() {
@@ -153,72 +153,143 @@ fn run_search_inner(
 
     let query_lower = query.to_lowercase();
     let glob = glob_matcher(query);
-    let mut entries = Vec::new();
-    let mut errors = 0usize;
-    let mut truncated = false;
+
+    let threads = thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
 
     let mut builder = WalkBuilder::new(root);
-    builder.hidden(!visibility.show_hidden);
-    if !visibility.show_hidden || !visibility.show_system {
-        builder.filter_entry(move |entry| {
-            entry.depth() == 0 || fs_ops::path_visible(entry.path(), visibility)
-        });
+    builder
+        .standard_filters(false)
+        .hidden(false)
+        .threads(threads);
+
+    let collected = Mutex::new(Vec::<EntryInfo>::new());
+    let found_count = AtomicUsize::new(0);
+    let error_count = AtomicUsize::new(0);
+    let truncated = AtomicBool::new(false);
+    let progress_cb = Mutex::new(on_progress);
+    let check_visibility = !visibility.show_hidden || !visibility.show_system;
+
+    struct LocalBatch<'a> {
+        entries: Vec<EntryInfo>,
+        collected: &'a Mutex<Vec<EntryInfo>>,
     }
 
-    for result in builder.build() {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-
-        let entry = match result {
-            Ok(entry) => entry,
-            Err(_) => {
-                errors = errors.saturating_add(1);
-                continue;
-            }
-        };
-
-        let path = entry.path();
-        if path == root {
-            continue;
-        }
-        let Some(file_name) = path.file_name() else {
-            continue;
-        };
-
-        let name = file_name.to_string_lossy();
-        let matches = if let Some(glob) = &glob {
-            glob.is_match(name.as_ref())
-        } else {
-            name.to_lowercase().contains(&query_lower)
-        };
-        if !matches {
-            continue;
-        }
-
-        match fs_ops::make_entry_info(path.to_path_buf()) {
-            Ok(mut info) => {
-                info.relative_location = Some(relative_location(path, root));
-                entries.push(info);
-            }
-            Err(_) => {
-                errors = errors.saturating_add(1);
-                continue;
+    impl Drop for LocalBatch<'_> {
+        fn drop(&mut self) {
+            if !self.entries.is_empty()
+                && let Ok(mut guard) = self.collected.lock()
+            {
+                guard.append(&mut self.entries);
             }
         }
+    }
 
-        on_progress(entries.len());
+    builder.build_parallel().run(|| {
+        let mut local = LocalBatch {
+            entries: Vec::new(),
+            collected: &collected,
+        };
+        let query_lower = &query_lower;
+        let glob = &glob;
+        let found_count = &found_count;
+        let error_count = &error_count;
+        let truncated = &truncated;
+        let progress_cb = &progress_cb;
 
-        if entries.len() >= max_results {
-            truncated = true;
-            break;
-        }
+        Box::new(move |result| {
+            if cancel.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
+
+            let entry = match result {
+                Ok(entry) => entry,
+                Err(_) => {
+                    error_count.fetch_add(1, Ordering::Relaxed);
+                    return WalkState::Continue;
+                }
+            };
+
+            let depth = entry.depth();
+            if depth == 0 {
+                return WalkState::Continue;
+            }
+
+            let metadata = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(_) => {
+                    error_count.fetch_add(1, Ordering::Relaxed);
+                    return WalkState::Continue;
+                }
+            };
+
+            if check_visibility && !fs_ops::metadata_visible(&metadata, visibility) {
+                return if metadata.is_dir() {
+                    WalkState::Skip
+                } else {
+                    WalkState::Continue
+                };
+            }
+
+            let path = entry.path();
+            let Some(file_name) = path.file_name() else {
+                return WalkState::Continue;
+            };
+
+            let name = file_name.to_string_lossy();
+            let matches = if let Some(glob) = glob {
+                glob.is_match(name.as_ref())
+            } else {
+                name.to_lowercase().contains(query_lower)
+            };
+            if !matches {
+                return WalkState::Continue;
+            }
+
+            let prev = found_count.fetch_add(1, Ordering::Relaxed);
+            if prev >= max_results {
+                truncated.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+
+            let mut info =
+                fs_ops::entry_info_from_metadata(path.to_path_buf(), name.into_owned(), &metadata);
+            info.relative_location = Some(relative_location(path, root));
+            local.entries.push(info);
+
+            if local.entries.len() >= 32 {
+                if let Ok(mut guard) = local.collected.lock() {
+                    guard.append(&mut local.entries);
+                }
+                if let Ok(mut cb) = progress_cb.try_lock() {
+                    cb(prev + 1);
+                }
+            }
+
+            if prev + 1 >= max_results {
+                truncated.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+
+            WalkState::Continue
+        })
+    });
+
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let mut entries = collected.into_inner().unwrap_or_default();
+    if entries.len() > max_results {
+        entries.truncate(max_results);
+        truncated.store(true, Ordering::Relaxed);
     }
 
     Some(Ok(SearchOutcome {
         entries,
-        truncated,
-        errors,
+        truncated: truncated.load(Ordering::Relaxed),
+        errors: error_count.load(Ordering::Relaxed),
     }))
 }
 

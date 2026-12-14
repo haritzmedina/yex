@@ -1,6 +1,7 @@
 //! Modo headless para automatización: `yex ls`, `yex search` y `yex info`.
 
 use std::ffi::{OsStr, OsString};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -374,15 +375,21 @@ fn run_ls(args: LsArgs) -> Result<(), String> {
         let output = LsOutput::new(&args.path, &entries);
         print_json(&output)?;
     } else {
+        let stdout = io::stdout();
+        let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
         for entry in &entries {
             let kind = if entry.is_dir { "d" } else { "-" };
-            println!(
+            writeln!(
+                out,
                 "{kind} {:>10} {} {}",
                 format_size(entry.size),
                 format_listing_time(entry.modified),
                 entry.name
-            );
+            )
+            .map_err(|err| format!("No se pudo escribir la salida: {err}"))?;
         }
+        out.flush()
+            .map_err(|err| format!("No se pudo vaciar la salida: {err}"))?;
     }
     Ok(())
 }
@@ -399,9 +406,14 @@ fn run_search(args: SearchArgs) -> Result<(), String> {
         let output = SearchOutput::new(&args.root, &args.pattern, &outcome);
         print_json(&output)?;
     } else {
+        let stdout = io::stdout();
+        let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
         for entry in &outcome.entries {
-            println!("{}", entry.path.display());
+            writeln!(out, "{}", entry.path.display())
+                .map_err(|err| format!("No se pudo escribir la salida: {err}"))?;
         }
+        out.flush()
+            .map_err(|err| format!("No se pudo vaciar la salida: {err}"))?;
     }
     Ok(())
 }
@@ -448,9 +460,12 @@ fn run_info(args: InfoArgs) -> Result<(), String> {
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
-    let text =
-        serde_json::to_string_pretty(value).map_err(|err| format!("JSON no válido: {err}"))?;
-    println!("{text}");
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
+    serde_json::to_writer(&mut out, value).map_err(|err| format!("JSON no válido: {err}"))?;
+    out.write_all(b"\n")
+        .and_then(|()| out.flush())
+        .map_err(|err| format!("No se pudo escribir el JSON: {err}"))?;
     Ok(())
 }
 
@@ -470,20 +485,20 @@ fn print_help() {
 
 fn sort_entries(entries: &mut [EntryInfo], sort: SortKey) {
     match sort {
-        SortKey::Name => entries.sort_by(|left, right| {
+        SortKey::Name => entries.sort_unstable_by(|left, right| {
             right
                 .is_dir
                 .cmp(&left.is_dir)
                 .then_with(|| left.name_lower.cmp(&right.name_lower))
         }),
-        SortKey::Size => entries.sort_by(|left, right| {
+        SortKey::Size => entries.sort_unstable_by(|left, right| {
             right
                 .is_dir
                 .cmp(&left.is_dir)
                 .then_with(|| left.size.cmp(&right.size))
                 .then_with(|| left.name_lower.cmp(&right.name_lower))
         }),
-        SortKey::Date => entries.sort_by(|left, right| {
+        SortKey::Date => entries.sort_unstable_by(|left, right| {
             right
                 .modified
                 .cmp(&left.modified)
@@ -517,14 +532,14 @@ fn json_time(value: Option<SystemTime>) -> Option<String> {
 }
 
 #[derive(Serialize)]
-struct LsOutput {
+struct LsOutput<'a> {
     path: String,
     count: usize,
-    entries: Vec<JsonEntry>,
+    entries: Vec<JsonEntry<'a>>,
 }
 
-impl LsOutput {
-    fn new(path: &Path, entries: &[EntryInfo]) -> Self {
+impl<'a> LsOutput<'a> {
+    fn new(path: &Path, entries: &'a [EntryInfo]) -> Self {
         Self {
             path: path.display().to_string(),
             count: entries.len(),
@@ -534,20 +549,20 @@ impl LsOutput {
 }
 
 #[derive(Serialize)]
-struct SearchOutput {
+struct SearchOutput<'a> {
     root: String,
-    pattern: String,
+    pattern: &'a str,
     count: usize,
     truncated: bool,
     errors: usize,
-    entries: Vec<JsonEntry>,
+    entries: Vec<JsonEntry<'a>>,
 }
 
-impl SearchOutput {
-    fn new(root: &Path, pattern: &str, outcome: &SearchOutcome) -> Self {
+impl<'a> SearchOutput<'a> {
+    fn new(root: &Path, pattern: &'a str, outcome: &'a SearchOutcome) -> Self {
         Self {
             root: root.display().to_string(),
-            pattern: pattern.to_owned(),
+            pattern,
             count: outcome.entries.len(),
             truncated: outcome.truncated,
             errors: outcome.errors,
@@ -609,26 +624,26 @@ struct JsonDisk {
 }
 
 #[derive(Serialize)]
-struct JsonEntry {
-    name: String,
+struct JsonEntry<'a> {
+    name: &'a str,
     path: String,
     kind: &'static str,
     size: u64,
     modified: Option<String>,
     created: Option<String>,
-    relative_location: Option<String>,
+    relative_location: Option<&'a str>,
 }
 
-impl JsonEntry {
-    fn from_entry(entry: &EntryInfo) -> Self {
+impl<'a> JsonEntry<'a> {
+    fn from_entry(entry: &'a EntryInfo) -> Self {
         Self {
-            name: entry.name.clone(),
+            name: entry.name.as_str(),
             path: entry.path.display().to_string(),
             kind: if entry.is_dir { "directory" } else { "file" },
             size: entry.size,
             modified: json_time(entry.modified),
             created: json_time(entry.created),
-            relative_location: entry.relative_location.clone(),
+            relative_location: entry.relative_location.as_deref(),
         }
     }
 }
