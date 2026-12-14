@@ -116,6 +116,7 @@ pub struct YexApp {
     pub(crate) update_status: UpdateStatus,
     pub(crate) update_info: Option<UpdateInfo>,
     pub(crate) update_dialog_open: bool,
+    pub(crate) update_close_allowed: bool,
     pub(crate) trash_bin: Option<TrashBinState>,
     pub(crate) trash_bin_tx: Sender<TrashBinMessage>,
     pub(crate) trash_bin_rx: Receiver<TrashBinMessage>,
@@ -230,6 +231,7 @@ impl YexApp {
             update_status: UpdateStatus::Idle,
             update_info: None,
             update_dialog_open: false,
+            update_close_allowed: false,
             trash_bin: None,
             trash_bin_tx,
             trash_bin_rx,
@@ -1049,12 +1051,12 @@ impl YexApp {
         updater::spawn_check(self.ctx.clone(), self.update_tx.clone(), silent);
     }
 
-    pub(crate) fn start_update_download(&mut self, url: String, expected_size: u64) {
+    pub(crate) fn start_update_download(&mut self, info: UpdateInfo) {
         if updater::is_packaged_msix() {
             return;
         }
         self.update_status = UpdateStatus::Downloading;
-        updater::spawn_download(self.ctx.clone(), self.update_tx.clone(), url, expected_size);
+        updater::spawn_download(self.ctx.clone(), self.update_tx.clone(), info);
     }
 
     pub(crate) fn poll_update_messages(&mut self) {
@@ -1085,6 +1087,13 @@ impl YexApp {
                 UpdateMessage::DownloadFailed(error) => {
                     self.set_error(self.lang.update_failed_notice(&error));
                     self.update_status = UpdateStatus::Error(error);
+                }
+                UpdateMessage::InstallerStarted => {
+                    self.update_close_allowed = true;
+                }
+                UpdateMessage::CloseForUpdate => {
+                    self.update_close_allowed = true;
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }
@@ -2828,6 +2837,9 @@ impl YexApp {
 
     fn handle_close_request(&mut self) {
         if !self.ctx.input(|input| input.viewport().close_requested()) {
+            return;
+        }
+        if self.update_close_allowed {
             return;
         }
         if self.close_confirmation.is_some() {

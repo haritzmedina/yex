@@ -1733,7 +1733,7 @@ impl YexApp {
             close = true;
         }
         if start_download {
-            self.start_update_download(info.download_url.clone(), info.asset_size);
+            self.start_update_download(info);
         }
         if close {
             self.update_dialog_open = false;
