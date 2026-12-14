@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::network;
 use crate::state::tab::ContextAction;
 use crate::ui::icons::{LinkIcon, paint_link_icon};
-use crate::ui::theme::chrome_bg;
+use crate::ui::theme::surface_base;
 use crate::ui::views::{FolderMenuOptions, folder_context_menu, pinned_key};
 use crate::util::{format_size, same_path, user_home};
 
@@ -237,7 +237,7 @@ impl YexApp {
         let integrations = self.available_integrations.clone();
         let has_clipboard = self.has_file_clipboard();
         let dark_mode = self.dark_mode;
-        let chrome = chrome_bg(dark_mode);
+        let base = surface_base(dark_mode);
 
         egui::Panel::left("yex_sidebar")
             .default_size(SIDEBAR_WIDTH)
@@ -246,7 +246,7 @@ impl YexApp {
             .resizable(true)
             .frame(
                 egui::Frame::NONE
-                    .fill(chrome)
+                    .fill(base)
                     .inner_margin(Margin::symmetric(8, 8)),
             )
             .show(ui, |ui| {

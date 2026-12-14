@@ -1,3 +1,4 @@
+pub(crate) mod fonts;
 pub(crate) mod icons;
 pub(crate) mod modals;
 pub(crate) mod sidebar;

@@ -16,63 +16,68 @@ pub(crate) fn effective_dark(theme: ThemeMode, system_dark: bool) -> bool {
     }
 }
 
-pub(crate) fn chrome_bg(dark_mode: bool) -> Color32 {
+/// Nivel 1: barra lateral, barra de estado y paneles base.
+pub(crate) fn surface_base(dark_mode: bool) -> Color32 {
     if dark_mode {
-        Color32::from_rgb(28, 31, 36)
+        Color32::from_rgb(18, 20, 25)
     } else {
-        Color32::from_rgb(238, 240, 244)
+        Color32::from_rgb(237, 241, 246)
+    }
+}
+
+/// Nivel 2: área principal de archivos.
+pub(crate) fn surface_main(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(24, 27, 33)
+    } else {
+        Color32::from_rgb(247, 249, 252)
+    }
+}
+
+/// Nivel 3: barra superior, tarjetas y modales.
+pub(crate) fn surface_raised(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(34, 38, 46)
+    } else {
+        Color32::from_rgb(255, 255, 255)
+    }
+}
+
+pub(crate) fn border_color(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(51, 58, 70)
+    } else {
+        Color32::from_rgb(216, 223, 232)
     }
 }
 
 pub(crate) fn content_bg(dark_mode: bool) -> Color32 {
-    if dark_mode {
-        Color32::from_rgb(22, 24, 28)
-    } else {
-        Color32::from_rgb(249, 250, 252)
-    }
+    surface_main(dark_mode)
 }
 
 pub(crate) fn text_edit_bg(dark_mode: bool) -> Color32 {
     if dark_mode {
-        Color32::from_rgb(15, 17, 20)
+        Color32::from_rgb(16, 18, 22)
     } else {
         Color32::from_rgb(255, 255, 255)
     }
 }
 
 pub(crate) fn pane_frame(focused: bool, dark_mode: bool) -> egui::Frame {
-    let (fill, stroke) = if dark_mode {
+    let border = border_color(dark_mode);
+    let (fill, stroke) = if focused {
         (
-            if focused {
-                Color32::from_rgb(26, 29, 35)
-            } else {
-                Color32::from_rgb(21, 23, 28)
-            },
-            if focused {
-                Stroke::new(1.5, Color32::from_rgb(74, 137, 210))
-            } else {
-                Stroke::new(1.0, Color32::from_rgb(44, 49, 57))
-            },
+            surface_raised(dark_mode),
+            Stroke::new(1.5, Color32::from_rgb(59, 130, 246)),
         )
     } else {
-        (
-            if focused {
-                Color32::from_rgb(252, 253, 255)
-            } else {
-                Color32::from_rgb(244, 246, 249)
-            },
-            if focused {
-                Stroke::new(1.5, Color32::from_rgb(44, 112, 190))
-            } else {
-                Stroke::new(1.0, Color32::from_rgb(214, 219, 226))
-            },
-        )
+        (surface_main(dark_mode), Stroke::new(1.0, border))
     };
 
     egui::Frame::NONE
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(6)
+        .corner_radius(7)
         .inner_margin(Margin::symmetric(8, 6))
 }
 
@@ -85,8 +90,8 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
 
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        style.spacing.button_padding = Vec2::new(8.0, 4.0);
-        style.spacing.interact_size.y = 24.0;
+        style.spacing.button_padding = Vec2::new(9.0, 5.0);
+        style.spacing.interact_size.y = 26.0;
         style.spacing.menu_margin = Margin::same(8);
 
         style
@@ -109,54 +114,113 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         let visuals = &mut style.visuals;
         visuals.dark_mode = true;
-        visuals.panel_fill = Color32::from_rgb(28, 31, 36);
-        visuals.window_fill = Color32::from_rgb(32, 35, 41);
+        visuals.panel_fill = surface_base(true);
+        visuals.window_fill = surface_raised(true);
+        visuals.window_stroke = Stroke::new(1.0, border_color(true));
+        visuals.window_corner_radius = egui::CornerRadius::same(10);
+        visuals.window_shadow = egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(110),
+        };
+        visuals.window_highlight_topmost = true;
+        visuals.menu_corner_radius = egui::CornerRadius::same(8);
+        visuals.popup_shadow = egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(90),
+        };
         visuals.extreme_bg_color = Color32::from_rgb(15, 17, 20);
-        visuals.faint_bg_color = Color32::from_rgb(33, 36, 42);
-        visuals.override_text_color = Some(Color32::from_rgb(222, 224, 228));
-        visuals.selection.bg_fill = Color32::from_rgb(42, 86, 140);
-        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(238, 242, 248));
-        visuals.hyperlink_color = Color32::from_rgb(102, 166, 255);
-        visuals.error_fg_color = Color32::from_rgb(240, 110, 110);
-        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(38, 42, 49);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 39, 45);
-        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(50, 55, 64);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 48, 56);
-        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(61, 67, 78);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(46, 51, 59);
-        visuals.text_edit_bg_color = Some(Color32::from_rgb(15, 17, 20));
+        visuals.faint_bg_color = Color32::from_rgb(28, 32, 39);
+        visuals.override_text_color = Some(Color32::from_rgb(231, 234, 240));
+        visuals.selection.bg_fill = Color32::from_rgb(38, 75, 118);
+        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(238, 245, 255));
+        visuals.hyperlink_color = Color32::from_rgb(110, 168, 255);
+        visuals.error_fg_color = Color32::from_rgb(248, 113, 113);
+        visuals.warn_fg_color = Color32::from_rgb(251, 191, 36);
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(43, 48, 57);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(39, 43, 51);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(57, 64, 76));
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(53, 59, 70);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(49, 55, 65);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(74, 85, 102));
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(62, 70, 84);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(57, 65, 79);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(89, 103, 125));
+        visuals.widgets.open.weak_bg_fill = visuals.widgets.active.weak_bg_fill;
+        visuals.widgets.open.bg_fill = visuals.widgets.active.bg_fill;
+        visuals.widgets.open.bg_stroke = visuals.widgets.active.bg_stroke;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(45, 51, 61));
+        visuals.text_edit_bg_color = Some(Color32::from_rgb(16, 18, 22));
 
-        visuals.table.header_fill = Color32::from_rgb(32, 35, 41);
-        visuals.table.stripe_fill = Some(Color32::from_rgb(25, 28, 33));
-        visuals.table.hovered_row_fill = Some(Color32::from_rgb(37, 41, 48));
-        visuals.table.selected_row_fill = Some(Color32::from_rgb(40, 72, 112));
-        visuals.table.row_stroke = Stroke::new(1.0, Color32::from_rgb(31, 34, 40));
-        visuals.table.header_stroke = Stroke::new(1.0, Color32::from_rgb(45, 49, 57));
+        visuals.table.header_fill = Color32::from_rgb(32, 36, 44);
+        visuals.table.stripe_fill = Some(Color32::from_rgb(28, 32, 39));
+        // La selección y el hover de la tabla se pintan con esquinas redondeadas
+        // en `views.rs`; el relleno rectangular nativo queda desactivado.
+        visuals.table.hovered_row_fill = Some(Color32::TRANSPARENT);
+        visuals.table.selected_row_fill = Some(Color32::TRANSPARENT);
+        visuals.table.row_stroke = Stroke::new(1.0, Color32::from_rgb(37, 42, 50));
+        visuals.table.header_stroke = Stroke::new(1.0, Color32::from_rgb(51, 58, 70));
         visuals.table.column_stroke = Stroke::NONE;
         visuals.table.outer_stroke = Stroke::NONE;
+        visuals.table.corner_radius = egui::CornerRadius::same(7);
     });
 
     ctx.style_mut_of(egui::Theme::Light, |style| {
         let visuals = &mut style.visuals;
         visuals.dark_mode = false;
-        visuals.panel_fill = Color32::from_rgb(238, 240, 244);
-        visuals.window_fill = Color32::from_rgb(250, 251, 253);
+        visuals.panel_fill = surface_base(false);
+        visuals.window_fill = surface_raised(false);
+        visuals.window_stroke = Stroke::new(1.0, border_color(false));
+        visuals.window_corner_radius = egui::CornerRadius::same(10);
+        visuals.window_shadow = egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(38),
+        };
+        visuals.window_highlight_topmost = true;
+        visuals.menu_corner_radius = egui::CornerRadius::same(8);
+        visuals.popup_shadow = egui::epaint::Shadow {
+            offset: [0, 5],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(28),
+        };
         visuals.extreme_bg_color = Color32::from_rgb(255, 255, 255);
-        visuals.faint_bg_color = Color32::from_rgb(243, 245, 248);
-        visuals.override_text_color = Some(Color32::from_rgb(30, 33, 39));
-        visuals.selection.bg_fill = Color32::from_rgb(205, 224, 248);
-        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(20, 35, 55));
-        visuals.hyperlink_color = Color32::from_rgb(22, 96, 190);
-        visuals.error_fg_color = Color32::from_rgb(190, 40, 40);
+        visuals.faint_bg_color = Color32::from_rgb(242, 245, 249);
+        visuals.override_text_color = Some(Color32::from_rgb(30, 36, 46));
+        visuals.selection.bg_fill = Color32::from_rgb(214, 230, 250);
+        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(34, 53, 77));
+        visuals.hyperlink_color = Color32::from_rgb(29, 78, 216);
+        visuals.error_fg_color = Color32::from_rgb(198, 40, 40);
+        visuals.warn_fg_color = Color32::from_rgb(161, 98, 7);
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(242, 245, 249);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(246, 248, 251);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(223, 228, 235));
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(232, 239, 249);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(237, 243, 251);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(201, 214, 232));
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(220, 233, 249);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(226, 237, 250);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(180, 199, 224));
+        visuals.widgets.open.weak_bg_fill = visuals.widgets.active.weak_bg_fill;
+        visuals.widgets.open.bg_fill = visuals.widgets.active.bg_fill;
+        visuals.widgets.open.bg_stroke = visuals.widgets.active.bg_stroke;
+        visuals.widgets.noninteractive.bg_stroke =
+            Stroke::new(1.0, Color32::from_rgb(226, 231, 238));
         visuals.text_edit_bg_color = Some(Color32::from_rgb(255, 255, 255));
 
-        visuals.table.header_fill = Color32::from_rgb(235, 238, 243);
-        visuals.table.stripe_fill = Some(Color32::from_rgb(248, 249, 251));
-        visuals.table.hovered_row_fill = Some(Color32::from_rgb(236, 242, 250));
-        visuals.table.selected_row_fill = Some(Color32::from_rgb(205, 224, 248));
-        visuals.table.row_stroke = Stroke::new(1.0, Color32::from_rgb(232, 235, 240));
-        visuals.table.header_stroke = Stroke::new(1.0, Color32::from_rgb(208, 213, 221));
+        visuals.table.header_fill = Color32::from_rgb(242, 245, 249);
+        visuals.table.stripe_fill = Some(Color32::from_rgb(246, 248, 251));
+        visuals.table.hovered_row_fill = Some(Color32::TRANSPARENT);
+        visuals.table.selected_row_fill = Some(Color32::TRANSPARENT);
+        visuals.table.row_stroke = Stroke::new(1.0, Color32::from_rgb(235, 239, 244));
+        visuals.table.header_stroke = Stroke::new(1.0, Color32::from_rgb(216, 223, 232));
         visuals.table.column_stroke = Stroke::NONE;
         visuals.table.outer_stroke = Stroke::NONE;
+        visuals.table.corner_radius = egui::CornerRadius::same(7);
     });
 }

@@ -14,12 +14,12 @@ use crate::fs_ops::EntryInfo;
 use crate::integrations::{self, AvailableIntegrations, IntegrationAction, TerminalShell};
 use crate::state::tab::{ContextAction, Marquee, SortColumn, Tab, TabAction, TabUiOptions};
 use crate::thumbnails::{self, ThumbnailCache};
-use crate::ui::icons::paint_entry_icon;
+use crate::ui::icons::{paint_entry_icon, paint_sort_indicator};
 use crate::ui::theme::{content_bg, pane_frame};
 use crate::util::{format_optional_datetime, format_size, path_key, path_kind_label, same_volume};
 
-const ROW_HEIGHT: f32 = 24.0;
-const HEADER_HEIGHT: f32 = 26.0;
+const ROW_HEIGHT: f32 = 27.0;
+const HEADER_HEIGHT: f32 = 30.0;
 
 pub(crate) struct DragPayload {
     pub(crate) source_tab_id: u64,
@@ -655,6 +655,11 @@ impl Tab {
         let mut pending_columns: Option<ColumnSettings> = None;
         let content_rect = ui.available_rect_before_wrap();
         let mut item_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
+        let selection_fill = ui.visuals().selection.bg_fill;
+        let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
+        let table_clip = ui.clip_rect();
+        let table_left = content_rect.left();
+        let table_right = content_rect.right();
 
         let entries = if search_active {
             &self.search.results
@@ -684,11 +689,11 @@ impl Tab {
                 columns.created,
                 columns.kind,
             ))
-            .striped(true)
+            .striped(false)
             .resizable(true)
             .sense(Sense::click_and_drag())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .cell_margin(Margin::symmetric(7, 3))
+            .cell_margin(Margin::symmetric(8, 3))
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
             .column(
@@ -821,11 +826,29 @@ impl Tab {
                         return;
                     };
 
-                    row.set_selected(selected.contains(&entry.path));
                     let display_name =
                         display_file_name(&entry.name, entry.is_dir, options.hide_known_extensions);
+                    let is_selected = selected.contains(&entry.path);
 
                     row.col(|ui| {
+                        let row_rect = egui::Rect::from_min_max(
+                            egui::pos2(table_left + 2.0, ui.max_rect().top() + 1.0),
+                            egui::pos2(table_right - 2.0, ui.max_rect().bottom() - 1.0),
+                        );
+                        let fill = if is_selected {
+                            Some(selection_fill)
+                        } else if ui.ctx().rect_contains_pointer(ui.layer_id(), row_rect) {
+                            Some(hover_fill)
+                        } else {
+                            None
+                        };
+                        if let Some(fill) = fill {
+                            ui.ctx()
+                                .layer_painter(ui.layer_id())
+                                .with_clip_rect(table_clip)
+                                .rect_filled(row_rect, egui::CornerRadius::same(4), fill);
+                        }
+
                         ui.horizontal(|ui| {
                             let (icon_rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
@@ -879,7 +902,8 @@ impl Tab {
                     if columns.modified {
                         row.col(|ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let text = RichText::new(format_optional_datetime(entry.modified));
+                                let text = RichText::new(format_optional_datetime(entry.modified))
+                                    .monospace();
                                 if entry.modified.is_some() {
                                     ui.label(text);
                                 } else {
@@ -892,7 +916,8 @@ impl Tab {
                     if columns.created {
                         row.col(|ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let text = RichText::new(format_optional_datetime(entry.created));
+                                let text = RichText::new(format_optional_datetime(entry.created))
+                                    .monospace();
                                 if entry.created.is_some() {
                                     ui.label(text);
                                 } else {
@@ -1152,7 +1177,7 @@ impl Tab {
                         egui::pos2(rect.right() - 10.0, rect.center().y),
                         Align2::RIGHT_CENTER,
                         format_optional_datetime(entry.modified),
-                        FontId::proportional(11.5),
+                        FontId::monospace(11.0),
                         visuals.weak_text_color(),
                     );
                 }
@@ -1701,17 +1726,37 @@ fn sort_header(
     columns: ColumnSettings,
     pending_columns: &mut Option<ColumnSettings>,
 ) -> bool {
-    let text = match sorted {
-        Some(true) => format!("{label} ^"),
-        Some(false) => format!("{label} v"),
-        None => label.to_owned(),
-    };
-    let button = egui::Button::new(RichText::new(text).strong()).frame(false);
     let response = if right_aligned {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(button))
-            .inner
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if let Some(ascending) = sorted {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                paint_sort_indicator(
+                    ui.painter(),
+                    rect.shrink(1.5),
+                    ascending,
+                    ui.visuals().hyperlink_color,
+                );
+            }
+            ui.add(egui::Button::new(RichText::new(label).strong()).frame(false))
+        })
+        .inner
     } else {
-        ui.add(button)
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let response = ui.add(egui::Button::new(RichText::new(label).strong()).frame(false));
+            if let Some(ascending) = sorted {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                paint_sort_indicator(
+                    ui.painter(),
+                    rect.shrink(1.5),
+                    ascending,
+                    ui.visuals().hyperlink_color,
+                );
+            }
+            response
+        })
+        .inner
     };
 
     response.context_menu(|ui| {

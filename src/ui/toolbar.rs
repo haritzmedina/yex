@@ -10,8 +10,11 @@ use eframe::egui::{
 use crate::app::{YexApp, open_new_window};
 use crate::config::ViewMode;
 use crate::network;
-use crate::ui::icons::{ToolbarIcon, icon_button, settings_button};
-use crate::ui::theme::{chrome_bg, text_edit_bg};
+use crate::ui::icons::{
+    PanelIcon, ToolbarIcon, icon_button, paint_breadcrumb_separator, paint_panel_icon,
+    settings_button,
+};
+use crate::ui::theme::{border_color, surface_base, surface_main, surface_raised, text_edit_bg};
 
 const FILTER_WIDTH: f32 = 230.0;
 
@@ -45,14 +48,16 @@ impl YexApp {
         let mut drag_stopped_tab: Option<usize> = None;
         let mut view_mode = self.config.view_mode;
         let dark_mode = self.dark_mode;
-        let chrome = chrome_bg(dark_mode);
+        let raised = surface_raised(dark_mode);
+        let border = border_color(dark_mode);
         let preview_visible = self.preview.visible;
 
         egui::Panel::top("yex_top")
             .frame(
                 egui::Frame::NONE
-                    .fill(chrome)
-                    .inner_margin(Margin::symmetric(8, 4)),
+                    .fill(raised)
+                    .stroke(Stroke::new(1.0, border))
+                    .inner_margin(Margin::symmetric(8, 5)),
             )
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
@@ -186,7 +191,7 @@ impl YexApp {
                         toolbar_action = Some(ToolbarAction::Reload);
                     }
 
-                    let reserved = FILTER_WIDTH + 270.0;
+                    let reserved = FILTER_WIDTH + 190.0;
                     let path_width = (ui.available_width() - reserved).max(120.0);
                     if tab.path_edit_mode {
                         let path_response = ui.add_sized(
@@ -230,35 +235,45 @@ impl YexApp {
                             ui.allocate_exact_size(Vec2::new(path_width, 24.0), Sense::click());
                         ui.painter().rect_filled(
                             rect,
-                            egui::CornerRadius::same(4),
+                            egui::CornerRadius::same(7),
                             text_edit_bg(dark_mode),
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            egui::CornerRadius::same(7),
+                            Stroke::new(1.0, border),
+                            egui::StrokeKind::Inside,
                         );
 
                         let mut child = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(rect.shrink2(Vec2::new(6.0, 2.0)))
+                                .max_rect(rect.shrink2(Vec2::new(5.0, 2.0)))
                                 .layout(Layout::left_to_right(Align::Center)),
                         );
                         child.set_clip_rect(rect);
-                        child.spacing_mut().item_spacing.x = 2.0;
+                        child.spacing_mut().item_spacing.x = 1.0;
+                        let mut segment_clicked = false;
                         for (index, (label, path)) in
                             breadcrumb_segments(&tab.current_dir).iter().enumerate()
                         {
                             if index > 0 {
-                                child.label(RichText::new(">").weak().size(11.0));
+                                let (separator_rect, _) = child
+                                    .allocate_exact_size(Vec2::new(10.0, 20.0), Sense::hover());
+                                paint_breadcrumb_separator(
+                                    child.painter(),
+                                    separator_rect.shrink(1.0),
+                                    child.visuals().weak_text_color(),
+                                );
                             }
-                            let response = child.add(
-                                egui::Button::new(RichText::new(label).size(12.5))
-                                    .frame(false)
-                                    .min_size(Vec2::new(0.0, 20.0)),
-                            );
+                            let response = breadcrumb_pill(&mut child, label);
                             if response.clicked() {
+                                segment_clicked = true;
                                 toolbar_action = Some(ToolbarAction::Navigate(path.clone()));
                             }
                             response.on_hover_text(path.display().to_string());
                         }
 
-                        if background_response.clicked() {
+                        if background_response.clicked() && !segment_clicked {
                             tab.path_edit_mode = true;
                             tab.path_input = tab.current_dir.display().to_string();
                             tab.path_select_all = true;
@@ -268,82 +283,84 @@ impl YexApp {
                     }
 
                     let search_active = tab.search.active;
-                    if icon_button(
-                        ui,
-                        ToolbarIcon::Recursive,
-                        "Buscar también en todas las subcarpetas (Ctrl+Shift+F)",
-                        "Recursivo",
-                        true,
-                        search_active,
-                    )
-                    .clicked()
-                    {
-                        toolbar_action = Some(ToolbarAction::ToggleSearch);
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if settings_button(ui).on_hover_text("Ajustes").clicked() {
+                            toolbar_action = Some(ToolbarAction::OpenSettings);
+                        }
 
-                    if icon_button(
-                        ui,
-                        ToolbarIcon::Preview,
-                        "Mostrar u ocultar la vista previa (Alt+P)",
-                        "Vista previa",
-                        true,
-                        preview_visible,
-                    )
-                    .clicked()
-                    {
-                        toolbar_action = Some(ToolbarAction::TogglePreview);
-                    }
+                        let view_response = icon_button(
+                            ui,
+                            ToolbarIcon::ViewMode,
+                            &format!("Modo de vista: {}", view_mode.label()),
+                            "Modo de vista",
+                            true,
+                            false,
+                        );
+                        egui::Popup::menu(&view_response).show(|ui| {
+                            for mode in ViewMode::ALL {
+                                if ui
+                                    .selectable_label(view_mode == mode, mode.label())
+                                    .clicked()
+                                {
+                                    view_mode = mode;
+                                    ui.close();
+                                }
+                            }
+                        });
 
-                    let view_response = icon_button(
-                        ui,
-                        ToolbarIcon::ViewMode,
-                        &format!("Modo de vista: {}", view_mode.label()),
-                        "Modo de vista",
-                        true,
-                        false,
-                    );
-                    egui::Popup::menu(&view_response).show(|ui| {
-                        for mode in ViewMode::ALL {
-                            if ui
-                                .selectable_label(view_mode == mode, mode.label())
-                                .clicked()
-                            {
-                                view_mode = mode;
-                                ui.close();
+                        if icon_button(
+                            ui,
+                            ToolbarIcon::Preview,
+                            "Mostrar u ocultar la vista previa (Alt+P)",
+                            "Vista previa",
+                            true,
+                            preview_visible,
+                        )
+                        .clicked()
+                        {
+                            toolbar_action = Some(ToolbarAction::TogglePreview);
+                        }
+
+                        if icon_button(
+                            ui,
+                            ToolbarIcon::Recursive,
+                            "Buscar también en todas las subcarpetas (Ctrl+Shift+F)",
+                            "Recursivo",
+                            true,
+                            search_active,
+                        )
+                        .clicked()
+                        {
+                            toolbar_action = Some(ToolbarAction::ToggleSearch);
+                        }
+
+                        let filter_response = ui.add_sized(
+                            Vec2::new(FILTER_WIDTH, 24.0),
+                            egui::TextEdit::singleline(&mut tab.filter)
+                                .id_salt(("yex_filter", tab.id))
+                                .hint_text(if search_active {
+                                    "Buscar (* y ?) en subcarpetas…"
+                                } else {
+                                    "Filtrar (* y ?) en esta carpeta…"
+                                })
+                                .background_color(text_edit_bg(dark_mode)),
+                        );
+                        if tab.filter_focus_input {
+                            filter_response.request_focus();
+                            tab.filter_focus_input = false;
+                            if tab.filter_select_all {
+                                select_all_text(ui, &filter_response, &tab.filter);
+                                tab.filter_select_all = false;
                             }
                         }
-                    });
-
-                    if settings_button(ui).on_hover_text("Ajustes").clicked() {
-                        toolbar_action = Some(ToolbarAction::OpenSettings);
-                    }
-
-                    let filter_response = ui.add_sized(
-                        Vec2::new(FILTER_WIDTH, 24.0),
-                        egui::TextEdit::singleline(&mut tab.filter)
-                            .id_salt(("yex_filter", tab.id))
-                            .hint_text(if search_active {
-                                "Buscar (* y ?) en subcarpetas…"
-                            } else {
-                                "Filtrar (* y ?) en esta carpeta…"
-                            })
-                            .background_color(text_edit_bg(dark_mode)),
-                    );
-                    if tab.filter_focus_input {
-                        filter_response.request_focus();
-                        tab.filter_focus_input = false;
-                        if tab.filter_select_all {
-                            select_all_text(ui, &filter_response, &tab.filter);
-                            tab.filter_select_all = false;
+                        if filter_response.changed() {
+                            tab.apply_filter();
                         }
-                    }
-                    if filter_response.changed() {
-                        tab.apply_filter();
-                    }
-                    let escape_pressed = ui.input(|input| input.key_pressed(Key::Escape));
-                    if filter_response.has_focus() && escape_pressed {
-                        filter_response.surrender_focus();
-                    }
+                        let escape_pressed = ui.input(|input| input.key_pressed(Key::Escape));
+                        if filter_response.has_focus() && escape_pressed {
+                            filter_response.surrender_focus();
+                        }
+                    });
                 });
             });
 
@@ -406,6 +423,67 @@ impl YexApp {
     }
 }
 
+fn breadcrumb_pill(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let font = egui::FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new((galley.size().x + 14.0).max(20.0), 20.0),
+        Sense::click(),
+    );
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(5),
+            ui.visuals().widgets.hovered.weak_bg_fill,
+        );
+    }
+    let color = if response.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+    painter.galley(
+        egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response
+}
+
+fn tab_close_button(ui: &mut egui::Ui, tint: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(4),
+            ui.visuals().widgets.hovered.weak_bg_fill,
+        );
+    }
+    let color = if hovered {
+        ui.visuals().error_fg_color
+    } else {
+        tint
+    };
+    let icon_rect = rect.shrink(5.0);
+    paint_panel_icon(
+        PanelIcon::Close,
+        &painter.with_clip_rect(icon_rect),
+        icon_rect,
+        color,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Cerrar pestaña"));
+    response.on_hover_text("Cerrar pestaña (Ctrl+W)")
+}
+
 fn tab_chip(
     ui: &mut egui::Ui,
     title: &str,
@@ -414,99 +492,72 @@ fn tab_chip(
     tooltip: &str,
 ) -> (egui::Response, egui::Response) {
     let dark_mode = ui.visuals().dark_mode;
-    let (fill, border, text_color) = if active {
-        if dark_mode {
-            (
-                Color32::from_rgb(46, 50, 58),
-                Color32::from_rgb(78, 84, 94),
-                Color32::from_rgb(235, 238, 243),
-            )
-        } else {
-            (
-                Color32::from_rgb(255, 255, 255),
-                Color32::from_rgb(180, 186, 196),
-                Color32::from_rgb(28, 32, 38),
-            )
-        }
+    let strong_text = ui.visuals().strong_text_color();
+    let weak_text = ui.visuals().weak_text_color();
+    let (fill, stroke_color, text_color) = if active {
+        (
+            surface_main(dark_mode),
+            border_color(dark_mode),
+            strong_text,
+        )
     } else if secondary {
         (
-            if dark_mode {
-                Color32::from_rgb(38, 42, 49)
-            } else {
-                Color32::from_rgb(242, 244, 248)
-            },
+            surface_base(dark_mode),
             ui.visuals().hyperlink_color,
-            if dark_mode {
-                Color32::from_rgb(215, 220, 228)
-            } else {
-                Color32::from_rgb(46, 54, 66)
-            },
+            ui.visuals().text_color(),
         )
     } else {
-        (
-            if dark_mode {
-                Color32::from_rgb(33, 36, 42)
-            } else {
-                Color32::from_rgb(236, 238, 242)
-            },
-            if dark_mode {
-                Color32::from_rgb(52, 56, 64)
-            } else {
-                Color32::from_rgb(207, 211, 219)
-            },
-            if dark_mode {
-                Color32::from_rgb(172, 178, 188)
-            } else {
-                Color32::from_rgb(86, 93, 104)
-            },
-        )
+        (surface_base(dark_mode), Color32::TRANSPARENT, weak_text)
     };
 
     let frame = egui::Frame::NONE
         .fill(fill)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(Stroke::new(1.0, stroke_color))
         .corner_radius(egui::CornerRadius {
-            nw: 7,
-            ne: 7,
-            sw: 0,
-            se: 0,
+            nw: 8,
+            ne: 8,
+            sw: 3,
+            se: 3,
         })
         .inner_margin(Margin {
-            left: 9,
-            right: 3,
-            top: 3,
-            bottom: 3,
+            left: 10,
+            right: 4,
+            top: 4,
+            bottom: 4,
         });
 
-    let inner = frame
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.horizontal(|ui| {
-                let mut text = RichText::new(title).size(13.0).color(text_color);
-                if active {
-                    text = text.strong();
-                }
-                let title_response = ui.add(
-                    egui::Button::new(text)
-                        .frame(false)
-                        .min_size(Vec2::new(0.0, 22.0)),
-                );
-                let close_response = ui.add(
-                    egui::Button::new(RichText::new("×").size(12.0).color(text_color))
-                        .frame(false)
-                        .small()
-                        .min_size(Vec2::new(18.0, 18.0)),
-                );
-                (title_response, close_response)
-            })
-            .inner
+    let frame_response = frame.show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.horizontal(|ui| {
+            let mut text = RichText::new(title).size(13.0).color(text_color);
+            if active {
+                text = text.strong();
+            }
+            let title_response = ui.add(
+                egui::Button::new(text)
+                    .frame(false)
+                    .min_size(Vec2::new(0.0, 22.0)),
+            );
+            let close_response = tab_close_button(ui, text_color);
+            (title_response, close_response)
         })
-        .inner;
+        .inner
+    });
 
-    (
-        inner.0.on_hover_text(tooltip),
-        inner.1.on_hover_text("Cerrar pestaña (Ctrl+W)"),
-    )
+    if active {
+        let rect = frame_response.response.rect;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 9.0, rect.top()),
+                egui::pos2(rect.right() - 9.0, rect.top() + 2.0),
+            ),
+            egui::CornerRadius::same(1),
+            ui.visuals().hyperlink_color,
+        );
+    }
+
+    let inner = frame_response.inner;
+    (inner.0.on_hover_text(tooltip), inner.1)
 }
 
 fn breadcrumb_segments(path: &Path) -> Vec<(String, PathBuf)> {

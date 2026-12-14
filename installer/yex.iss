@@ -3,7 +3,7 @@
 ;   iscc.exe installer\yex.iss
 
 #define MyAppName "yex"
-#define MyAppVersion "0.8.0"
+#define MyAppVersion "0.9.0"
 #define MyAppPublisher "yex"
 #define MyAppExeName "yex.exe"
 #define MyAppId "{{6E2E0F5A-7B2C-4A91-9D3B-2F6A1C8E4B77}"
@@ -20,7 +20,7 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\dist
 OutputBaseFilename=yex-setup
-SetupIconFile=..\assets\icon.ico
+SetupIconFile=..\assets\yex.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
 SolidCompression=yes
@@ -28,8 +28,8 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion=0.8.0.0
-VersionInfoProductVersion=0.8.0.0
+VersionInfoVersion=0.9.0.0
+VersionInfoProductVersion=0.9.0.0
 VersionInfoDescription=Instalador de yex
 VersionInfoCompany=yex
 

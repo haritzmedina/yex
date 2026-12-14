@@ -5,7 +5,10 @@ Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 
 Repositorio: <https://github.com/haritzmedina/yex>
 
-## Estado actual: Fase 15 completada
+Icono de aplicación multi-resolución (`assets/yex.ico`, de 16 a 256 px), con
+fuente vectorial en `assets/yex.svg`.
+
+## Estado actual: Fase 16 completada
 
 ### Navegación
 
@@ -175,7 +178,14 @@ Repositorio: <https://github.com/haritzmedina/yex>
   laterales: **Apariencia**, **Archivos y vistas**, **Integraciones**,
   **Accesos rápidos** y **Actualizaciones**. Botón `✕` y `Esc` para cerrar.
 - Tema **Sistema** (detectado con `dark-light`), **Claro** u **Oscuro** mediante
-  botones segmentados.
+  botones segmentados, con tres niveles de superficie (base, contenido y
+  elevada), bordes sutiles de 1 px y contraste coherente en ambos temas.
+- Tipografía **Segoe UI Variable** o **Segoe UI** cargada una sola vez al
+  arrancar, con **Cascadia Mono** o **Consolas** para tamaños, fechas y datos
+  tabulares. Si no están disponibles se usa la fuente interna de `egui`.
+- Breadcrumbs en forma de píldoras con hover redondeado y separadores
+  vectoriales; las pestañas activas tienen acento superior y fondo elevado, y
+  las filas de archivos usan esquinas redondeadas de 4 px y 27 px de altura.
 - Interruptores estilo Windows 11 para visibilidad de archivos ocultos y del
   sistema, extensiones conocidas, carpetas primero, columnas, integraciones y
   **Restaurar pestañas al iniciar** (desactivado por defecto).
@@ -309,8 +319,8 @@ repositorio y el estado de la comprobación.
 3. Crea y sube el tag:
 
 ```powershell
-git tag v0.8.0
-git push origin v0.8.0
+git tag v0.9.0
+git push origin v0.9.0
 ```
 
 El workflow `.github/workflows/release.yml` se ejecuta en `windows-latest`,
@@ -339,8 +349,8 @@ Visual Studio Build Tools).
 `cargo build --release` genera un único `yex.exe` autocontenido. El archivo
 `.cargo/config.toml` enlaza el runtime de C de forma estática
 (`target-feature=+crt-static`), así que el equipo destino no necesita Rust ni el
-Visual C++ Redistributable. `build.rs` incrusta el icono de `assets/icon.ico` y
-los metadatos del ejecutable (nombre, versión y descripción).
+Visual C++ Redistributable. `build.rs` incrusta el icono multi-resolución de
+`assets/yex.ico` y los metadatos del ejecutable (nombre, versión y descripción).
 
 La configuración se guarda siempre en `%APPDATA%\yex\config.toml`, nunca en
 el directorio de trabajo.
@@ -414,8 +424,9 @@ carpeta si contiene archivos ajenos y conserva la configuración.
 - `src/app.rs`: coordinación general, navegación, mensajes y atajos.
 - `src/state/tab.rs`: estado, ordenación, filtros y selección de pestañas.
 - `src/state/clipboard.rs`: portapapeles interno y operaciones de copiar/pegar.
-- `src/ui/icons.rs`: iconos vectoriales.
-- `src/ui/theme.rs`: temas, colores y estilos.
+- `src/ui/icons.rs`: iconos vectoriales, flechas de orden y separadores.
+- `src/ui/theme.rs`: superficies, paleta y estilos de ambos temas.
+- `src/ui/fonts.rs`: carga única de Segoe UI Variable/Segoe UI y monoespaciada.
 - `src/ui/toolbar.rs`: barra superior, pestañas y navegación.
 - `src/ui/transfer.rs`: panel anclado de progreso, velocidad y controles.
 - `src/taskbar.rs`: progreso en la barra de tareas y notificaciones nativas.
@@ -435,7 +446,8 @@ carpeta si contiene archivos ajenos y conserva la configuración.
 - `src/updater.rs`: comprobación y aplicación de actualizaciones desde GitHub.
 - `build.rs`: icono y metadatos del ejecutable con `winresource`.
 - `.cargo/config.toml`: enlace estático del runtime de C en Windows.
-- `assets/icon.ico`: icono de la aplicación y del instalador.
+- `assets/yex.svg`: fuente vectorial del icono.
+- `assets/yex.ico`: icono multi-resolución de la aplicación, la ventana y el instalador.
 - `assets/drag-preview.png`: previsualización del arrastre nativo.
 - `installer/`: `install.ps1`, `uninstall.ps1` y `yex.iss` para Inno Setup.
 - `src/search.rs`: búsqueda recursiva cancelable con `ignore`.

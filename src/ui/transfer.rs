@@ -8,7 +8,7 @@ use eframe::egui::{self, Align, Color32, Key, Layout, Margin, RichText, Sense, S
 use crate::app::YexApp;
 use crate::fs_ops::TransferMode;
 use crate::ui::icons::{PanelIcon, panel_action_button, panel_icon_button};
-use crate::ui::theme::text_edit_bg;
+use crate::ui::theme::{border_color, surface_raised, text_edit_bg};
 use crate::util::{count_elements, format_size};
 
 const PANEL_WIDTH: f32 = 520.0;
@@ -211,16 +211,8 @@ impl YexApp {
 }
 
 fn transfer_frame(dark_mode: bool) -> egui::Frame {
-    let fill = if dark_mode {
-        Color32::from_rgb(38, 42, 49)
-    } else {
-        Color32::from_rgb(250, 250, 252)
-    };
-    let border = if dark_mode {
-        Color32::from_rgb(76, 82, 94)
-    } else {
-        Color32::from_rgb(204, 208, 216)
-    };
+    let fill = surface_raised(dark_mode);
+    let border = border_color(dark_mode);
     egui::Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0, border))

@@ -215,12 +215,12 @@ mod tests {
     #[test]
     fn release_versions_accept_optional_v_prefix() {
         assert_eq!(
-            parse_release_version("v0.8.0").unwrap(),
-            Version::new(0, 8, 0)
+            parse_release_version("v0.9.0").unwrap(),
+            Version::new(0, 9, 0)
         );
         assert_eq!(
-            parse_release_version("0.8.1").unwrap(),
-            Version::new(0, 8, 1)
+            parse_release_version("0.9.1").unwrap(),
+            Version::new(0, 9, 1)
         );
         assert!(parse_release_version("release-latest").is_err());
     }

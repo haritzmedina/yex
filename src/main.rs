@@ -25,6 +25,7 @@ use std::path::PathBuf;
 
 use app::YexApp;
 use cli::Launch;
+use ui::fonts;
 
 fn main() -> eframe::Result {
     let launch = match cli::parse(std::env::args_os().skip(1)) {
@@ -55,10 +56,12 @@ fn main() -> eframe::Result {
 }
 
 fn run_gui(initial_path: Option<PathBuf>, initial_select: Option<PathBuf>) -> eframe::Result {
+    let system_fonts = fonts::load_system_fonts();
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("yex")
             .with_app_id("yex")
+            .with_icon(window_icon())
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([1000.0, 560.0]),
         ..Default::default()
@@ -67,6 +70,25 @@ fn run_gui(initial_path: Option<PathBuf>, initial_select: Option<PathBuf>) -> ef
     eframe::run_native(
         "yex",
         native_options,
-        Box::new(move |cc| Ok(Box::new(YexApp::new(cc, initial_path, initial_select)))),
+        Box::new(move |cc| {
+            Ok(Box::new(YexApp::new(
+                cc,
+                initial_path,
+                initial_select,
+                system_fonts,
+            )))
+        }),
     )
+}
+
+fn window_icon() -> eframe::egui::IconData {
+    let image = image::load_from_memory(include_bytes!("../assets/yex.ico"))
+        .expect("icono de ventana embebido no válido")
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    eframe::egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    }
 }

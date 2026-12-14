@@ -173,6 +173,69 @@ pub(crate) fn paint_toolbar_icon(
     }
 }
 
+/// Flecha compacta para indicar la columna y dirección de ordenación.
+pub(crate) fn paint_sort_indicator(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    ascending: bool,
+    color: Color32,
+) {
+    let center = rect.center();
+    let size = rect.width().min(rect.height()) * 0.30;
+    let direction = if ascending { -1.0 } else { 1.0 };
+    let tip = egui::pos2(center.x, center.y + direction * size);
+    let stroke = Stroke::new(1.5, color);
+
+    painter.line_segment(
+        [
+            egui::pos2(center.x - size * 0.78, center.y - direction * size * 0.42),
+            tip,
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            tip,
+            egui::pos2(center.x + size * 0.78, center.y - direction * size * 0.42),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x, center.y - direction * size * 0.55),
+            egui::pos2(center.x, center.y + direction * size * 0.35),
+        ],
+        Stroke::new(1.2, color),
+    );
+}
+
+/// Separador vectorial `>` de los breadcrumbs.
+pub(crate) fn paint_breadcrumb_separator(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: Color32,
+) {
+    let center = rect.center();
+    let half_height = rect.height() * 0.20;
+    let half_width = rect.width() * 0.20;
+    let stroke = Stroke::new(1.2, color);
+
+    painter.line_segment(
+        [
+            egui::pos2(center.x - half_width, center.y - half_height),
+            egui::pos2(center.x + half_width, center.y),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x + half_width, center.y),
+            egui::pos2(center.x - half_width, center.y + half_height),
+        ],
+        stroke,
+    );
+}
+
 pub(crate) fn settings_button(ui: &mut egui::Ui) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
     let color = if response.hovered() {
