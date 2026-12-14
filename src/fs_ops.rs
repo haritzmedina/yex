@@ -175,6 +175,9 @@ pub enum FsMessage {
         request_id: u64,
         result: Result<PropertiesData, String>,
     },
+    SessionTabsLoaded {
+        paths: Vec<PathBuf>,
+    },
     OpenFinished {
         error: Option<String>,
     },
@@ -293,6 +296,28 @@ pub struct TransferRequest {
     pub batch_failures: Arc<AtomicUsize>,
 }
 
+/// Lee un directorio desde un hilo de trabajo. Se usa también en modo CLI.
+pub fn read_directory_blocking(
+    path: &Path,
+    visibility: VisibilityOptions,
+) -> Result<Vec<EntryInfo>, DirectoryError> {
+    read_directory(path, visibility)
+}
+
+/// Filtra las pestañas de la última sesión sin bloquear la interfaz.
+pub fn spawn_filter_session_tabs(ctx: egui::Context, tx: Sender<FsMessage>, paths: Vec<PathBuf>) {
+    thread::spawn(move || {
+        let mut seen = HashSet::new();
+        let paths = paths
+            .into_iter()
+            .filter(|path| path.is_dir())
+            .filter(|path| seen.insert(path.to_string_lossy().to_lowercase()))
+            .collect();
+        let _ = tx.send(FsMessage::SessionTabsLoaded { paths });
+        ctx.request_repaint();
+    });
+}
+
 /// Lee un directorio en un hilo aparte y devuelve los metadatos ya recopilados.
 pub fn spawn_load_dir(
     ctx: egui::Context,
@@ -323,6 +348,14 @@ pub struct SmbConnectRequest {
     pub remember: bool,
 }
 
+impl Drop for SmbConnectRequest {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.user.zeroize();
+        self.password.zeroize();
+    }
+}
+
 /// Crea una sesión SMB en segundo plano y avisa al hilo principal al terminar.
 pub fn spawn_smb_connect(ctx: egui::Context, tx: Sender<FsMessage>, request: SmbConnectRequest) {
     thread::spawn(move || {
@@ -335,7 +368,7 @@ pub fn spawn_smb_connect(ctx: egui::Context, tx: Sender<FsMessage>, request: Smb
         .map_err(|failure| failure.message);
         let _ = tx.send(FsMessage::SmbConnectFinished {
             tab_id: request.tab_id,
-            target: request.target,
+            target: request.target.clone(),
             result,
         });
         ctx.request_repaint();
@@ -497,6 +530,31 @@ pub fn spawn_load_properties(
         let _ = tx.send(FsMessage::PropertiesLoaded { request_id, result });
         ctx.request_repaint();
     });
+}
+
+/// Calcula las propiedades desde el hilo que llama, sin pasar por la UI.
+pub fn load_properties_blocking(path: &Path) -> Result<PropertiesData, String> {
+    let cancel = AtomicBool::new(false);
+    load_properties(path, &cancel).unwrap_or_else(|| {
+        Err(format!(
+            "No se pudieron calcular las propiedades de «{}».",
+            path.display()
+        ))
+    })
+}
+
+/// Indica si la ruta está en una unidad local o en una unidad de red.
+pub fn volume_kind(path: &Path) -> &'static str {
+    if network::is_unc_path(path) {
+        return "network";
+    }
+    #[cfg(windows)]
+    {
+        if network::drive_letter(path).is_some() && drive_type_from_api(path) == DRIVE_REMOTE {
+            return "network";
+        }
+    }
+    "local"
 }
 
 fn load_properties(path: &Path, cancel: &AtomicBool) -> Option<Result<PropertiesData, String>> {
@@ -2310,11 +2368,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("reloj del sistema")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "hexplorer_test_{label}_{}_{}",
-            std::process::id(),
-            stamp
-        ));
+        let path =
+            std::env::temp_dir().join(format!("yex_test_{label}_{}_{}", std::process::id(), stamp));
         fs::create_dir_all(&path).expect("crear carpeta temporal");
         path
     }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Align, Align2, FontId, Layout, Margin, RichText, Sense, Vec2};
 
-use crate::app::HexplorerApp;
+use crate::app::YexApp;
 use crate::config::Config;
 use crate::network;
 use crate::state::tab::ContextAction;
@@ -223,12 +223,13 @@ fn sidebar_drive_row(
     response
 }
 
-impl HexplorerApp {
+impl YexApp {
     pub(crate) fn show_sidebar(&mut self, ui: &mut egui::Ui) {
         let mut navigate_to: Option<PathBuf> = None;
         let mut refresh_drives = false;
         let mut sidebar_action: Option<ContextAction> = None;
         let mut open_network_dialog = false;
+        let mut open_trash = false;
         let mut remove_network_link: Option<PathBuf> = None;
         let network_links = self.config.network_links.clone();
         let current_dir = self.active().current_dir.clone();
@@ -238,7 +239,7 @@ impl HexplorerApp {
         let dark_mode = self.dark_mode;
         let chrome = chrome_bg(dark_mode);
 
-        egui::Panel::left("hexplorer_sidebar")
+        egui::Panel::left("yex_sidebar")
             .default_size(SIDEBAR_WIDTH)
             .min_size(170.0)
             .max_size(360.0)
@@ -250,7 +251,7 @@ impl HexplorerApp {
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt("hexplorer_sidebar_scroll")
+                    .id_salt("yex_sidebar_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.label(RichText::new("ACCESOS RÁPIDOS").size(11.0).weak());
@@ -283,6 +284,13 @@ impl HexplorerApp {
                                 }
                             });
                         }
+
+                        ui.add_space(2.0);
+                        let trash_response = sidebar_row(ui, LinkIcon::Trash, "Papelera", false);
+                        if trash_response.clicked() {
+                            open_trash = true;
+                        }
+                        trash_response.on_hover_text("Abrir la Papelera de reciclaje");
 
                         if !self.favorites.is_empty() {
                             ui.add_space(6.0);
@@ -460,6 +468,9 @@ impl HexplorerApp {
         }
         if open_network_dialog {
             self.open_network_dialog();
+        }
+        if open_trash {
+            self.open_trash_bin();
         }
         if let Some(path) = remove_network_link {
             self.config

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::app::HexplorerApp;
+use crate::app::YexApp;
 use crate::fs_ops::{self, TransferMode};
 use crate::native_clipboard;
 use crate::util::{count_elements, count_paths, paths_as_text};
@@ -57,7 +57,7 @@ pub(crate) fn clipboard_shortcut_from_events(
     shortcut
 }
 
-impl HexplorerApp {
+impl YexApp {
     pub(crate) fn has_file_clipboard(&self) -> bool {
         self.file_clipboard.is_some() || native_clipboard::is_file_list_available()
     }

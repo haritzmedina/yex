@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 use egui_extras::{Column, TableBuilder};
 
-use crate::app::HexplorerApp;
+use crate::app::YexApp;
 use crate::config::{ColumnSettings, ViewMode};
 use crate::fs_ops::EntryInfo;
 use crate::integrations::{self, AvailableIntegrations, IntegrationAction, TerminalShell};
@@ -209,7 +209,7 @@ pub(crate) fn folder_context_menu(
     action
 }
 
-impl HexplorerApp {
+impl YexApp {
     pub(crate) fn show_central(&mut self, ui: &mut egui::Ui) {
         let split_view = self.split_view;
         let focused_left = self.focused_left;
@@ -245,7 +245,7 @@ impl HexplorerApp {
                 if split_view {
                     let available = ui.available_width().max(320.0);
                     let max_left = (available - 180.0).max(240.0);
-                    let left = egui::Panel::left("hexplorer_split_left")
+                    let left = egui::Panel::left("yex_split_left")
                         .default_size((available * 0.5).max(200.0))
                         .min_size(160.0)
                         .max_size(max_left)
@@ -388,7 +388,7 @@ impl HexplorerApp {
         if egui::DragAndDrop::has_payload_of_type::<DragPayload>(ui.ctx()) {
             let pane_response = ui.interact(
                 pane_rect,
-                ui.scope_id().with(("hexplorer_pane_drop", tab_index)),
+                ui.scope_id().with(("yex_pane_drop", tab_index)),
                 Sense::hover(),
             );
             if let Some(payload) = egui::DragAndDrop::payload::<DragPayload>(ui.ctx())
@@ -546,7 +546,7 @@ impl Tab {
         let content_rect = ui.available_rect_before_wrap();
         let background = ui.interact(
             content_rect,
-            ui.scope_id().with("hexplorer_folder_background"),
+            ui.scope_id().with("yex_folder_background"),
             Sense::click(),
         );
         let mut folder_action = None;
@@ -676,7 +676,7 @@ impl Tab {
 
         let mut table = TableBuilder::new(ui)
             .id_salt((
-                "hexplorer_table",
+                "yex_table",
                 self.id,
                 search_active,
                 columns.size,
@@ -1047,7 +1047,7 @@ impl Tab {
         let scroll_offset = self.scroll_offset_for_row(ROW_HEIGHT);
 
         let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("hexplorer_list", self.id, search_active))
+            .id_salt(("yex_list", self.id, search_active))
             .auto_shrink([false, false]);
         if let Some(offset) = scroll_offset {
             scroll = scroll.vertical_scroll_offset(offset);
@@ -1298,7 +1298,7 @@ impl Tab {
         };
 
         let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("hexplorer_icons", self.id, search_active, large))
+            .id_salt(("yex_icons", self.id, search_active, large))
             .auto_shrink([false, false]);
         if let Some(offset) = scroll_offset {
             scroll = scroll.vertical_scroll_offset(offset);

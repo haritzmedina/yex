@@ -300,9 +300,11 @@ pub fn connect_share(
         CONNECT_UPDATE_PROFILE, NETRESOURCEW, RESOURCETYPE_DISK, WNetAddConnection2W,
     };
 
+    use zeroize::Zeroize;
+
     let mut remote_wide = wide_null(remote.trim_end_matches(['\\', '/']));
-    let user_wide = (!user.trim().is_empty()).then(|| wide_null(user.trim()));
-    let password_wide = user_wide.as_ref().map(|_| wide_null(password));
+    let mut user_wide = (!user.trim().is_empty()).then(|| wide_null(user.trim()));
+    let mut password_wide = user_wide.as_ref().map(|_| wide_null(password));
 
     let resource = NETRESOURCEW {
         dwType: RESOURCETYPE_DISK,
@@ -319,6 +321,12 @@ pub fn connect_share(
     let flags = if remember { CONNECT_UPDATE_PROFILE } else { 0 };
 
     let status = unsafe { WNetAddConnection2W(&resource, password_ptr, user_ptr, flags) };
+    if let Some(password) = password_wide.as_mut() {
+        password.zeroize();
+    }
+    if let Some(user) = user_wide.as_mut() {
+        user.zeroize();
+    }
     if status == 0 {
         Ok(())
     } else {

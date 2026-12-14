@@ -54,7 +54,7 @@ pub(crate) fn start_monitor(
     }
 
     let _ = thread::Builder::new()
-        .name("hexplorer-taskbar".to_owned())
+        .name("yex-taskbar".to_owned())
         .spawn(move || {
             let mut taskbar = TaskbarProgress::new(hwnd);
             loop {
@@ -208,7 +208,7 @@ pub(crate) fn notify_native(hwnd: isize, title: &str, body: &str, error: bool) {
         Anonymous: NOTIFYICONDATAW_0 { uTimeout: 6000 },
         ..Default::default()
     };
-    set_wide(&mut data.szTip, "hexplorer");
+    set_wide(&mut data.szTip, "yex");
     set_wide(&mut data.szInfoTitle, title);
     set_wide(&mut data.szInfo, body);
 

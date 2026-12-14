@@ -124,7 +124,7 @@ impl ThumbnailCache {
                         &data.rgba,
                     );
                     let texture = ctx.load_texture(
-                        format!("hexplorer_thumb_{}", self.lru.len()),
+                        format!("yex_thumb_{}", self.lru.len()),
                         image,
                         TextureOptions::LINEAR,
                     );
@@ -236,7 +236,7 @@ mod tests {
             .expect("reloj")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "hexplorer_thumbnail_test_{label}_{}_{}",
+            "yex_thumbnail_test_{label}_{}_{}",
             std::process::id(),
             stamp
         ));

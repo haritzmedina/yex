@@ -32,7 +32,7 @@ impl FileWatcher {
         let repaint_ctx = ctx.clone();
 
         thread::Builder::new()
-            .name("hexplorer-watcher".to_owned())
+            .name("yex-watcher".to_owned())
             .spawn(move || {
                 let debouncer = new_debouncer(WATCH_DEBOUNCE, move |result| {
                     let _ = event_sender.send(result);
@@ -41,7 +41,7 @@ impl FileWatcher {
                 let mut debouncer = match debouncer {
                     Ok(debouncer) => debouncer,
                     Err(err) => {
-                        eprintln!("hexplorer: no se pudo iniciar el observador de archivos: {err}");
+                        eprintln!("yex: no se pudo iniciar el observador de archivos: {err}");
                         return;
                     }
                 };
@@ -65,7 +65,7 @@ impl FileWatcher {
                         if !watched.iter().any(|existing| same_path(existing, path))
                             && let Err(err) = watcher.watch(path, RecursiveMode::NonRecursive)
                         {
-                            eprintln!("hexplorer: no se pudo vigilar «{}»: {err}", path.display());
+                            eprintln!("yex: no se pudo vigilar «{}»: {err}", path.display());
                         }
                     }
 
@@ -139,7 +139,7 @@ impl FileWatcher {
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    eprintln!("hexplorer: error del observador de archivos: {err}");
+                    eprintln!("yex: error del observador de archivos: {err}");
                 }
             }
         }

@@ -13,14 +13,13 @@ use semver::Version;
 use serde::Deserialize;
 use ureq::tls::{TlsConfig, TlsProvider};
 
-pub const GITHUB_REPO: &str = "haritzmedina/hexplorer";
-pub const GITHUB_URL: &str = "https://github.com/haritzmedina/hexplorer";
+pub const GITHUB_REPO: &str = "haritzmedina/yex";
+pub const GITHUB_URL: &str = "https://github.com/haritzmedina/yex";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/haritzmedina/hexplorer/releases/latest";
-const USER_AGENT: &str = "hexplorer";
-const UPDATE_ASSET: &str = "hexplorer.exe";
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/haritzmedina/yex/releases/latest";
+const USER_AGENT: &str = "yex";
+const UPDATE_ASSET: &str = "yex.exe";
 const MAX_RELEASE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -178,8 +177,7 @@ fn download_and_apply_update(download_url: &str, expected_size: u64) -> Result<(
         return Err("El archivo descargado no es un ejecutable PE válido.".to_owned());
     }
 
-    let temp_path =
-        std::env::temp_dir().join(format!("hexplorer-update-{}.exe", std::process::id()));
+    let temp_path = std::env::temp_dir().join(format!("yex-update-{}.exe", std::process::id()));
     fs::write(&temp_path, &bytes)
         .map_err(|err| format!("No se pudo guardar la actualización: {err}"))?;
 
@@ -193,7 +191,7 @@ fn download_and_apply_update(download_url: &str, expected_size: u64) -> Result<(
         .map_err(|err| format!("No se pudo localizar el ejecutable actual: {err}"))?;
     Command::new(exe)
         .spawn()
-        .map_err(|err| format!("No se pudo reiniciar hexplorer: {err}"))?;
+        .map_err(|err| format!("No se pudo reiniciar yex: {err}"))?;
 
     // La nueva instancia ya está en marcha; cerramos la anterior.
     std::process::exit(0);
@@ -217,12 +215,12 @@ mod tests {
     #[test]
     fn release_versions_accept_optional_v_prefix() {
         assert_eq!(
-            parse_release_version("v0.7.0").unwrap(),
-            Version::new(0, 7, 0)
+            parse_release_version("v0.8.0").unwrap(),
+            Version::new(0, 8, 0)
         );
         assert_eq!(
-            parse_release_version("0.7.1").unwrap(),
-            Version::new(0, 7, 1)
+            parse_release_version("0.8.1").unwrap(),
+            Version::new(0, 8, 1)
         );
         assert!(parse_release_version("release-latest").is_err());
     }

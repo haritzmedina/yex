@@ -557,7 +557,7 @@ mod tests {
             .expect("reloj")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "hexplorer_integration_test_{label}_{}_{}",
+            "yex_integration_test_{label}_{}_{}",
             std::process::id(),
             stamp
         ));

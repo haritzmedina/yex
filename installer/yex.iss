@@ -1,0 +1,193 @@
+; Genera yex-setup.exe con Inno Setup 6 o superior.
+; Compilar desde el IDE de Inno Setup o con:
+;   iscc.exe installer\yex.iss
+
+#define MyAppName "yex"
+#define MyAppVersion "0.8.0"
+#define MyAppPublisher "yex"
+#define MyAppExeName "yex.exe"
+#define MyAppId "{{6E2E0F5A-7B2C-4A91-9D3B-2F6A1C8E4B77}"
+
+[Setup]
+AppId={#MyAppId}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+DefaultDirName={localappdata}\Programs\yex
+DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+OutputDir=..\dist
+OutputBaseFilename=yex-setup
+SetupIconFile=..\assets\icon.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+CloseApplications=yes
+RestartApplications=no
+VersionInfoVersion=0.8.0.0
+VersionInfoProductVersion=0.8.0.0
+VersionInfoDescription=Instalador de yex
+VersionInfoCompany=yex
+
+[Languages]
+Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{userprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Comment: "Explorador de archivos yex"
+Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "Explorador de archivos yex"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInYex"; ValueType: string; ValueName: ""; ValueData: "Abrir con yex"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInYex"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInYex\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInYex"; ValueType: string; ValueName: ""; ValueData: "Abrir con yex"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInYex"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInYex\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%V"""
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,yex}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  EnvironmentKey = 'Environment';
+
+function TrimPathDir(const Value: String): String;
+begin
+  Result := Trim(Value);
+  while (Length(Result) > 0) and
+    ((Result[Length(Result)] = '\') or (Result[Length(Result)] = '/')) do
+    Delete(Result, Length(Result), 1);
+end;
+
+function PathContains(const PathValue, Directory: String): Boolean;
+var
+  Rest, Part, Normalized: String;
+  Separator: Integer;
+begin
+  Result := False;
+  Normalized := TrimPathDir(Directory);
+  Rest := PathValue;
+  while Rest <> '' do
+  begin
+    Separator := Pos(';', Rest);
+    if Separator = 0 then
+    begin
+      Part := Rest;
+      Rest := '';
+    end
+    else
+    begin
+      Part := Copy(Rest, 1, Separator - 1);
+      Delete(Rest, 1, Separator);
+    end;
+    if CompareText(TrimPathDir(Part), Normalized) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+procedure AddToUserPath;
+var
+  PathValue: String;
+begin
+  if not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', PathValue) then
+    PathValue := '';
+  if PathContains(PathValue, ExpandConstant('{app}')) then
+    Exit;
+  if PathValue <> '' then
+    PathValue := PathValue + ';';
+  PathValue := PathValue + ExpandConstant('{app}');
+  RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', PathValue);
+end;
+
+procedure RemoveFromUserPath;
+var
+  PathValue, NewValue, Rest, Part, Normalized: String;
+  Separator: Integer;
+begin
+  if not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', PathValue) then
+    Exit;
+  Normalized := TrimPathDir(ExpandConstant('{app}'));
+  NewValue := '';
+  Rest := PathValue;
+  while Rest <> '' do
+  begin
+    Separator := Pos(';', Rest);
+    if Separator = 0 then
+    begin
+      Part := Rest;
+      Rest := '';
+    end
+    else
+    begin
+      Part := Copy(Rest, 1, Separator - 1);
+      Delete(Rest, 1, Separator);
+    end;
+    if (Part <> '') and (CompareText(TrimPathDir(Part), Normalized) <> 0) then
+    begin
+      if NewValue <> '' then
+        NewValue := NewValue + ';';
+      NewValue := NewValue + Part;
+    end;
+  end;
+  if NewValue <> PathValue then
+    RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', NewValue);
+end;
+
+procedure RemoveLegacyEntries;
+begin
+  if RegKeyExists(HKCU, 'Software\Classes\Directory\shell\OpenInHexplorer') then
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Directory\shell\OpenInHexplorer');
+  if RegKeyExists(HKCU, 'Software\Classes\Directory\Background\shell\OpenInHexplorer') then
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Directory\Background\shell\OpenInHexplorer');
+end;
+
+procedure SetShortcutHotkey(const ShortcutPath: String);
+var
+  Shell: Variant;
+  Shortcut: Variant;
+begin
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Shortcut := Shell.CreateShortcut(ShortcutPath);
+    Shortcut.Hotkey := 'CTRL+ALT+H';
+    Shortcut.Save;
+  except
+    Log('No se pudo asignar el atajo Ctrl+Alt+H a ' + ShortcutPath);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ShortcutPath: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    AddToUserPath;
+    RemoveLegacyEntries;
+    ShortcutPath := ExpandConstant('{userprograms}\yex.lnk');
+    if FileExists(ShortcutPath) then
+      SetShortcutHotkey(ShortcutPath);
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    RemoveFromUserPath;
+    RemoveLegacyEntries;
+  end;
+end;

@@ -22,10 +22,12 @@ use crate::native_clipboard;
 use crate::network;
 use crate::preview::{self, PreviewContent, PreviewData, PreviewMessage};
 use crate::search::{self, SearchMessage, SearchTask};
+use crate::shell;
 use crate::state::clipboard::{ClipboardShortcut, FileClipboard, clipboard_shortcut_from_events};
 use crate::state::tab::{ContextAction, SearchState, Tab, TabAction};
 use crate::taskbar::TransferTelemetry;
 use crate::thumbnails::ThumbnailCache;
+use crate::trash_bin::TrashBinMessage;
 use crate::ui::modals::{
     CloseConfirmationState, ConflictState, DefenderResultState, Dialog, PropertiesState,
     SettingsSection, SmbLoginState,
@@ -33,6 +35,7 @@ use crate::ui::modals::{
 use crate::ui::sidebar::{QuickLink, default_quick_links, favorites_from_config};
 use crate::ui::theme::{apply_theme, chrome_bg, content_bg, detect_system_dark, effective_dark};
 use crate::ui::toolbar::ToolbarAction;
+use crate::ui::trash_bin::TrashBinState;
 use crate::ui::views::{DragPayload, pinned_key};
 use crate::undo::{self, UndoAction};
 use crate::updater::{self, UpdateInfo, UpdateMessage, UpdateStatus};
@@ -46,7 +49,7 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
 const DEBOUNCE_REPAINT: Duration = Duration::from_millis(50);
 
-pub struct HexplorerApp {
+pub struct YexApp {
     pub(crate) ctx: egui::Context,
     pub(crate) config: Config,
     pub(crate) tabs: Vec<Tab>,
@@ -105,11 +108,15 @@ pub struct HexplorerApp {
     pub(crate) transfer_panel_minimized: bool,
     pub(crate) undo_stack: VecDeque<UndoAction>,
     pub(crate) undo_in_progress: bool,
+    pub(crate) restore_pending: bool,
     pub(crate) update_tx: Sender<UpdateMessage>,
     pub(crate) update_rx: Receiver<UpdateMessage>,
     pub(crate) update_status: UpdateStatus,
     pub(crate) update_info: Option<UpdateInfo>,
     pub(crate) update_dialog_open: bool,
+    pub(crate) trash_bin: Option<TrashBinState>,
+    pub(crate) trash_bin_tx: Sender<TrashBinMessage>,
+    pub(crate) trash_bin_rx: Receiver<TrashBinMessage>,
     pub(crate) transfer_registry: Arc<Mutex<Vec<Arc<TransferTelemetry>>>>,
     pub(crate) taskbar_monitor_running: Arc<AtomicBool>,
     pub(crate) transfers_in_flight: Arc<AtomicUsize>,
@@ -118,7 +125,7 @@ pub struct HexplorerApp {
     pub(crate) ui_suspended: Arc<AtomicBool>,
 }
 
-impl HexplorerApp {
+impl YexApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         initial_path: Option<PathBuf>,
@@ -127,6 +134,10 @@ impl HexplorerApp {
         let ctx = cc.egui_ctx.clone();
         let file_watcher = FileWatcher::new(&ctx).ok();
         let config = Config::load();
+        let restore_session = initial_path.is_none()
+            && config.restore_session
+            && !config.last_session_tabs.is_empty();
+        let session_tabs = config.last_session_tabs.clone();
         let system_dark = detect_system_dark();
         let dark_mode = effective_dark(config.theme, system_dark);
         apply_theme(&ctx, dark_mode);
@@ -136,6 +147,7 @@ impl HexplorerApp {
         let (preview_tx, preview_rx) = mpsc::channel();
         let (integration_tx, integration_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
+        let (trash_bin_tx, trash_bin_rx) = mpsc::channel();
         let favorites = favorites_from_config(&config);
         let hwnd = cc
             .window_handle()
@@ -204,11 +216,15 @@ impl HexplorerApp {
             transfer_panel_minimized: false,
             undo_stack: VecDeque::new(),
             undo_in_progress: false,
+            restore_pending: restore_session,
             update_tx,
             update_rx,
             update_status: UpdateStatus::Idle,
             update_info: None,
             update_dialog_open: false,
+            trash_bin: None,
+            trash_bin_tx,
+            trash_bin_rx,
             transfer_registry: Arc::new(Mutex::new(Vec::new())),
             taskbar_monitor_running: Arc::new(AtomicBool::new(false)),
             transfers_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -223,6 +239,9 @@ impl HexplorerApp {
             && let Some(tab) = app.tabs.first_mut()
         {
             tab.pending_select = Some(select);
+        }
+        if restore_session {
+            fs_ops::spawn_filter_session_tabs(app.ctx.clone(), app.fs_tx.clone(), session_tabs);
         }
         app.request_drives();
         app.refresh_available_integrations();
@@ -596,6 +615,26 @@ impl HexplorerApp {
                             }
                         }
                         Err(error) => self.set_error(error),
+                    }
+                }
+                FsMessage::SessionTabsLoaded { paths } => {
+                    if !self.restore_pending {
+                        continue;
+                    }
+                    self.restore_pending = false;
+                    if paths.is_empty() {
+                        continue;
+                    }
+                    for tab in &mut self.tabs {
+                        tab.cancel_search();
+                    }
+                    self.tabs.clear();
+                    self.active_tab = 0;
+                    self.secondary_tab = 0;
+                    self.split_view = false;
+                    self.focused_left = true;
+                    for path in paths {
+                        self.open_new_tab(path);
                     }
                 }
                 FsMessage::PropertiesLoaded { request_id, result } => {
@@ -1630,7 +1669,7 @@ impl HexplorerApp {
                             &rgba,
                         );
                         Some(self.ctx.load_texture(
-                            format!("hexplorer_preview_{request_id}"),
+                            format!("yex_preview_{request_id}"),
                             color_image,
                             egui::TextureOptions::LINEAR,
                         ))
@@ -1905,6 +1944,7 @@ impl HexplorerApp {
             || self.settings_open
             || self.properties.is_some()
             || self.smb_login.is_some()
+            || self.trash_bin.is_some()
             || !self.conflicts.is_empty()
             || self.close_confirmation.is_some()
         {
@@ -2117,11 +2157,14 @@ impl HexplorerApp {
                 self.open_new_folder_dialog(parent);
             }
             if properties {
-                let path = self.tabs[active_tab]
-                    .selected_entry()
-                    .map(|entry| entry.path.clone())
-                    .unwrap_or_else(|| self.tabs[active_tab].current_dir.clone());
-                self.open_properties(path);
+                let mut selected: Vec<PathBuf> =
+                    self.tabs[active_tab].selected.iter().cloned().collect();
+                selected.sort_by_key(|path| path.to_string_lossy().to_lowercase());
+                if selected.is_empty() {
+                    self.open_properties(self.tabs[active_tab].current_dir.clone());
+                } else {
+                    self.open_native_properties(selected);
+                }
             }
 
             match clipboard_shortcut {
@@ -2200,7 +2243,7 @@ impl HexplorerApp {
         let dark_mode = self.dark_mode;
         let chrome = chrome_bg(dark_mode);
 
-        egui::Panel::bottom("hexplorer_status")
+        egui::Panel::bottom("yex_status")
             .frame(
                 egui::Frame::NONE
                     .fill(chrome)
@@ -2464,7 +2507,7 @@ impl HexplorerApp {
         let chrome = chrome_bg(dark_mode);
         let selection_count = self.active().selected.len();
 
-        egui::Panel::right("hexplorer_preview")
+        egui::Panel::right("yex_preview")
             .default_size(360.0)
             .min_size(250.0)
             .max_size(680.0)
@@ -2571,7 +2614,7 @@ impl HexplorerApp {
                                 ui.add_space(4.0);
                             }
                             egui::ScrollArea::both()
-                                .id_salt("hexplorer_preview_text")
+                                .id_salt("yex_preview_text")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.add(
@@ -2670,6 +2713,30 @@ impl HexplorerApp {
         }
     }
 
+    pub(crate) fn open_native_properties(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let tx = self.fs_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("yex-properties".to_owned())
+            .spawn(move || {
+                if let Err(error) = shell::show_properties_many(&paths) {
+                    let _ = tx.send(FsMessage::Notice {
+                        text: error,
+                        is_error: true,
+                    });
+                    ctx.request_repaint();
+                }
+            });
+        if let Err(error) = spawned {
+            self.set_error(format!(
+                "No se pudo abrir el diálogo de propiedades de Windows: {error}"
+            ));
+        }
+    }
+
     pub(crate) fn open_properties(&mut self, path: PathBuf) {
         if let Some(previous) = self.properties.take() {
             previous.cancel.store(true, AtomicOrdering::Relaxed);
@@ -2744,6 +2811,7 @@ impl HexplorerApp {
             || self.update_dialog_open
             || self.properties.is_some()
             || self.smb_login.is_some()
+            || self.trash_bin.is_some()
             || !self.conflicts.is_empty()
             || self.defender_result.is_some()
             || self.close_confirmation.is_some()
@@ -2766,6 +2834,7 @@ impl HexplorerApp {
     }
 
     pub(crate) fn continue_in_background(&mut self) {
+        self.persist_session();
         while let Some(queued) = self.transfer_queue.pop_front() {
             self.start_transfer(queued);
         }
@@ -2786,7 +2855,7 @@ impl HexplorerApp {
         let hwnd = self.window_hwnd;
 
         let spawned = std::thread::Builder::new()
-            .name("hexplorer-background-close".to_owned())
+            .name("yex-background-close".to_owned())
             .spawn(move || {
                 while in_flight.load(AtomicOrdering::Acquire) > 0 {
                     std::thread::sleep(Duration::from_millis(100));
@@ -2836,6 +2905,24 @@ impl HexplorerApp {
 
     pub(crate) fn restore_view_focus(&mut self) {
         self.ctx.memory_mut(|memory| memory.stop_text_input());
+    }
+
+    fn persist_session(&mut self) {
+        // Si el filtrado de la sesión anterior aún no ha terminado, no la
+        // sobrescribimos con la pestaña provisional de arranque.
+        if self.restore_pending {
+            self.config.save_blocking();
+            return;
+        }
+
+        let mut seen = HashSet::new();
+        self.config.last_session_tabs = self
+            .tabs
+            .iter()
+            .filter(|tab| seen.insert(tab.current_dir.to_string_lossy().to_lowercase()))
+            .map(|tab| tab.current_dir.clone())
+            .collect();
+        self.config.save_blocking();
     }
 
     pub(crate) fn visibility_options(&self) -> VisibilityOptions {
@@ -2893,7 +2980,7 @@ impl HexplorerApp {
     }
 }
 
-impl eframe::App for HexplorerApp {
+impl eframe::App for YexApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let minimized = self
             .ctx
@@ -2911,6 +2998,7 @@ impl eframe::App for HexplorerApp {
         self.poll_preview_messages();
         self.poll_integration_messages();
         self.poll_update_messages();
+        self.poll_trash_bin_messages();
         self.thumbnails.poll(&self.ctx);
         self.poll_file_watcher();
         self.handle_shortcuts();
@@ -2931,6 +3019,7 @@ impl eframe::App for HexplorerApp {
             self.show_defender_result();
             self.show_smb_login();
             self.show_conflict();
+            self.show_trash_bin();
         }
         self.show_close_confirmation();
         self.maybe_start_native_drag(frame);
@@ -2942,6 +3031,10 @@ impl eframe::App for HexplorerApp {
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         self.content_bg().to_normalized_gamma_f32()
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist_session();
     }
 }
 
@@ -3002,10 +3095,10 @@ fn initial_directory() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("C:\\"))
 }
 
-/// Inicia otra instancia de hexplorer en la carpeta indicada.
+/// Inicia otra instancia de yex en la carpeta indicada.
 pub(crate) fn open_new_window(path: &Path) -> Result<(), String> {
     let exe = env::current_exe()
-        .map_err(|err| format!("No se pudo localizar el ejecutable de hexplorer: {err}"))?;
+        .map_err(|err| format!("No se pudo localizar el ejecutable de yex: {err}"))?;
     Command::new(exe)
         .arg(path)
         .spawn()

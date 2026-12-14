@@ -1,4 +1,4 @@
-//! Configuración persistente en `%APPDATA%\hexplorer\config.toml`.
+//! Configuración persistente en `%APPDATA%\yex\config.toml`.
 
 use std::env;
 use std::fs::{self, File};
@@ -119,6 +119,10 @@ pub struct Config {
     pub transfer_details: bool,
     /// Comprueba si hay actualizaciones al iniciar la aplicación.
     pub auto_check_updates: bool,
+    /// Reabre las pestañas de la última sesión al iniciar sin argumentos.
+    pub restore_session: bool,
+    /// Carpetas de las pestañas abiertas al cerrar la última sesión.
+    pub last_session_tabs: Vec<PathBuf>,
 }
 
 impl Default for Config {
@@ -136,6 +140,8 @@ impl Default for Config {
             network_links: Vec::new(),
             transfer_details: false,
             auto_check_updates: true,
+            restore_session: false,
+            last_session_tabs: Vec::new(),
         }
     }
 }
@@ -151,7 +157,7 @@ impl Config {
             Ok(config) => config,
             Err(err) => {
                 eprintln!(
-                    "hexplorer: no se pudo leer «{}»: {err}. Se usarán los valores por defecto.",
+                    "yex: no se pudo leer «{}»: {err}. Se usarán los valores por defecto.",
                     path.display()
                 );
                 Self::default()
@@ -165,30 +171,60 @@ impl Config {
         let Some(sender) = writer_sender() else {
             return;
         };
-        if let Err(err) = sender.send(self.clone()) {
-            eprintln!("hexplorer: el escritor de configuración no está disponible: {err}");
+        if let Err(err) = sender.send(ConfigWrite {
+            config: self.clone(),
+            done: None,
+        }) {
+            eprintln!("yex: el escritor de configuración no está disponible: {err}");
+        }
+    }
+
+    /// Guarda al cerrar. La petición se encola detrás de los guardados
+    /// pendientes y la UI espera a que el hilo escritor termine.
+    pub fn save_blocking(&self) {
+        let Some(sender) = writer_sender() else {
+            return;
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        if let Err(err) = sender.send(ConfigWrite {
+            config: self.clone(),
+            done: Some(done_tx),
+        }) {
+            eprintln!("yex: no se pudo encolar el guardado final: {err}");
+            return;
+        }
+        if let Ok(Err(err)) = done_rx.recv() {
+            eprintln!("yex: no se pudo guardar la configuración al cerrar: {err}");
         }
     }
 }
 
-static CONFIG_WRITER: OnceLock<Option<Sender<Config>>> = OnceLock::new();
+struct ConfigWrite {
+    config: Config,
+    done: Option<Sender<Result<(), String>>>,
+}
 
-fn writer_sender() -> Option<&'static Sender<Config>> {
+static CONFIG_WRITER: OnceLock<Option<Sender<ConfigWrite>>> = OnceLock::new();
+
+fn writer_sender() -> Option<&'static Sender<ConfigWrite>> {
     CONFIG_WRITER
         .get_or_init(|| {
-            let (sender, receiver) = mpsc::channel::<Config>();
+            let (sender, receiver) = mpsc::channel::<ConfigWrite>();
             match thread::Builder::new()
-                .name("hexplorer-config-writer".to_owned())
+                .name("yex-config-writer".to_owned())
                 .spawn(move || {
-                    while let Ok(config) = receiver.recv() {
-                        if let Err(err) = save_config(&config) {
-                            eprintln!("hexplorer: no se pudo guardar la configuración: {err}");
+                    while let Ok(request) = receiver.recv() {
+                        let result = save_config(&request.config);
+                        if let Some(done) = request.done {
+                            let _ = done.send(result);
+                        } else if let Err(err) = result {
+                            eprintln!("yex: no se pudo guardar la configuración: {err}");
                         }
                     }
                 }) {
                 Ok(_) => Some(sender),
                 Err(err) => {
-                    eprintln!("hexplorer: no se pudo iniciar el escritor de configuración: {err}");
+                    eprintln!("yex: no se pudo iniciar el escritor de configuración: {err}");
                     None
                 }
             }
@@ -197,6 +233,11 @@ fn writer_sender() -> Option<&'static Sender<Config>> {
 }
 
 fn save_config(config: &Config) -> Result<(), String> {
+    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     let path = config_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -235,7 +276,7 @@ pub fn config_path() -> PathBuf {
         })
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
 
-    base.join("hexplorer").join("config.toml")
+    base.join("yex").join("config.toml")
 }
 
 #[cfg(test)]
@@ -247,7 +288,7 @@ mod tests {
     fn config_path_is_absolute_and_outside_the_working_directory() {
         let path = config_path();
         assert!(path.is_absolute());
-        assert!(path.ends_with(Path::new("hexplorer").join("config.toml")));
+        assert!(path.ends_with(Path::new("yex").join("config.toml")));
     }
 
     #[test]
@@ -257,7 +298,7 @@ mod tests {
             .expect("reloj")
             .as_nanos();
         let directory = env::temp_dir().join(format!(
-            "hexplorer_config_atomic_test_{}_{}",
+            "yex_config_atomic_test_{}_{}",
             std::process::id(),
             stamp
         ));
@@ -305,6 +346,11 @@ mod tests {
             network_links: vec![PathBuf::from(r"\\servidor\recurso")],
             transfer_details: true,
             auto_check_updates: false,
+            restore_session: true,
+            last_session_tabs: vec![
+                PathBuf::from(r"C:\Users\demo\Documentos"),
+                PathBuf::from(r"D:\Proyectos"),
+            ],
         };
 
         let text = toml::to_string_pretty(&config).expect("serializar configuración");
@@ -329,5 +375,7 @@ mod tests {
         assert!(!loaded.integrations.terminal);
         assert_eq!(loaded.network_links, config.network_links);
         assert!(loaded.transfer_details);
+        assert!(loaded.restore_session);
+        assert_eq!(loaded.last_session_tabs, config.last_session_tabs);
     }
 }

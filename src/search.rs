@@ -91,11 +91,48 @@ fn run_search(
 ) -> Option<Result<SearchOutcome, String>> {
     let tab_id = task.tab_id;
     let request_id = task.request_id;
-    let root = task.root.as_path();
-    let query = task.query.as_str();
-    let visibility = task.visibility;
-    let cancel = task.cancel.as_ref();
+    let mut last_progress = Instant::now();
 
+    run_search_inner(
+        &task.root,
+        &task.query,
+        task.visibility,
+        MAX_RESULTS,
+        task.cancel.as_ref(),
+        |found| {
+            if last_progress.elapsed() >= PROGRESS_INTERVAL {
+                last_progress = Instant::now();
+                let _ = tx.send(SearchMessage::Progress {
+                    tab_id,
+                    request_id,
+                    found,
+                });
+                ctx.request_repaint();
+            }
+        },
+    )
+}
+
+/// Ejecuta una búsqueda completa desde el hilo que llama. La usa el modo CLI.
+pub fn search_blocking(
+    root: &Path,
+    query: &str,
+    visibility: VisibilityOptions,
+    max_results: usize,
+) -> Result<SearchOutcome, String> {
+    let cancel = AtomicBool::new(false);
+    run_search_inner(root, query, visibility, max_results.max(1), &cancel, |_| {})
+        .ok_or_else(|| "La búsqueda se canceló.".to_owned())?
+}
+
+fn run_search_inner(
+    root: &Path,
+    query: &str,
+    visibility: VisibilityOptions,
+    max_results: usize,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(usize),
+) -> Option<Result<SearchOutcome, String>> {
     let query = query.trim();
     if query.is_empty() {
         return Some(Err("La búsqueda está vacía.".to_owned()));
@@ -119,7 +156,6 @@ fn run_search(
     let mut entries = Vec::new();
     let mut errors = 0usize;
     let mut truncated = false;
-    let mut last_progress = Instant::now();
 
     let mut builder = WalkBuilder::new(root);
     builder.hidden(!visibility.show_hidden);
@@ -171,17 +207,9 @@ fn run_search(
             }
         }
 
-        if last_progress.elapsed() >= PROGRESS_INTERVAL {
-            last_progress = Instant::now();
-            let _ = tx.send(SearchMessage::Progress {
-                tab_id,
-                request_id,
-                found: entries.len(),
-            });
-            ctx.request_repaint();
-        }
+        on_progress(entries.len());
 
-        if entries.len() >= MAX_RESULTS {
+        if entries.len() >= max_results {
             truncated = true;
             break;
         }
@@ -216,7 +244,7 @@ mod tests {
             .expect("reloj")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "hexplorer_search_test_{label}_{}_{}",
+            "yex_search_test_{label}_{}_{}",
             std::process::id(),
             stamp
         ));

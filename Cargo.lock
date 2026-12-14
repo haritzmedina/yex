@@ -1796,38 +1796,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
-name = "hexplorer"
-version = "0.7.0"
-dependencies = [
- "arboard",
- "chrono",
- "clipboard-win",
- "dark-light",
- "dirs",
- "drag",
- "eframe",
- "egui_extras",
- "globset",
- "ignore",
- "image",
- "notify-debouncer-mini",
- "open",
- "raw-window-handle",
- "self-replace",
- "semver",
- "serde",
- "serde_json",
- "sysinfo",
- "toml 1.2.3+spec-1.1.0",
- "trash",
- "ureq",
- "walkdir",
- "windows 0.62.2",
- "windows-sys 0.61.2",
- "winresource",
-]
-
-[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4879,6 +4847,39 @@ name = "xxhash-rust"
 version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
+
+[[package]]
+name = "yex"
+version = "0.8.0"
+dependencies = [
+ "arboard",
+ "chrono",
+ "clipboard-win",
+ "dark-light",
+ "dirs",
+ "drag",
+ "eframe",
+ "egui_extras",
+ "globset",
+ "ignore",
+ "image",
+ "notify-debouncer-mini",
+ "open",
+ "raw-window-handle",
+ "self-replace",
+ "semver",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "toml 1.2.3+spec-1.1.0",
+ "trash",
+ "ureq",
+ "walkdir",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
+ "winresource",
+ "zeroize",
+]
 
 [[package]]
 name = "yoke"

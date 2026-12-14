@@ -121,11 +121,7 @@ impl FileIconCache {
         );
         let id = self.next_texture_id;
         self.next_texture_id = self.next_texture_id.wrapping_add(1);
-        ctx.load_texture(
-            format!("hexplorer_file_icon_{id}"),
-            image,
-            TextureOptions::LINEAR,
-        )
+        ctx.load_texture(format!("yex_file_icon_{id}"), image, TextureOptions::LINEAR)
     }
 }
 

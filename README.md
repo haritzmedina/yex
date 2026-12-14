@@ -1,11 +1,11 @@
-# hexplorer
+# yex
 
 Explorador de archivos ligero y ultrarrápido para Windows, escrito en Rust con
 `eframe`/`egui`.
 
-Repositorio: <https://github.com/haritzmedina/hexplorer>
+Repositorio: <https://github.com/haritzmedina/yex>
 
-## Estado actual: Fase 14 completada
+## Estado actual: Fase 15 completada
 
 ### Navegación
 
@@ -23,7 +23,7 @@ Repositorio: <https://github.com/haritzmedina/hexplorer>
   servidor. Las rutas UNC no se registran en `notify` y las miniaturas de red se
   cargan con menos concurrencia.
 - Sección **RED** en la barra lateral, con **+ Conectar** para rutas UNC o
-  `smb://`, enlaces guardados en `%APPDATA%\hexplorer\config.toml` y menú
+  `smb://`, enlaces guardados en `%APPDATA%\yex\config.toml` y menú
   contextual para abrirlos o eliminarlos.
 - Si Windows devuelve un error de acceso o inicio de sesión (5, 86, 1326 o 1909),
   se muestra un diálogo SMB con usuario, contraseña y opción de recordar las
@@ -45,7 +45,12 @@ Repositorio: <https://github.com/haritzmedina/hexplorer>
 - Accesos rápidos de Windows (Inicio, Escritorio, Descargas, Documentos,
   Imágenes, Música y Vídeos) y unidades con su etiqueta de volumen real.
 - Carpetas fijadas en `FIJADOS`, con opción de fijar o desfijar desde el menú
-  contextual y desde Ajustes. Se guardan en `%APPDATA%\hexplorer\config.toml`.
+  contextual y desde Ajustes. Se guardan en `%APPDATA%\yex\config.toml`.
+- Entrada **Papelera** en la barra lateral: lista los elementos en segundo plano
+  con nombre, ubicación original, fecha de eliminación y tamaño, y permite
+  restaurarlos, eliminarlos permanentemente o vaciar la papelera con confirmación.
+- Restauración opcional de las pestañas de la última sesión al arrancar sin
+  argumentos (`restore_session` y `last_session_tabs` en `config.toml`).
 - Pestañas con forma real, cierre `×` integrado y barra superior con iconos y
   tooltips para navegación, búsqueda recursiva, vista previa, modo de vista y
   ajustes.
@@ -58,7 +63,7 @@ Repositorio: <https://github.com/haritzmedina/hexplorer>
   `.exe`, `.ico` y `.lnk`. Si falla, se usan los iconos vectoriales internos.
 - Drag & drop externo: recibe archivos de Explorer/Chrome con resaltado del
   destino (carpeta actual o carpeta bajo el cursor) y permite arrastrar la
-  selección fuera de hexplorer hacia otras aplicaciones.
+  selección fuera de yex hacia otras aplicaciones.
 - En Detalles, columnas opcionales de tamaño, fecha de modificación, fecha de
   creación y tipo, configurables desde la cabecera o desde Ajustes.
 - Tabla virtualizada y cuadrícula virtualizada, ambas ordenables.
@@ -120,7 +125,7 @@ Repositorio: <https://github.com/haritzmedina/hexplorer>
 - Detección automática al arrancar y botón **Detectar programas** en Ajustes.
   Se buscan `Program Files`, `Program Files (x86)`, `LOCALAPPDATA` y el `PATH`.
 - Cada integración se puede activar o desactivar y su ruta editar manualmente;
-  todo se guarda en `%APPDATA%\hexplorer\config.toml`.
+  todo se guarda en `%APPDATA%\yex\config.toml`.
 - El menú contextual solo muestra integraciones activas cuyo ejecutable existe.
 - **7-Zip**: abrir archivos comprimidos, extraer aquí o en una carpeta con el
   nombre del archivo, añadir a un `.7z` y abrir el asistente de compresión.
@@ -142,8 +147,10 @@ Repositorio: <https://github.com/haritzmedina/hexplorer>
   progreso.
 - Los iconos grandes cargan miniaturas de imágenes en segundo plano con una
   caché LRU de 200 texturas como máximo.
-- `Alt+Enter` o **Propiedades** en el menú contextual abre un modal con ruta,
-  tipo, tamaño exacto, fechas de creación/modificación/acceso y atributos.
+- `Alt+Enter` abre directamente el diálogo nativo de **Propiedades de Windows**
+  para la selección (uno o varios elementos). El menú contextual conserva
+  **Propiedades** con el modal interno de ruta, tipo, tamaño exacto, fechas y
+  atributos.
 - El tamaño de una carpeta se calcula recursivamente en un hilo de trabajo y
   puede cancelarse al cerrar el diálogo.
 
@@ -170,7 +177,8 @@ Repositorio: <https://github.com/haritzmedina/hexplorer>
 - Tema **Sistema** (detectado con `dark-light`), **Claro** u **Oscuro** mediante
   botones segmentados.
 - Interruptores estilo Windows 11 para visibilidad de archivos ocultos y del
-  sistema, extensiones conocidas, carpetas primero, columnas e integraciones.
+  sistema, extensiones conocidas, carpetas primero, columnas, integraciones y
+  **Restaurar pestañas al iniciar** (desactivado por defecto).
 - Filas de ajuste con título y descripción a la izquierda y control a la derecha,
   separadas por divisores sutiles. Las integraciones muestran **Detectado** o
   **No encontrado** con estado visual verde/gris.
@@ -191,7 +199,8 @@ Repositorio: <https://github.com/haritzmedina/hexplorer>
 Toda la E/S (lectura de directorios, observación del sistema de archivos,
 etiquetas de volumen, detección de programas, importación de accesos de Windows,
 búsqueda, miniaturas, cálculo del tamaño de carpetas, análisis de Defender,
-transferencias por bloques con telemetría, drag & drop, papelera, borrado,
+transferencias por bloques con telemetría, drag & drop, papelera, listado y
+acciones de la Papelera de reciclaje, filtrado de la sesión anterior, borrado,
 renombrado, previsualizaciones, apertura de archivos y portapapeles) se ejecuta
 en hilos de trabajo. La configuración se guarda de forma atómica mediante un
 escritor dedicado. La UI solo recibe mensajes y repinta cuando llegan resultados.
@@ -223,13 +232,13 @@ escritor dedicado. La UI solo recibe mensajes y repinta cuando llegan resultados
 | `Ctrl+Shift+F` | Activar/desactivar búsqueda recursiva |
 | `Alt+P` | Mostrar/ocultar vista previa |
 | `Ctrl+L` / `Alt+D` | Enfocar la barra de ruta |
-| `Alt+Enter` | Propiedades del elemento seleccionado |
+| `Alt+Enter` | Propiedades nativas de Windows de la selección |
 | `Ctrl+T` / `Ctrl+W` | Nueva pestaña / cerrar pestaña |
 | `Ctrl+N` | Abrir una ventana nueva |
 | `Ctrl+Tab` | Cambiar de pestaña |
 | `Ctrl+F` | Enfocar y seleccionar el filtro o búsqueda |
 | Escribir letras/números | Salto rápido al primer elemento que empieza por el prefijo |
-| `Ctrl+Alt+H` | Abrir hexplorer globalmente (con el acceso directo instalado) |
+| `Ctrl+Alt+H` | Abrir yex globalmente (con el acceso directo instalado) |
 
 ## Ejecutar
 
@@ -242,20 +251,43 @@ También acepta archivos, rutas UNC, URLs `smb://` y el formato de Explorer,
 abriendo la carpeta padre con el elemento seleccionado:
 
 ```powershell
-hexplorer.exe "C:\ruta\archivo.txt"
-hexplorer.exe /select,"C:\ruta\archivo.txt"
-hexplorer.exe "\\servidor\recurso"
-hexplorer.exe "smb://servidor/recurso"
+yex.exe "C:\ruta\archivo.txt"
+yex.exe /select,"C:\ruta\archivo.txt"
+yex.exe "\\servidor\recurso"
+yex.exe "smb://servidor/recurso"
 ```
 
-El instalador registra **Abrir en hexplorer** en el menú contextual de carpetas
+El instalador registra **Abrir con yex** en el menú contextual de carpetas
 y del fondo de una carpeta, solo para el usuario actual (`HKCU`). No cambia la
 asociación predeterminada del Explorador de Windows.
 
+## CLI headless
+
+Los subcomandos siguientes no abren ninguna ventana, imprimen en `stdout` y
+salen con código `0` o `1` si hay error. Son útiles para scripts y agentes de IA:
+
+```powershell
+yex ls <ruta> [--json] [--hidden] [--sort name|size|date]
+yex search <ruta> <patrón> [--json] [--max-results N]
+yex info <ruta> [--json]
+```
+
+`--json` devuelve un objeto con la ruta, el recuento y una lista de entradas con
+nombre, ruta, tipo, tamaño y fechas ISO 8601. `search` mantiene la semántica de la
+búsqueda de la interfaz (subcadena o comodines `*` y `?`) y reutiliza el motor de
+`src/search.rs`. `info` incluye metadatos, tamaño recursivo de carpetas y si la
+unidad es local o de red. La interfaz directa sigue funcionando:
+
+```powershell
+yex
+yex .
+yex open "C:\ruta" --select "archivo.txt"
+```
+
 ## Actualizaciones automáticas
 
-hexplorer consulta la última release de
-[GitHub](https://github.com/haritzmedina/hexplorer/releases/latest) en segundo
+yex consulta la última release de
+[GitHub](https://github.com/haritzmedina/yex/releases/latest) en segundo
 plano. La opción **Comprobar actualizaciones al iniciar** está activada por
 defecto (`auto_check_updates` en `config.toml`) y realiza una única comprobación
 silenciosa por sesión, sin mostrar errores si no hay conexión o ya estás en la
@@ -263,7 +295,7 @@ silenciosa por sesión, sin mostrar errores si no hay conexión o ya estás en l
 
 Cuando hay una versión nueva aparece un aviso clicable en la barra inferior.
 El modal muestra las notas de la release y el botón **Actualizar y reiniciar**.
-La descarga usa el asset `hexplorer.exe` de la release, verifica que sea un
+La descarga usa el asset `yex.exe` de la release, verifica que sea un
 ejecutable PE (`MZ`), reemplaza el binario con `self-replace` y relanza la nueva
 versión. También puedes buscar actualizaciones manualmente desde
 **Ajustes → Actualizaciones**, que muestra la versión actual, el enlace al
@@ -272,20 +304,20 @@ repositorio y el estado de la comprobación.
 ### Publicar una nueva versión
 
 1. Incrementa la versión en `Cargo.toml`, `build.rs` e
-   `installer\hexplorer.iss`.
+   `installer\yex.iss`.
 2. Ejecuta las comprobaciones y haz commit de los cambios.
 3. Crea y sube el tag:
 
 ```powershell
-git tag v0.7.0
-git push origin v0.7.0
+git tag v0.8.0
+git push origin v0.8.0
 ```
 
 El workflow `.github/workflows/release.yml` se ejecuta en `windows-latest`,
 pasa `cargo test --all-targets`, compila en release, genera
-`dist\hexplorer-setup.exe` con Inno Setup y `dist\hexplorer-portable.zip`, y
+`dist\yex-setup.exe` con Inno Setup y `dist\yex-portable.zip`, y
 publica la release con el ejecutable, el instalador y el paquete portable. El
-asset `hexplorer.exe` es imprescindible para las actualizaciones automáticas.
+asset `yex.exe` es imprescindible para las actualizaciones automáticas.
 
 ## Compilar y verificar
 
@@ -296,7 +328,7 @@ cargo clippy --all-targets
 cargo build --release
 ```
 
-El ejecutable final queda en `target\release\hexplorer.exe`.
+El ejecutable final queda en `target\release\yex.exe`.
 
 `build.rs` incrusta el icono y los metadatos con `winresource`; para compilar
 necesitas el compilador de recursos `rc.exe` del Windows SDK (incluido con
@@ -304,18 +336,18 @@ Visual Studio Build Tools).
 
 ## Distribución e instalación
 
-`cargo build --release` genera un único `hexplorer.exe` autocontenido. El archivo
+`cargo build --release` genera un único `yex.exe` autocontenido. El archivo
 `.cargo/config.toml` enlaza el runtime de C de forma estática
 (`target-feature=+crt-static`), así que el equipo destino no necesita Rust ni el
 Visual C++ Redistributable. `build.rs` incrusta el icono de `assets/icon.ico` y
 los metadatos del ejecutable (nombre, versión y descripción).
 
-La configuración se guarda siempre en `%APPDATA%\hexplorer\config.toml`, nunca en
+La configuración se guarda siempre en `%APPDATA%\yex\config.toml`, nunca en
 el directorio de trabajo.
 
 ### Instalador rápido con PowerShell (sin administrador)
 
-Copia `hexplorer.exe` junto a `installer\install.ps1` o ejecuta el script desde el
+Copia `yex.exe` junto a `installer\install.ps1` o ejecuta el script desde el
 repositorio después de compilar:
 
 ```powershell
@@ -330,14 +362,15 @@ También acepta un acceso directo opcional en el Escritorio y modo silencioso:
 .\installer\install.ps1 -Quiet
 ```
 
-El script copia el ejecutable a `%LOCALAPPDATA%\Programs\hexplorer\hexplorer.exe`
-y crea `%APPDATA%\Microsoft\Windows\Start Menu\Programs\hexplorer.lnk` con el
+El script copia el ejecutable a `%LOCALAPPDATA%\Programs\yex\yex.exe`,
+y crea `%APPDATA%\Microsoft\Windows\Start Menu\Programs\yex.lnk` con el
 atajo global **Ctrl + Alt + H**. También registra las entradas de menú
-contextual **Abrir en hexplorer** para carpetas y para el fondo de una carpeta
+contextual **Abrir con yex** para carpetas y para el fondo de una carpeta
 en `HKCU\Software\Classes\Directory\shell\` y
-`HKCU\Software\Classes\Directory\Background\shell\`. Windows registra el atajo
-desde el acceso directo del Menú Inicio, sin dejar ningún proceso en segundo
-plano.
+`HKCU\Software\Classes\Directory\Background\shell\`, y añade
+`%LOCALAPPDATA%\Programs\yex` al `PATH` del usuario (`HKCU\Environment`) para
+poder ejecutar `yex` desde cualquier terminal. Windows registra el atajo desde
+el acceso directo del Menú Inicio, sin dejar ningún proceso en segundo plano.
 
 Para desinstalar:
 
@@ -345,27 +378,27 @@ Para desinstalar:
 powershell -ExecutionPolicy Bypass -File .\installer\uninstall.ps1
 ```
 
-Cierra `hexplorer.exe`, elimina los accesos directos, las entradas del menú
-contextual y la carpeta de instalación. La configuración de
-`%APPDATA%\hexplorer` se conserva por si vuelves a instalarlo.
+Cierra `yex.exe`, elimina los accesos directos, las entradas del menú
+contextual, la carpeta de instalación y el directorio del `PATH` del usuario.
+La configuración de `%APPDATA%\yex` se conserva por si vuelves a instalarlo.
 
 ### Instalador con Inno Setup
 
-El script `installer\hexplorer.iss` instala por usuario en
-`{localappdata}\Programs\hexplorer` (`PrivilegesRequired=lowest`), empaqueta
-`target\release\hexplorer.exe`, crea los accesos del Menú Inicio y Escritorio
-opcional y asigna `Ctrl + Alt + H` mediante `IShellLink`/`WScript.Shell` en
-`[Code]`.
+El script `installer\yex.iss` instala por usuario en
+`{localappdata}\Programs\yex` (`PrivilegesRequired=lowest`), empaqueta
+`target\release\yex.exe`, crea los accesos del Menú Inicio y Escritorio
+opcional, asigna `Ctrl + Alt + H` mediante `IShellLink`/`WScript.Shell` en
+`[Code]` y añade el directorio de instalación al `PATH` del usuario.
 
 1. Instala [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 2. Compila `cargo build --release`.
-3. Abre `installer\hexplorer.iss` con Inno Setup y pulsa **Compile**, o ejecuta:
+3. Abre `installer\yex.iss` con Inno Setup y pulsa **Compile**, o ejecuta:
 
 ```powershell
-iscc .\installer\hexplorer.iss
+iscc .\installer\yex.iss
 ```
 
-El instalador resultante queda en `dist\hexplorer-setup.exe`. No requiere
+El instalador resultante queda en `dist\yex-setup.exe`. No requiere
 permisos de administrador y el desinstalador elimina únicamente los archivos que
 instaló, los accesos directos y las entradas del menú contextual; no vacía la
 carpeta si contiene archivos ajenos y conserva la configuración.
@@ -376,7 +409,8 @@ carpeta si contiene archivos ajenos y conserva la configuración.
 
 ## Estructura
 
-- `src/main.rs`: entrada y opciones de ventana.
+- `src/main.rs`: entrada, parseo del CLI y opciones de ventana.
+- `src/cli.rs`: subcomandos headless, parseo de argumentos y salida JSON.
 - `src/app.rs`: coordinación general, navegación, mensajes y atajos.
 - `src/state/tab.rs`: estado, ordenación, filtros y selección de pestañas.
 - `src/state/clipboard.rs`: portapapeles interno y operaciones de copiar/pegar.
@@ -385,11 +419,13 @@ carpeta si contiene archivos ajenos y conserva la configuración.
 - `src/ui/toolbar.rs`: barra superior, pestañas y navegación.
 - `src/ui/transfer.rs`: panel anclado de progreso, velocidad y controles.
 - `src/taskbar.rs`: progreso en la barra de tareas y notificaciones nativas.
-- `src/ui/sidebar.rs`: accesos rápidos, fijados, unidades y red.
+- `src/ui/sidebar.rs`: accesos rápidos, fijados, papelera, unidades y red.
 - `src/ui/views.rs`: vistas Detalles/Lista/Iconos, drag & drop y menús.
 - `src/ui/modals.rs`: Ajustes, diálogos y Propiedades.
+- `src/ui/trash_bin.rs`: modal de la Papelera de reciclaje.
 - `src/util.rs`: utilidades compartidas de rutas, volúmenes y formato.
 - `src/fs_ops.rs`: operaciones de sistema de archivos en segundo plano.
+- `src/trash_bin.rs`: listado, restauración y purga de la Papelera en segundo plano.
 - `src/undo.rs`: historial de deshacer y restauración en segundo plano.
 - `src/watcher.rs`: observador `notify` con debounce.
 - `src/native_clipboard.rs`: integración `CF_HDROP` con Windows.
@@ -401,7 +437,7 @@ carpeta si contiene archivos ajenos y conserva la configuración.
 - `.cargo/config.toml`: enlace estático del runtime de C en Windows.
 - `assets/icon.ico`: icono de la aplicación y del instalador.
 - `assets/drag-preview.png`: previsualización del arrastre nativo.
-- `installer/`: `install.ps1`, `uninstall.ps1` y `hexplorer.iss` para Inno Setup.
+- `installer/`: `install.ps1`, `uninstall.ps1` y `yex.iss` para Inno Setup.
 - `src/search.rs`: búsqueda recursiva cancelable con `ignore`.
 - `src/preview.rs`: previsualizaciones asíncronas de texto e imágenes.
 - `src/thumbnails.rs`: miniaturas asíncronas con caché LRU acotada.

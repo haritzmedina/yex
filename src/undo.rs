@@ -246,8 +246,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("hexplorer-undo-{}-{stamp}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("yex-undo-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&dir).expect("carpeta temporal");
         let original = dir.join("original.txt");
         let renamed = dir.join("renombrado.txt");
@@ -275,10 +274,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hexplorer-undo-trash-{}-{stamp}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("yex-undo-trash-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&dir).expect("carpeta temporal");
         let file = dir.join("borrar.txt");
         fs::write(&file, b"datos").expect("archivo temporal");
@@ -306,10 +303,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hexplorer-undo-create-{}-{stamp}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("yex-undo-create-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&dir).expect("carpeta temporal");
         let file = dir.join("nuevo.txt");
         fs::write(&file, b"datos").expect("archivo temporal");

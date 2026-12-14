@@ -7,7 +7,7 @@ use eframe::egui::{
     self, Align, Color32, CursorIcon, Key, Layout, Margin, RichText, Sense, Stroke, TextStyle, Vec2,
 };
 
-use crate::app::{HexplorerApp, open_new_window};
+use crate::app::{YexApp, open_new_window};
 use crate::config::ViewMode;
 use crate::network;
 use crate::ui::icons::{ToolbarIcon, icon_button, settings_button};
@@ -33,7 +33,7 @@ enum TabMenuAction {
     Close,
 }
 
-impl HexplorerApp {
+impl YexApp {
     pub(crate) fn show_top_bar(&mut self, ui: &mut egui::Ui) {
         let mut activate_tab: Option<usize> = None;
         let mut close_tab: Option<usize> = None;
@@ -48,7 +48,7 @@ impl HexplorerApp {
         let chrome = chrome_bg(dark_mode);
         let preview_visible = self.preview.visible;
 
-        egui::Panel::top("hexplorer_top")
+        egui::Panel::top("yex_top")
             .frame(
                 egui::Frame::NONE
                     .fill(chrome)
@@ -56,7 +56,7 @@ impl HexplorerApp {
             )
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
-                    .id_salt("hexplorer_tabs")
+                    .id_salt("yex_tabs")
                     .max_height(34.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
@@ -321,7 +321,7 @@ impl HexplorerApp {
                     let filter_response = ui.add_sized(
                         Vec2::new(FILTER_WIDTH, 24.0),
                         egui::TextEdit::singleline(&mut tab.filter)
-                            .id_salt(("hexplorer_filter", tab.id))
+                            .id_salt(("yex_filter", tab.id))
                             .hint_text(if search_active {
                                 "Buscar (* y ?) en subcarpetas…"
                             } else {

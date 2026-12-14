@@ -612,6 +612,7 @@ pub(crate) enum LinkIcon {
     Favorite,
     Drive,
     Network,
+    Trash,
 }
 
 pub(crate) fn paint_link_icon(
@@ -823,6 +824,41 @@ pub(crate) fn paint_link_icon(
                 ],
                 Stroke::new(1.0, color),
             );
+        }
+        LinkIcon::Trash => {
+            let body = egui::Rect::from_min_max(
+                egui::pos2(r.left() + 3.0, r.top() + 5.0),
+                egui::pos2(r.right() - 3.0, r.bottom()),
+            );
+            painter.rect_stroke(
+                body,
+                egui::CornerRadius::same(1),
+                Stroke::new(1.2, color),
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(r.left() + 1.5, body.top()),
+                    egui::pos2(r.right() - 1.5, body.top()),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - 3.0, r.top() + 2.0),
+                    egui::pos2(center.x + 3.0, r.top() + 2.0),
+                ],
+                stroke,
+            );
+            for offset in [-2.5_f32, 0.0, 2.5] {
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x + offset, body.top() + 3.0),
+                        egui::pos2(center.x + offset, body.bottom() - 2.5),
+                    ],
+                    Stroke::new(0.9, color),
+                );
+            }
         }
     }
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, Align, Color32, Key, Layout, Margin, RichText, Sense, Stroke, Vec2};
 
-use crate::app::HexplorerApp;
+use crate::app::YexApp;
 use crate::fs_ops::TransferMode;
 use crate::ui::icons::{PanelIcon, panel_action_button, panel_icon_button};
 use crate::ui::theme::text_edit_bg;
@@ -14,7 +14,7 @@ use crate::util::{count_elements, format_size};
 const PANEL_WIDTH: f32 = 520.0;
 const STATUS_BAR_OFFSET: f32 = 42.0;
 
-impl HexplorerApp {
+impl YexApp {
     pub(crate) fn show_transfer_panel(&mut self) {
         if self.transfer_panel_minimized
             || (self.transfer_active.is_empty() && self.transfer_queue.is_empty())
@@ -44,7 +44,7 @@ impl HexplorerApp {
         let mut start_actions: Vec<u64> = Vec::new();
         let mut remove_actions: Vec<u64> = Vec::new();
 
-        let area = egui::Area::new(egui::Id::unique("hexplorer_transfer_panel"))
+        let area = egui::Area::new(egui::Id::unique("yex_transfer_panel"))
             .order(egui::Order::Foreground)
             .interactable(true)
             .anchor(

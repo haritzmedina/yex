@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::Sender;
 
 use eframe::egui::{self, Align, Color32, Key, Layout, RichText, TextWrapMode, Vec2};
+use zeroize::Zeroize;
 
-use crate::app::HexplorerApp;
+use crate::app::YexApp;
 use crate::config::{ThemeMode, ViewMode};
 use crate::fs_ops::{self, ConflictChoice, ConflictInfo, ConflictResponse, PropertiesData};
 use crate::network;
@@ -43,6 +44,13 @@ pub(crate) struct SmbLoginState {
     pub(crate) pending: bool,
     pub(crate) error: Option<String>,
     pub(crate) focus: bool,
+}
+
+impl Drop for SmbLoginState {
+    fn drop(&mut self) {
+        self.user.zeroize();
+        self.password.zeroize();
+    }
 }
 
 pub(crate) struct ConflictState {
@@ -149,7 +157,7 @@ fn yes_no(value: bool) -> &'static str {
     if value { "Sí" } else { "No" }
 }
 
-impl HexplorerApp {
+impl YexApp {
     pub(crate) fn show_dialog(&mut self) {
         let Some(mut dialog) = self.dialog.take() else {
             return;
@@ -160,7 +168,7 @@ impl HexplorerApp {
         let dark_mode = self.dark_mode;
         let edit_background = text_edit_bg(dark_mode);
 
-        let modal = egui::Modal::new(egui::Id::unique("hexplorer_dialog")).show(
+        let modal = egui::Modal::new(egui::Id::unique("yex_dialog")).show(
             &self.ctx,
             |ui| {
                 ui.set_width(470.0);
@@ -187,7 +195,7 @@ impl HexplorerApp {
 
                         let response = ui.add(
                             egui::TextEdit::singleline(input)
-                                .id_salt("hexplorer_rename_input")
+                                .id_salt("yex_rename_input")
                                 .desired_width(f32::INFINITY)
                                 .background_color(edit_background),
                         );
@@ -249,7 +257,7 @@ impl HexplorerApp {
 
                         let response = ui.add(
                             egui::TextEdit::singleline(input)
-                                .id_salt("hexplorer_new_folder_input")
+                                .id_salt("yex_new_folder_input")
                                 .desired_width(f32::INFINITY)
                                 .background_color(edit_background),
                         );
@@ -312,7 +320,7 @@ impl HexplorerApp {
 
                         let response = ui.add(
                             egui::TextEdit::singleline(input)
-                                .id_salt("hexplorer_new_file_input")
+                                .id_salt("yex_new_file_input")
                                 .desired_width(f32::INFINITY)
                                 .hint_text("nombre.extensión")
                                 .background_color(edit_background),
@@ -373,7 +381,7 @@ impl HexplorerApp {
 
                         let response = ui.add(
                             egui::TextEdit::singleline(input)
-                                .id_salt("hexplorer_network_input")
+                                .id_salt("yex_network_input")
                                 .desired_width(f32::INFINITY)
                                 .hint_text(r"\\servidor\recurso")
                                 .background_color(edit_background),
@@ -524,6 +532,7 @@ impl HexplorerApp {
         let mut folders_first = self.config.folders_first;
         let mut view_mode = self.config.view_mode;
         let mut columns = self.config.columns;
+        let mut restore_session = self.config.restore_session;
         let mut auto_check_updates = self.config.auto_check_updates;
         let mut check_updates_now = false;
         let mut open_update_dialog = false;
@@ -549,7 +558,7 @@ impl HexplorerApp {
         let detecting_integrations = self.detecting_integrations;
         let importing_pins = self.importing_pins;
 
-        let modal = egui::Modal::new(egui::Id::unique("hexplorer_settings")).show(
+        let modal = egui::Modal::new(egui::Id::unique("yex_settings")).show(
             &self.ctx,
             |ui| {
                 ui.set_width(660.0);
@@ -614,7 +623,7 @@ impl HexplorerApp {
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             egui::ScrollArea::vertical()
-                                .id_salt("hexplorer_settings_content")
+                                .id_salt("yex_settings_content")
                                 .max_height(410.0)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
@@ -668,7 +677,7 @@ impl HexplorerApp {
                                                 160.0,
                                                 |ui| {
                                                     egui::ComboBox::from_id_salt(
-                                                        "hexplorer_settings_view_mode",
+                                                        "yex_settings_view_mode",
                                                     )
                                                     .width(150.0)
                                                     .selected_text(view_mode.label())
@@ -719,6 +728,14 @@ impl HexplorerApp {
                                                 "Agrupa las carpetas antes que los archivos al ordenar.",
                                                 |ui| {
                                                     Self::toggle_switch(ui, &mut folders_first);
+                                                },
+                                            );
+                                            Self::settings_row(
+                                                ui,
+                                                "Restaurar pestañas al iniciar",
+                                                "Reabre las carpetas de la última sesión al abrir yex sin argumentos.",
+                                                |ui| {
+                                                    Self::toggle_switch(ui, &mut restore_session);
                                                 },
                                             );
                                             ui.add_space(6.0);
@@ -825,7 +842,7 @@ impl HexplorerApp {
                                             Self::settings_row(
                                                 ui,
                                                 "Versión actual",
-                                                "Versión de hexplorer instalada en este equipo.",
+                                                "Versión de yex instalada en este equipo.",
                                                 |ui| {
                                                     ui.label(
                                                         RichText::new(format!(
@@ -841,7 +858,7 @@ impl HexplorerApp {
                                                     RichText::new("Repositorio:").weak().size(10.0),
                                                 );
                                                 ui.hyperlink_to(
-                                                    "github.com/haritzmedina/hexplorer",
+                                                    "github.com/haritzmedina/yex",
                                                     updater::GITHUB_URL,
                                                 );
                                             });
@@ -965,7 +982,7 @@ impl HexplorerApp {
                                                 );
                                             } else {
                                                 egui::ScrollArea::vertical()
-                                                    .id_salt("hexplorer_settings_pins")
+                                                    .id_salt("yex_settings_pins")
                                                     .max_height(210.0)
                                                     .auto_shrink([false, true])
                                                     .show(ui, |ui| {
@@ -1084,6 +1101,11 @@ impl HexplorerApp {
 
         if columns != self.config.columns {
             self.config.columns = columns;
+            changed = true;
+        }
+
+        if restore_session != self.config.restore_session {
+            self.config.restore_session = restore_session;
             changed = true;
         }
 
@@ -1286,7 +1308,7 @@ impl HexplorerApp {
             _ => None,
         };
 
-        let modal = egui::Modal::new(egui::Id::unique("hexplorer_update")).show(&self.ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("yex_update")).show(&self.ctx, |ui| {
             ui.set_width(560.0);
             let mut modal_focus = ModalFocus::default();
 
@@ -1312,7 +1334,7 @@ impl HexplorerApp {
             ui.add_space(6.0);
 
             egui::ScrollArea::vertical()
-                .id_salt("hexplorer_update_notes")
+                .id_salt("yex_update_notes")
                 .max_height(260.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -1388,142 +1410,137 @@ impl HexplorerApp {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| properties_path.display().to_string());
 
-        let modal =
-            egui::Modal::new(egui::Id::unique("hexplorer_properties")).show(&self.ctx, |ui| {
-                ui.set_width(610.0);
-                let mut modal_focus = ModalFocus::default();
-                ui.heading("Propiedades");
-                ui.add_space(4.0);
-                ui.label(RichText::new(name).size(15.0).strong());
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(properties_path.display().to_string())
-                            .monospace()
-                            .size(10.5)
-                            .weak(),
-                    )
-                    .truncate(),
+        let modal = egui::Modal::new(egui::Id::unique("yex_properties")).show(&self.ctx, |ui| {
+            ui.set_width(610.0);
+            let mut modal_focus = ModalFocus::default();
+            ui.heading("Propiedades");
+            ui.add_space(4.0);
+            ui.label(RichText::new(name).size(15.0).strong());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(properties_path.display().to_string())
+                        .monospace()
+                        .size(10.5)
+                        .weak(),
                 )
-                .on_hover_text(properties_path.display().to_string());
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
+                .truncate(),
+            )
+            .on_hover_text(properties_path.display().to_string());
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
 
-                if properties.loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new("Calculando propiedades y tamaño…").weak());
-                    });
-                } else if let Some(error) = &properties.error {
-                    ui.label(
-                        RichText::new(error)
-                            .color(ui.visuals().error_fg_color)
-                            .strong(),
-                    );
-                } else if let Some(data) = &properties.data {
-                    egui::Grid::new("hexplorer_properties_grid")
-                        .num_columns(2)
-                        .spacing([18.0, 7.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Tipo").strong());
-                            ui.label(if data.disk.is_some() {
-                                "Unidad de disco".to_owned()
-                            } else {
-                                path_kind_label(&data.path, data.is_dir)
-                            });
-                            ui.end_row();
-
-                            if let Some(disk) = &data.disk {
-                                ui.label(RichText::new("Capacidad total").strong());
-                                ui.label(format_size(disk.total));
-                                ui.end_row();
-
-                                ui.label(RichText::new("Espacio ocupado").strong());
-                                ui.label(format!(
-                                    "{} ({:.1} %)",
-                                    format_size(disk.used()),
-                                    disk.used_fraction() * 100.0
-                                ));
-                                ui.end_row();
-
-                                ui.label(RichText::new("Espacio libre").strong());
-                                ui.label(format_size(disk.available));
-                                ui.end_row();
-
-                                ui.label(RichText::new("Uso de la unidad").strong());
-                                ui.add(
-                                    egui::ProgressBar::new(disk.used_fraction())
-                                        .desired_width(320.0)
-                                        .text(format!("{:.1} %", disk.used_fraction() * 100.0)),
-                                );
-                                ui.end_row();
-                            } else {
-                                ui.label(RichText::new("Tamaño exacto").strong());
-                                ui.label(format!(
-                                    "{} bytes ({})",
-                                    data.size,
-                                    format_size(data.size)
-                                ));
-                                ui.end_row();
-                            }
-
-                            if data.is_dir && data.disk.is_none() {
-                                ui.label(RichText::new("Contenido").strong());
-                                ui.label(format!(
-                                    "{} · {}",
-                                    count_noun(data.files, "archivo", "archivos"),
-                                    count_noun(data.folders, "carpeta", "carpetas")
-                                ));
-                                ui.end_row();
-                            }
-
-                            ui.label(RichText::new("Creado").strong());
-                            ui.label(format_full_datetime(data.created));
-                            ui.end_row();
-
-                            ui.label(RichText::new("Modificado").strong());
-                            ui.label(format_full_datetime(data.modified));
-                            ui.end_row();
-
-                            ui.label(RichText::new("Accedido").strong());
-                            ui.label(format_full_datetime(data.accessed));
-                            ui.end_row();
-
-                            ui.label(RichText::new("Solo lectura").strong());
-                            ui.label(yes_no(data.readonly));
-                            ui.end_row();
-
-                            ui.label(RichText::new("Oculto").strong());
-                            ui.label(yes_no(data.hidden));
-                            ui.end_row();
-
-                            ui.label(RichText::new("Sistema").strong());
-                            ui.label(yes_no(data.system));
-                            ui.end_row();
-                        });
-                }
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
+            if properties.loading {
                 ui.horizontal(|ui| {
-                    let copy_button = ui.button("Copiar ruta");
-                    modal_focus.set_first(&copy_button);
-                    if copy_button.clicked() {
-                        copy_path = true;
-                    }
-                    if ui.button("Propiedades de Windows…").clicked() {
-                        windows_properties = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Cerrar").clicked() {
-                            close = true;
-                        }
-                    });
+                    ui.spinner();
+                    ui.label(RichText::new("Calculando propiedades y tamaño…").weak());
                 });
-                modal_focus.finish(ui);
+            } else if let Some(error) = &properties.error {
+                ui.label(
+                    RichText::new(error)
+                        .color(ui.visuals().error_fg_color)
+                        .strong(),
+                );
+            } else if let Some(data) = &properties.data {
+                egui::Grid::new("yex_properties_grid")
+                    .num_columns(2)
+                    .spacing([18.0, 7.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Tipo").strong());
+                        ui.label(if data.disk.is_some() {
+                            "Unidad de disco".to_owned()
+                        } else {
+                            path_kind_label(&data.path, data.is_dir)
+                        });
+                        ui.end_row();
+
+                        if let Some(disk) = &data.disk {
+                            ui.label(RichText::new("Capacidad total").strong());
+                            ui.label(format_size(disk.total));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Espacio ocupado").strong());
+                            ui.label(format!(
+                                "{} ({:.1} %)",
+                                format_size(disk.used()),
+                                disk.used_fraction() * 100.0
+                            ));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Espacio libre").strong());
+                            ui.label(format_size(disk.available));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Uso de la unidad").strong());
+                            ui.add(
+                                egui::ProgressBar::new(disk.used_fraction())
+                                    .desired_width(320.0)
+                                    .text(format!("{:.1} %", disk.used_fraction() * 100.0)),
+                            );
+                            ui.end_row();
+                        } else {
+                            ui.label(RichText::new("Tamaño exacto").strong());
+                            ui.label(format!("{} bytes ({})", data.size, format_size(data.size)));
+                            ui.end_row();
+                        }
+
+                        if data.is_dir && data.disk.is_none() {
+                            ui.label(RichText::new("Contenido").strong());
+                            ui.label(format!(
+                                "{} · {}",
+                                count_noun(data.files, "archivo", "archivos"),
+                                count_noun(data.folders, "carpeta", "carpetas")
+                            ));
+                            ui.end_row();
+                        }
+
+                        ui.label(RichText::new("Creado").strong());
+                        ui.label(format_full_datetime(data.created));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Modificado").strong());
+                        ui.label(format_full_datetime(data.modified));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Accedido").strong());
+                        ui.label(format_full_datetime(data.accessed));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Solo lectura").strong());
+                        ui.label(yes_no(data.readonly));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Oculto").strong());
+                        ui.label(yes_no(data.hidden));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Sistema").strong());
+                        ui.label(yes_no(data.system));
+                        ui.end_row();
+                    });
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let copy_button = ui.button("Copiar ruta");
+                modal_focus.set_first(&copy_button);
+                if copy_button.clicked() {
+                    copy_path = true;
+                }
+                if ui.button("Propiedades de Windows…").clicked() {
+                    windows_properties = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Cerrar").clicked() {
+                        close = true;
+                    }
+                });
             });
+            modal_focus.finish(ui);
+        });
 
         if modal.should_close() {
             close = true;
@@ -1531,8 +1548,8 @@ impl HexplorerApp {
         if copy_path {
             self.copy_paths_text(vec![properties_path.clone()]);
         }
-        if windows_properties && let Err(error) = crate::shell::show_properties(&properties_path) {
-            self.set_error(error);
+        if windows_properties {
+            self.open_native_properties(vec![properties_path.clone()]);
         }
         if close {
             self.close_properties();
@@ -1555,7 +1572,7 @@ impl HexplorerApp {
 
         let mut close = false;
         let modal =
-            egui::Modal::new(egui::Id::unique("hexplorer_defender_result")).show(&self.ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("yex_defender_result")).show(&self.ctx, |ui| {
                 ui.set_width(580.0);
                 let mut modal_focus = ModalFocus::default();
                 ui.heading("Windows Defender");
@@ -1583,7 +1600,7 @@ impl HexplorerApp {
                         );
                         ui.add_space(4.0);
                         egui::ScrollArea::vertical()
-                            .id_salt("hexplorer_defender_output")
+                            .id_salt("yex_defender_output")
                             .max_height(260.0)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
@@ -1601,7 +1618,7 @@ impl HexplorerApp {
                         );
                         ui.add_space(4.0);
                         egui::ScrollArea::vertical()
-                            .id_salt("hexplorer_defender_error")
+                            .id_salt("yex_defender_error")
                             .max_height(260.0)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
@@ -1649,93 +1666,92 @@ impl HexplorerApp {
         let mut cancel = false;
         let edit_background = text_edit_bg(self.dark_mode);
 
-        let modal =
-            egui::Modal::new(egui::Id::unique("hexplorer_smb_login")).show(&self.ctx, |ui| {
-                ui.set_width(470.0);
-                let mut modal_focus = ModalFocus::default();
-                ui.heading("Conectar a la red");
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "El servidor «{}» ha pedido credenciales.",
-                        state.server
-                    ))
-                    .weak(),
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(state.target.display().to_string())
-                            .monospace()
-                            .size(10.5)
-                            .weak(),
-                    )
-                    .truncate(),
+        let modal = egui::Modal::new(egui::Id::unique("yex_smb_login")).show(&self.ctx, |ui| {
+            ui.set_width(470.0);
+            let mut modal_focus = ModalFocus::default();
+            ui.heading("Conectar a la red");
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "El servidor «{}» ha pedido credenciales.",
+                    state.server
+                ))
+                .weak(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(state.target.display().to_string())
+                        .monospace()
+                        .size(10.5)
+                        .weak(),
                 )
-                .on_hover_text(state.target.display().to_string());
-                ui.add_space(8.0);
+                .truncate(),
+            )
+            .on_hover_text(state.target.display().to_string());
+            ui.add_space(8.0);
 
-                ui.label(RichText::new("Usuario").strong());
-                let user_response = ui.add(
-                    egui::TextEdit::singleline(&mut state.user)
-                        .id_salt("hexplorer_smb_user")
-                        .desired_width(f32::INFINITY)
-                        .hint_text(r"usuario o DOMINIO\usuario")
-                        .background_color(edit_background),
-                );
-                if state.focus {
-                    user_response.request_focus();
-                    state.focus = false;
-                }
-                modal_focus.set_first(&user_response);
+            ui.label(RichText::new("Usuario").strong());
+            let user_response = ui.add(
+                egui::TextEdit::singleline(&mut state.user)
+                    .id_salt("yex_smb_user")
+                    .desired_width(f32::INFINITY)
+                    .hint_text(r"usuario o DOMINIO\usuario")
+                    .background_color(edit_background),
+            );
+            if state.focus {
+                user_response.request_focus();
+                state.focus = false;
+            }
+            modal_focus.set_first(&user_response);
 
-                ui.add_space(6.0);
-                ui.label(RichText::new("Contraseña").strong());
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.password)
-                        .id_salt("hexplorer_smb_password")
-                        .desired_width(f32::INFINITY)
-                        .password(true)
-                        .background_color(edit_background),
-                );
+            ui.add_space(6.0);
+            ui.label(RichText::new("Contraseña").strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut state.password)
+                    .id_salt("yex_smb_password")
+                    .desired_width(f32::INFINITY)
+                    .password(true)
+                    .background_color(edit_background),
+            );
 
-                ui.add_space(6.0);
-                ui.checkbox(&mut state.remember, "Recordar credenciales en Windows");
+            ui.add_space(6.0);
+            ui.checkbox(&mut state.remember, "Recordar credenciales en Windows");
 
-                if state.pending {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new("Conectando con el servidor…").weak());
-                    });
-                }
-                if let Some(error) = &state.error {
-                    ui.add_space(4.0);
-                    let color = ui.visuals().error_fg_color;
-                    ui.add(egui::Label::new(RichText::new(error).color(color)).wrap());
-                }
-
-                let enter = ui.input(|input| input.key_pressed(Key::Enter));
-                ui.add_space(8.0);
+            if state.pending {
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!state.pending, egui::Button::new("Conectar"))
-                        .clicked()
-                    {
-                        submit = true;
-                    }
-                    if ui
-                        .add_enabled(!state.pending, egui::Button::new("Cancelar"))
-                        .clicked()
-                    {
-                        cancel = true;
-                    }
+                    ui.spinner();
+                    ui.label(RichText::new("Conectando con el servidor…").weak());
                 });
+            }
+            if let Some(error) = &state.error {
+                ui.add_space(4.0);
+                let color = ui.visuals().error_fg_color;
+                ui.add(egui::Label::new(RichText::new(error).color(color)).wrap());
+            }
 
-                if enter && !state.pending {
+            let enter = ui.input(|input| input.key_pressed(Key::Enter));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!state.pending, egui::Button::new("Conectar"))
+                    .clicked()
+                {
                     submit = true;
                 }
-                modal_focus.finish(ui);
+                if ui
+                    .add_enabled(!state.pending, egui::Button::new("Cancelar"))
+                    .clicked()
+                {
+                    cancel = true;
+                }
             });
+
+            if enter && !state.pending {
+                submit = true;
+            }
+            modal_focus.finish(ui);
+        });
 
         if modal.should_close() && !state.pending {
             cancel = true;
@@ -1784,110 +1800,106 @@ impl HexplorerApp {
         let mut choice: Option<ConflictChoice> = None;
         let mut cancel = false;
 
-        let modal =
-            egui::Modal::new(egui::Id::unique("hexplorer_conflict")).show(&self.ctx, |ui| {
-                ui.set_width(640.0);
-                let mut modal_focus = ModalFocus::default();
-                ui.heading("Conflicto de nombres");
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Ya existe un elemento llamado «{source_name}» en el destino."
-                    ))
-                    .strong(),
-                );
-                ui.add_space(8.0);
+        let modal = egui::Modal::new(egui::Id::unique("yex_conflict")).show(&self.ctx, |ui| {
+            ui.set_width(640.0);
+            let mut modal_focus = ModalFocus::default();
+            ui.heading("Conflicto de nombres");
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Ya existe un elemento llamado «{source_name}» en el destino."
+                ))
+                .strong(),
+            );
+            ui.add_space(8.0);
 
-                egui::Grid::new("hexplorer_conflict_grid")
-                    .num_columns(3)
-                    .spacing([18.0, 5.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.label("");
-                        ui.label(RichText::new("Origen").strong());
-                        ui.label(RichText::new("Destino").strong());
-                        ui.end_row();
+            egui::Grid::new("yex_conflict_grid")
+                .num_columns(3)
+                .spacing([18.0, 5.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.label("");
+                    ui.label(RichText::new("Origen").strong());
+                    ui.label(RichText::new("Destino").strong());
+                    ui.end_row();
 
-                        ui.label(RichText::new("Archivo").weak());
-                        ui.add(
-                            egui::Label::new(RichText::new(&source_name).monospace()).truncate(),
-                        )
+                    ui.label(RichText::new("Archivo").weak());
+                    ui.add(egui::Label::new(RichText::new(&source_name).monospace()).truncate())
                         .on_hover_text(state.info.source.display().to_string());
-                        ui.add(
-                            egui::Label::new(RichText::new(&destination_name).monospace())
-                                .truncate(),
-                        )
-                        .on_hover_text(state.info.destination.display().to_string());
-                        ui.end_row();
+                    ui.add(
+                        egui::Label::new(RichText::new(&destination_name).monospace()).truncate(),
+                    )
+                    .on_hover_text(state.info.destination.display().to_string());
+                    ui.end_row();
 
-                        ui.label(RichText::new("Tamaño").weak());
-                        ui.label(format_size(state.info.source_size));
-                        ui.label(format_size(state.info.destination_size));
-                        ui.end_row();
+                    ui.label(RichText::new("Tamaño").weak());
+                    ui.label(format_size(state.info.source_size));
+                    ui.label(format_size(state.info.destination_size));
+                    ui.end_row();
 
-                        ui.label(RichText::new("Modificado").weak());
-                        ui.label(format_full_datetime(state.info.source_modified));
-                        ui.label(format_full_datetime(state.info.destination_modified));
-                        ui.end_row();
-                    });
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let replace = ui.button(RichText::new("Reemplazar (R)").strong());
-                    modal_focus.set_first(&replace);
-                    if replace.clicked() {
-                        choice = Some(ConflictChoice::Replace);
-                    }
-                    if ui.button("Omitir (O)").clicked() {
-                        choice = Some(ConflictChoice::Skip);
-                    }
-                    if ui.button("Mantener ambos (M)").clicked() {
-                        choice = Some(ConflictChoice::KeepBoth);
-                    }
+                    ui.label(RichText::new("Modificado").weak());
+                    ui.label(format_full_datetime(state.info.source_modified));
+                    ui.label(format_full_datetime(state.info.destination_modified));
+                    ui.end_row();
                 });
 
-                ui.add_space(8.0);
-                ui.checkbox(
-                    &mut state.apply_to_all,
-                    "Hacer esto para los siguientes conflictos (A)",
-                );
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let cancel_button = ui.button("Cancelar operación (Esc)");
-                if cancel_button.clicked() {
-                    cancel = true;
-                }
-
-                let (replace_key, skip_key, keep_both_key, apply_all_key, escape_key) =
-                    ui.input(|input| {
-                        (
-                            input.key_pressed(Key::R),
-                            input.key_pressed(Key::O),
-                            input.key_pressed(Key::M),
-                            input.key_pressed(Key::A),
-                            input.key_pressed(Key::Escape),
-                        )
-                    });
-                if replace_key {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let replace = ui.button(RichText::new("Reemplazar (R)").strong());
+                modal_focus.set_first(&replace);
+                if replace.clicked() {
                     choice = Some(ConflictChoice::Replace);
                 }
-                if skip_key {
+                if ui.button("Omitir (O)").clicked() {
                     choice = Some(ConflictChoice::Skip);
                 }
-                if keep_both_key {
+                if ui.button("Mantener ambos (M)").clicked() {
                     choice = Some(ConflictChoice::KeepBoth);
                 }
-                if apply_all_key {
-                    state.apply_to_all = !state.apply_to_all;
-                }
-                if escape_key {
-                    cancel = true;
-                }
-
-                modal_focus.finish(ui);
             });
+
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut state.apply_to_all,
+                "Hacer esto para los siguientes conflictos (A)",
+            );
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            let cancel_button = ui.button("Cancelar operación (Esc)");
+            if cancel_button.clicked() {
+                cancel = true;
+            }
+
+            let (replace_key, skip_key, keep_both_key, apply_all_key, escape_key) =
+                ui.input(|input| {
+                    (
+                        input.key_pressed(Key::R),
+                        input.key_pressed(Key::O),
+                        input.key_pressed(Key::M),
+                        input.key_pressed(Key::A),
+                        input.key_pressed(Key::Escape),
+                    )
+                });
+            if replace_key {
+                choice = Some(ConflictChoice::Replace);
+            }
+            if skip_key {
+                choice = Some(ConflictChoice::Skip);
+            }
+            if keep_both_key {
+                choice = Some(ConflictChoice::KeepBoth);
+            }
+            if apply_all_key {
+                state.apply_to_all = !state.apply_to_all;
+            }
+            if escape_key {
+                cancel = true;
+            }
+
+            modal_focus.finish(ui);
+        });
 
         if modal.should_close() {
             cancel = true;
@@ -1923,12 +1935,11 @@ impl HexplorerApp {
         let mut cancel_and_close = false;
         let mut background = false;
 
-        let modal = egui::Modal::new(egui::Id::unique("hexplorer_close_confirmation")).show(
-            &self.ctx,
-            |ui| {
+        let modal =
+            egui::Modal::new(egui::Id::unique("yex_close_confirmation")).show(&self.ctx, |ui| {
                 ui.set_width(560.0);
                 let mut modal_focus = ModalFocus::default();
-                ui.heading("Cerrar hexplorer");
+                ui.heading("Cerrar yex");
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("Hay una copia o un movimiento en curso. ¿Qué quieres hacer?")
@@ -1967,8 +1978,7 @@ impl HexplorerApp {
                         .size(10.0),
                 );
                 modal_focus.finish(ui);
-            },
-        );
+            });
 
         if modal.should_close() {
             keep_open = true;
