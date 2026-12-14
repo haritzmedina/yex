@@ -2242,311 +2242,326 @@ impl YexApp {
 
     pub(crate) fn show_status_bar(&mut self, ui: &mut egui::Ui) {
         let mut dismiss_notice = false;
-        let mut expand_transfer_panel = false;
+        let mut toggle_transfer_panel = false;
         let mut open_update_dialog = false;
         let dark_mode = self.dark_mode;
         let base = surface_base(dark_mode);
         let border = border_color(dark_mode);
 
-        egui::Panel::bottom("yex_status")
+        let panel_response = egui::Panel::bottom("yex_status")
+            .exact_size(26.0)
             .frame(
                 egui::Frame::NONE
                     .fill(base)
-                    .stroke(Stroke::new(1.0, border))
-                    .inner_margin(Margin::symmetric(10, 4)),
+                    .inner_margin(Margin::symmetric(12, 0)),
             )
             .show(ui, |ui| {
                 let tab = &self.tabs[self.active_tab];
-                let total_width = ui.available_width().max(300.0);
-                let left_width = (total_width * 0.38).clamp(220.0, 520.0);
-                let right_width = (total_width * 0.36).clamp(210.0, 500.0);
-                let center_width = (total_width - left_width - right_width - 24.0).max(120.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 26.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
 
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(left_width, 20.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_min_width(left_width);
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if self.defender_scanning {
-                                ui.label(
-                                    RichText::new("• Analizando con Windows Defender…").weak(),
-                                );
-                                ui.separator();
-                            }
-                            if let Some(operation) = &self.active_operation
-                                && self.transfer_active.is_empty()
-                                && self.transfer_queue.is_empty()
-                            {
-                                ui.label(RichText::new("•").weak());
-                                ui.label(RichText::new(&operation.title).strong());
-                                if operation.total > 0 {
-                                    let fraction = operation.done as f32 / operation.total as f32;
-                                    ui.add(
-                                        egui::ProgressBar::new(fraction).desired_width(150.0).text(
-                                            format!(
+                        if self.defender_scanning {
+                            ui.label(
+                                RichText::new("Analizando con Windows Defender…")
+                                    .size(12.0)
+                                    .weak(),
+                            );
+                            status_divider(ui, border);
+                        }
+
+                        if let Some(operation) = &self.active_operation
+                            && self.transfer_active.is_empty()
+                            && self.transfer_queue.is_empty()
+                        {
+                            ui.label(RichText::new(&operation.title).size(12.0).strong());
+                            if operation.total > 0 {
+                                let fraction = operation.done as f32 / operation.total as f32;
+                                ui.add(
+                                    egui::ProgressBar::new(fraction)
+                                        .desired_width(140.0)
+                                        .desired_height(16.0)
+                                        .text(
+                                            RichText::new(format!(
                                                 "{} / {}",
                                                 operation.done.min(operation.total),
                                                 operation.total
-                                            ),
+                                            ))
+                                            .size(11.5),
                                         ),
-                                    );
-                                } else {
-                                    ui.label(RichText::new("Preparando…").weak());
-                                }
-                            } else if tab.loading {
-                                ui.label(RichText::new("Leyendo carpeta…").weak());
-                            } else if tab.error.is_some() {
+                                );
+                            } else {
+                                ui.label(RichText::new("Preparando…").size(12.0).weak());
+                            }
+                        } else if tab.loading {
+                            ui.label(RichText::new("Leyendo carpeta…").size(12.0).weak());
+                        } else if tab.error.is_some() {
+                            let color = ui.visuals().error_fg_color;
+                            ui.label(
+                                RichText::new("No se pudo cargar la carpeta")
+                                    .size(12.0)
+                                    .color(color)
+                                    .strong(),
+                            );
+                        } else if tab.search.active {
+                            if tab.filter.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "Búsqueda recursiva activa. Escribe un término.",
+                                    )
+                                    .size(12.0)
+                                    .weak(),
+                                );
+                            } else if tab.search.loading {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Buscando en subcarpetas… {} encontrados",
+                                        tab.search.found
+                                    ))
+                                    .size(12.0)
+                                    .weak(),
+                                );
+                            } else if tab.search.error.is_some() {
                                 let color = ui.visuals().error_fg_color;
                                 ui.label(
-                                    RichText::new("No se pudo cargar la carpeta")
+                                    RichText::new("Error en la búsqueda")
+                                        .size(12.0)
                                         .color(color)
                                         .strong(),
                                 );
-                            } else if tab.search.active {
-                                if tab.filter.trim().is_empty() {
-                                    ui.label(
-                                        RichText::new(
-                                            "Búsqueda recursiva activa. Escribe un término.",
-                                        )
-                                        .weak(),
-                                    );
-                                } else if tab.search.loading {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Buscando en subcarpetas… {} encontrados",
-                                            tab.search.found
-                                        ))
-                                        .weak(),
-                                    );
-                                } else if tab.search.error.is_some() {
-                                    let color = ui.visuals().error_fg_color;
-                                    ui.label(
-                                        RichText::new("Error en la búsqueda").color(color).strong(),
-                                    );
-                                } else {
-                                    let total = tab.search.results.len();
-                                    let mut text = if total == 1 {
-                                        "1 resultado en subcarpetas".to_owned()
-                                    } else {
-                                        format!("{total} resultados en subcarpetas")
-                                    };
-                                    if tab.search.truncated {
-                                        text.push_str(&format!(
-                                            " · límite de {} resultados",
-                                            search::result_limit()
-                                        ));
-                                    }
-                                    if tab.search.errors > 0 {
-                                        text.push_str(&format!(
-                                            " · {} carpeta(s) sin acceso",
-                                            tab.search.errors
-                                        ));
-                                    }
-                                    if !tab.selected.is_empty() {
-                                        text.push_str(" · ");
-                                        text.push_str(&count_selected(tab.selected.len()));
-                                    }
-                                    ui.label(text);
-                                }
                             } else {
-                                let total = tab.entries.len();
-                                let shown = tab.visible.len();
-                                let mut text = if tab.filter.is_empty() {
-                                    count_elements(total)
+                                let total = tab.search.results.len();
+                                let mut text = if total == 1 {
+                                    "1 resultado en subcarpetas".to_owned()
                                 } else {
-                                    format!(
-                                        "{} de {}",
-                                        count_elements(shown),
-                                        count_elements(total)
-                                    )
+                                    format!("{total} resultados en subcarpetas")
                                 };
-
-                                if !tab.selected.is_empty() {
-                                    text.push_str(" · ");
-                                    text.push_str(&count_selected(tab.selected.len()));
+                                if tab.search.truncated {
+                                    text.push_str(&format!(
+                                        " · límite de {}",
+                                        search::result_limit()
+                                    ));
                                 }
-                                ui.label(text);
+                                if tab.search.errors > 0 {
+                                    text.push_str(&format!(
+                                        " · {} sin acceso",
+                                        tab.search.errors
+                                    ));
+                                }
+                                ui.label(RichText::new(text).size(12.0));
+                                if !tab.selected.is_empty() {
+                                    status_divider(ui, border);
+                                    ui.label(
+                                        RichText::new(count_selected(tab.selected.len()))
+                                            .size(12.0),
+                                    );
+                                }
                             }
-
-                            if self.split_view {
-                                ui.separator();
-                                ui.label(
-                                    RichText::new(if self.focused_left {
-                                        "Panel izquierdo"
-                                    } else {
-                                        "Panel derecho"
-                                    })
-                                    .weak()
-                                    .size(11.0),
+                        } else {
+                            let total = tab.entries.len();
+                            let shown = tab.visible.len();
+                            let count_text = if tab.filter.is_empty() {
+                                count_elements(total)
+                            } else {
+                                format!(
+                                    "{} de {}",
+                                    count_elements(shown),
+                                    count_elements(total)
                                 )
-                                .on_hover_text("F6 cambia el panel activo");
+                            };
+                            ui.label(RichText::new(count_text).size(12.0));
+
+                            if !tab.selected.is_empty() {
+                                status_divider(ui, border);
+                                ui.label(
+                                    RichText::new(count_selected(tab.selected.len())).size(12.0),
+                                );
+
+                                let (selected_files, selected_bytes) = tab
+                                    .entries
+                                    .iter()
+                                    .filter(|entry| {
+                                        !entry.is_dir && tab.selected.contains(&entry.path)
+                                    })
+                                    .fold((0usize, 0u64), |(count, bytes), entry| {
+                                        (count + 1, bytes.saturating_add(entry.size))
+                                    });
+                                if selected_files > 0 {
+                                    status_divider(ui, border);
+                                    ui.label(
+                                        RichText::new(format_size(selected_bytes))
+                                            .size(12.0)
+                                            .weak(),
+                                    );
+                                }
                             }
-                        },
-                    );
+                        }
 
-                    ui.separator();
+                        if self.split_view {
+                            status_divider(ui, border);
+                            ui.label(
+                                RichText::new(if self.focused_left {
+                                    "Panel izquierdo"
+                                } else {
+                                    "Panel derecho"
+                                })
+                                .weak()
+                                .size(12.0),
+                            )
+                            .on_hover_text("F6 cambia el panel activo");
+                        }
 
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(center_width, 20.0),
-                        Layout::top_down(Align::Center),
-                        |ui| {
-                            ui.set_min_width(center_width);
-                            if let Some(notice) = &self.notice {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    let color = if notice.is_error {
-                                        ui.visuals().error_fg_color
-                                    } else {
-                                        ui.visuals().weak_text_color()
-                                    };
-                                    ui.add(
-                                        egui::Label::new(RichText::new(&notice.text).color(color))
-                                            .truncate(),
+                        if let Some(notice) = &self.notice {
+                            status_divider(ui, border);
+                            let color = if notice.is_error {
+                                ui.visuals().error_fg_color
+                            } else {
+                                ui.visuals().weak_text_color()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&notice.text).size(12.0).color(color),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&notice.text);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×").size(12.0).color(color),
                                     )
-                                    .on_hover_text(&notice.text);
-                                    if ui
+                                    .frame(false)
+                                    .small()
+                                    .min_size(Vec2::new(16.0, 16.0)),
+                                )
+                                .on_hover_text("Descartar aviso")
+                                .clicked()
+                            {
+                                dismiss_notice = true;
+                            }
+                        }
+
+                        // Zona derecha: solo se renderiza si hay actualización o transferencia activa.
+                        let transferring =
+                            !self.transfer_active.is_empty() || !self.transfer_queue.is_empty();
+                        if self.update_info.is_some() || transferring {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+
+                                if let Some(info) = &self.update_info {
+                                    let response = ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("×").size(12.0).color(color),
+                                                RichText::new(format!(
+                                                    "Actualización {} disponible",
+                                                    info.tag
+                                                ))
+                                                .strong()
+                                                .size(12.0)
+                                                .color(ui.visuals().hyperlink_color),
                                             )
                                             .frame(false)
-                                            .small()
-                                            .min_size(Vec2::new(16.0, 16.0)),
+                                            .small(),
                                         )
-                                        .on_hover_text("Descartar aviso")
-                                        .clicked()
-                                    {
-                                        dismiss_notice = true;
+                                        .on_hover_text("Ver notas y actualizar");
+                                    if response.clicked() {
+                                        open_update_dialog = true;
                                     }
-                                });
-                            } else {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(tab.current_dir.display().to_string())
-                                            .monospace()
-                                            .weak()
-                                            .size(11.0),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(tab.current_dir.display().to_string());
-                            }
-                        },
-                    );
-
-                    ui.separator();
-
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(right_width, 20.0),
-                        Layout::right_to_left(Align::Center),
-                        |ui| {
-                            ui.set_min_width(right_width);
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if let Some(info) = &self.update_info {
-                                let response = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(format!(
-                                                "Actualización {} disponible",
-                                                info.tag
-                                            ))
-                                            .strong()
-                                            .size(11.5)
-                                            .color(ui.visuals().hyperlink_color),
-                                        )
-                                        .frame(false)
-                                        .small(),
-                                    )
-                                    .on_hover_text("Ver notas y actualizar");
-                                if response.clicked() {
-                                    open_update_dialog = true;
                                 }
-                            }
 
-                            let transferring =
-                                !self.transfer_active.is_empty() || !self.transfer_queue.is_empty();
-                            if self.update_info.is_some() && transferring {
-                                ui.separator();
-                            }
-
-                            if transferring {
-                                let active = self.transfer_active.len();
-                                let queued = self.transfer_queue.len();
-                                let all_copy = self.transfer_active.iter().all(|operation| {
-                                    operation
-                                        .transfer
-                                        .as_ref()
-                                        .is_some_and(|info| info.mode == TransferMode::Copy)
-                                });
-                                let all_move = self.transfer_active.iter().all(|operation| {
-                                    operation
-                                        .transfer
-                                        .as_ref()
-                                        .is_some_and(|info| info.mode == TransferMode::Move)
-                                });
-                                let verb = if active == 0 {
-                                    "Transferencias"
-                                } else if all_copy {
-                                    "Copiando"
-                                } else if all_move {
-                                    "Moviendo"
-                                } else {
-                                    "Transfiriendo"
-                                };
-                                let summary = if queued > 0 {
-                                    format!("{verb} {active} · {queued} en cola")
-                                } else {
-                                    format!("{verb} {active}")
-                                };
-                                let bytes_done: u64 = self
-                                    .transfer_active
-                                    .iter()
-                                    .map(|operation| operation.bytes_done)
-                                    .sum();
-                                let bytes_total: u64 = self
-                                    .transfer_active
-                                    .iter()
-                                    .map(|operation| operation.bytes_total)
-                                    .sum();
-                                let response = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(summary).strong().size(12.0),
-                                        )
-                                        .frame(false)
-                                        .small(),
-                                    )
-                                    .on_hover_text("Mostrar el panel de progreso");
-                                if response.clicked() {
-                                    expand_transfer_panel = true;
+                                if self.update_info.is_some() && transferring {
+                                    status_divider(ui, border);
                                 }
-                                if bytes_total > 0 {
-                                    let fraction = bytes_done as f32 / bytes_total as f32;
-                                    ui.add(
-                                        egui::ProgressBar::new(fraction).desired_width(140.0).text(
+
+                                if transferring {
+                                    let active = self.transfer_active.len();
+                                    let queued = self.transfer_queue.len();
+                                    let all_copy = self.transfer_active.iter().all(|operation| {
+                                        operation
+                                            .transfer
+                                            .as_ref()
+                                            .is_some_and(|info| info.mode == TransferMode::Copy)
+                                    });
+                                    let all_move = self.transfer_active.iter().all(|operation| {
+                                        operation
+                                            .transfer
+                                            .as_ref()
+                                            .is_some_and(|info| info.mode == TransferMode::Move)
+                                    });
+                                    let verb = if active == 0 {
+                                        "Transferencias"
+                                    } else if all_copy {
+                                        "Copiando"
+                                    } else if all_move {
+                                        "Moviendo"
+                                    } else {
+                                        "Transfiriendo"
+                                    };
+                                    let summary = if queued > 0 {
+                                        format!("{verb} {active} · {queued} en cola")
+                                    } else if active > 1 {
+                                        format!("{verb} {active}")
+                                    } else {
+                                        verb.to_owned()
+                                    };
+                                    let bytes_done: u64 = self
+                                        .transfer_active
+                                        .iter()
+                                        .map(|operation| operation.bytes_done)
+                                        .sum();
+                                    let bytes_total: u64 = self
+                                        .transfer_active
+                                        .iter()
+                                        .map(|operation| operation.bytes_total)
+                                        .sum();
+                                    let (fraction, progress_text) = if bytes_total > 0 {
+                                        (
+                                            (bytes_done as f32 / bytes_total as f32).clamp(0.0, 1.0),
                                             format!(
                                                 "{} / {}",
                                                 format_size(bytes_done.min(bytes_total)),
                                                 format_size(bytes_total)
                                             ),
-                                        ),
-                                    );
-                                } else {
-                                    ui.label(RichText::new("Preparando…").weak());
+                                        )
+                                    } else {
+                                        (0.0, "Preparando…".to_owned())
+                                    };
+
+                                    if status_transfer_indicator(
+                                        ui,
+                                        &summary,
+                                        &progress_text,
+                                        fraction,
+                                        dark_mode,
+                                    )
+                                    .clicked()
+                                    {
+                                        toggle_transfer_panel = true;
+                                    }
                                 }
-                            }
-                        },
-                    );
-                });
+                            });
+                        }
+                    },
+                );
             });
+
+        // Borde superior limpio de 1 px sobre la barra de estado.
+        let rect = panel_response.response.rect;
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left(), rect.top() + 0.5),
+                egui::pos2(rect.right(), rect.top() + 0.5),
+            ],
+            Stroke::new(1.0, border),
+        );
 
         if dismiss_notice {
             self.notice = None;
         }
-        if expand_transfer_panel {
-            self.transfer_panel_minimized = false;
+        if toggle_transfer_panel {
+            self.transfer_panel_minimized = !self.transfer_panel_minimized;
         }
         if open_update_dialog {
             self.update_dialog_open = true;
@@ -3160,6 +3175,113 @@ pub(crate) fn open_new_window(path: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|err| format!("No se pudo abrir una ventana nueva: {err}"))
+}
+
+fn status_divider(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 12.0), egui::Sense::hover());
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.center().x, rect.top()),
+            egui::pos2(rect.center().x, rect.bottom()),
+        ],
+        Stroke::new(1.0, color),
+    );
+}
+
+fn status_transfer_indicator(
+    ui: &mut egui::Ui,
+    summary: &str,
+    progress_text: &str,
+    fraction: f32,
+    dark_mode: bool,
+) -> egui::Response {
+    let summary_galley = ui.painter().layout_no_wrap(
+        summary.to_owned(),
+        egui::FontId::proportional(12.0),
+        ui.visuals().strong_text_color(),
+    );
+    let progress_galley = ui.painter().layout_no_wrap(
+        progress_text.to_owned(),
+        egui::FontId::monospace(11.0),
+        ui.visuals().strong_text_color(),
+    );
+
+    let bar_width = (progress_galley.size().x + 20.0).max(138.0);
+    let bar_height = 16.0;
+    let gap = 8.0;
+    let pad_x = 7.0;
+    let total_width = pad_x + bar_width + gap + summary_galley.size().x + pad_x;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(total_width, 22.0), egui::Sense::click());
+
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(5),
+            ui.visuals().widgets.hovered.weak_bg_fill,
+        );
+    }
+
+    let bar_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + pad_x, rect.center().y - bar_height / 2.0),
+        Vec2::new(bar_width, bar_height),
+    );
+    let track_fill = if dark_mode {
+        Color32::from_rgb(38, 43, 52)
+    } else {
+        Color32::from_rgb(220, 226, 236)
+    };
+    let accent = Color32::from_rgb(59, 130, 246);
+    painter.rect_filled(bar_rect, egui::CornerRadius::same(4), track_fill);
+    let filled_width = bar_rect.width() * fraction.clamp(0.0, 1.0);
+    if filled_width > 0.5 {
+        painter.rect_filled(
+            egui::Rect::from_min_size(bar_rect.min, Vec2::new(filled_width, bar_rect.height())),
+            egui::CornerRadius::same(4),
+            if dark_mode {
+                Color32::from_rgb(37, 99, 235)
+            } else {
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 145)
+            },
+        );
+    }
+    painter.rect_stroke(
+        bar_rect,
+        egui::CornerRadius::same(4),
+        Stroke::new(1.0, border_color(dark_mode)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(
+            bar_rect.center().x - progress_galley.size().x / 2.0,
+            bar_rect.center().y - progress_galley.size().y / 2.0,
+        ),
+        progress_galley,
+        ui.visuals().strong_text_color(),
+    );
+
+    let label_x = bar_rect.right() + gap;
+    painter.galley(
+        egui::pos2(label_x, rect.center().y - summary_galley.size().y / 2.0),
+        summary_galley,
+        if response.hovered() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().text_color()
+        },
+    );
+
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            format!("{summary}: {progress_text}"),
+        )
+    });
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Mostrar u ocultar el panel de transferencias")
 }
 
 #[cfg(test)]

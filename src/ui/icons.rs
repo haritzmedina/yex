@@ -26,7 +26,7 @@ pub(crate) fn icon_button(
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), sense);
     let visuals = ui.visuals();
     let color = if !enabled {
         visuals.weak_text_color()
@@ -45,10 +45,10 @@ pub(crate) fn icon_button(
             visuals.widgets.hovered.weak_bg_fill
         };
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(5), fill);
+            .rect_filled(rect, egui::CornerRadius::same(6), fill);
     }
 
-    let icon_rect = rect.shrink(4.0);
+    let icon_rect = rect.shrink(5.5);
     paint_toolbar_icon(
         icon,
         &ui.painter().with_clip_rect(icon_rect),
@@ -237,7 +237,7 @@ pub(crate) fn paint_breadcrumb_separator(
 }
 
 pub(crate) fn settings_button(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
     let color = if response.hovered() {
         ui.visuals().strong_text_color()
     } else {
@@ -248,7 +248,7 @@ pub(crate) fn settings_button(ui: &mut egui::Ui) -> egui::Response {
     if response.hovered() {
         ui.painter().rect_filled(
             rect,
-            egui::CornerRadius::same(4),
+            egui::CornerRadius::same(6),
             ui.visuals().widgets.hovered.weak_bg_fill,
         );
     }
@@ -378,7 +378,7 @@ pub(crate) fn panel_icon_button(
     tooltip: &str,
     dark_mode: bool,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
     let (base, hover, border) = panel_button_colors(dark_mode, false);
     let accent = ui.visuals().hyperlink_color;
     let highlighted = response.hovered() || response.has_focus();
@@ -391,14 +391,14 @@ pub(crate) fn panel_icon_button(
     };
 
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(4), fill);
+    painter.rect_filled(rect, egui::CornerRadius::same(5), fill);
     painter.rect_stroke(
         rect,
-        egui::CornerRadius::same(4),
+        egui::CornerRadius::same(5),
         stroke,
         egui::StrokeKind::Inside,
     );
-    let icon_rect = rect.shrink(5.0);
+    let icon_rect = rect.shrink(5.5);
     paint_panel_icon(icon, &painter.with_clip_rect(icon_rect), icon_rect, color);
 
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
@@ -413,11 +413,11 @@ pub(crate) fn panel_action_button(
     danger: bool,
     dark_mode: bool,
 ) -> egui::Response {
-    let font = egui::FontId::proportional(11.0);
+    let font = egui::FontId::proportional(12.5);
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font, ui.visuals().text_color());
-    let size = Vec2::new(galley.size().x + 30.0, 24.0);
+    let size = Vec2::new(galley.size().x + 34.0, 26.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let (base, hover, border) = panel_button_colors(dark_mode, danger);
     let accent = ui.visuals().hyperlink_color;
@@ -426,16 +426,16 @@ pub(crate) fn panel_action_button(
     let stroke = Stroke::new(1.0, if highlighted { accent } else { border });
 
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(4), fill);
+    painter.rect_filled(rect, egui::CornerRadius::same(5), fill);
     painter.rect_stroke(
         rect,
-        egui::CornerRadius::same(4),
+        egui::CornerRadius::same(5),
         stroke,
         egui::StrokeKind::Inside,
     );
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 14.0, rect.center().y),
-        Vec2::splat(12.0),
+        Vec2::splat(13.0),
     );
     paint_panel_icon(
         icon,
@@ -444,7 +444,7 @@ pub(crate) fn panel_action_button(
         ui.visuals().text_color(),
     );
     painter.galley(
-        egui::pos2(rect.left() + 23.0, rect.center().y - galley.size().y / 2.0),
+        egui::pos2(rect.left() + 25.0, rect.center().y - galley.size().y / 2.0),
         galley,
         ui.visuals().text_color(),
     );
@@ -541,7 +541,7 @@ pub(crate) fn settings_tab_button(
         egui::pos2(rect.left() + 33.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(12.5),
+        egui::FontId::proportional(13.0),
         color,
     );
 
@@ -933,25 +933,34 @@ pub(crate) fn paint_entry_icon(
     name: &str,
     dark_mode: bool,
 ) {
+    let w = rect.width();
+    let h = rect.height();
+    let scale = (w.min(h) / 16.0).max(0.75);
+
     if is_dir {
         let color = if dark_mode {
-            Color32::from_rgb(224, 178, 96)
+            Color32::from_rgb(228, 182, 98)
         } else {
-            Color32::from_rgb(190, 136, 40)
+            Color32::from_rgb(200, 144, 44)
         };
+        let tab_color = if dark_mode {
+            Color32::from_rgb(206, 158, 76)
+        } else {
+            Color32::from_rgb(176, 122, 32)
+        };
+        let pad_x = (w * 0.07).max(1.0);
+        let tab_radius = (1.5 * scale).round().clamp(1.0, 4.0) as u8;
+        let body_radius = (2.0 * scale).round().clamp(2.0, 5.0) as u8;
+        let tab = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + pad_x, rect.top() + h * 0.14),
+            egui::pos2(rect.left() + w * 0.48, rect.top() + h * 0.36),
+        );
         let body = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 1.0, rect.top() + 4.0),
-            egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+            egui::pos2(rect.left() + pad_x, rect.top() + h * 0.27),
+            egui::pos2(rect.right() - pad_x, rect.bottom() - h * 0.10),
         );
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(rect.left() + 1.0, rect.top() + 2.0),
-                egui::pos2(rect.left() + 8.0, rect.top() + 5.0),
-            ),
-            egui::CornerRadius::same(1),
-            color,
-        );
-        painter.rect_filled(body, egui::CornerRadius::same(2), color);
+        painter.rect_filled(tab, egui::CornerRadius::same(tab_radius), tab_color);
+        painter.rect_filled(body, egui::CornerRadius::same(body_radius), color);
     } else {
         let outline = if dark_mode {
             Color32::from_rgb(176, 182, 192)
@@ -959,36 +968,38 @@ pub(crate) fn paint_entry_icon(
             Color32::from_rgb(96, 103, 114)
         };
         let accent = file_accent_color(name, dark_mode);
+        let stroke_w = (1.0 * scale).clamp(1.0, 2.0);
+        let fold = (w * 0.25).max(3.5);
         let page = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 3.0, rect.top() + 1.0),
-            egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
+            egui::pos2(rect.left() + w * 0.18, rect.top() + h * 0.08),
+            egui::pos2(rect.right() - w * 0.14, rect.bottom() - h * 0.08),
         );
         painter.rect_stroke(
             page,
-            egui::CornerRadius::same(1),
-            Stroke::new(1.0, outline),
+            egui::CornerRadius::same((1.5 * scale).round().clamp(1.0, 4.0) as u8),
+            Stroke::new(stroke_w, outline),
             egui::StrokeKind::Inside,
         );
         painter.line_segment(
             [
-                egui::pos2(page.right() - 4.0, page.top()),
-                egui::pos2(page.right() - 4.0, page.top() + 4.0),
+                egui::pos2(page.right() - fold, page.top()),
+                egui::pos2(page.right() - fold, page.top() + fold),
             ],
-            Stroke::new(1.0, outline),
+            Stroke::new(stroke_w, outline),
         );
         painter.line_segment(
             [
-                egui::pos2(page.right() - 4.0, page.top() + 4.0),
-                egui::pos2(page.right(), page.top() + 4.0),
+                egui::pos2(page.right() - fold, page.top() + fold),
+                egui::pos2(page.right(), page.top() + fold),
             ],
-            Stroke::new(1.0, outline),
+            Stroke::new(stroke_w, outline),
         );
         painter.line_segment(
             [
-                egui::pos2(page.left() + 2.0, page.bottom() - 3.0),
-                egui::pos2(page.right() - 2.0, page.bottom() - 3.0),
+                egui::pos2(page.left() + 2.0 * scale, page.bottom() - 3.0 * scale),
+                egui::pos2(page.right() - 2.0 * scale, page.bottom() - 3.0 * scale),
             ],
-            Stroke::new(2.0, accent),
+            Stroke::new((2.0 * scale).clamp(1.8, 3.5), accent),
         );
     }
 }

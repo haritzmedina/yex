@@ -12,7 +12,9 @@ use crate::ui::theme::{border_color, surface_raised, text_edit_bg};
 use crate::util::{count_elements, format_size};
 
 const PANEL_WIDTH: f32 = 520.0;
-const STATUS_BAR_OFFSET: f32 = 42.0;
+const STATUS_BAR_HEIGHT: f32 = 26.0;
+const PANEL_EDGE_MARGIN: f32 = 16.0;
+const STATUS_BAR_OFFSET: f32 = STATUS_BAR_HEIGHT + PANEL_EDGE_MARGIN;
 
 impl YexApp {
     pub(crate) fn show_transfer_panel(&mut self) {
@@ -49,7 +51,7 @@ impl YexApp {
             .interactable(true)
             .anchor(
                 egui::Align2::RIGHT_BOTTOM,
-                egui::vec2(-12.0, -STATUS_BAR_OFFSET),
+                egui::vec2(-PANEL_EDGE_MARGIN, -STATUS_BAR_OFFSET),
             )
             .show(&ctx, |ui| {
                 transfer_frame(dark_mode).show(ui, |ui| {
@@ -63,7 +65,7 @@ impl YexApp {
                     };
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(title).strong());
+                        ui.label(RichText::new(title).size(13.5).strong());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if panel_icon_button(
                                 ui,
@@ -113,7 +115,7 @@ impl YexApp {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!("EN COLA · {}", self.transfer_queue.len()))
-                                .size(10.5)
+                                .size(11.5)
                                 .weak(),
                         );
                         for queued in &self.transfer_queue {
@@ -131,7 +133,7 @@ impl YexApp {
                                     .unwrap_or_else(|| count_elements(queued.sources.len()));
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!("{verb} {name}")).size(11.0).weak(),
+                                        RichText::new(format!("{verb} {name}")).size(12.0).weak(),
                                     )
                                     .truncate(),
                                 );
@@ -217,12 +219,12 @@ fn transfer_frame(dark_mode: bool) -> egui::Frame {
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(Margin::same(12))
+        .inner_margin(Margin::same(14))
         .shadow(egui::epaint::Shadow {
-            offset: [0, 4],
-            blur: 14,
+            offset: [0, 8],
+            blur: 24,
             spread: 0,
-            color: Color32::from_black_alpha(if dark_mode { 80 } else { 36 }),
+            color: Color32::from_black_alpha(if dark_mode { 110 } else { 42 }),
         })
 }
 
@@ -237,11 +239,11 @@ fn operation_card(
 ) {
     if show_title {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&operation.title).size(12.0).strong());
+            ui.label(RichText::new(&operation.title).size(13.0).strong());
             if operation.pause.load(Ordering::Relaxed) {
                 ui.label(
                     RichText::new("Pausado")
-                        .size(10.0)
+                        .size(11.5)
                         .color(ui.visuals().hyperlink_color),
                 );
             }
@@ -249,7 +251,7 @@ fn operation_card(
     } else if operation.pause.load(Ordering::Relaxed) {
         ui.label(
             RichText::new("Pausado")
-                .size(10.0)
+                .size(11.5)
                 .color(ui.visuals().hyperlink_color),
         );
     }
@@ -260,12 +262,13 @@ fn operation_card(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| operation.current_file.display().to_string());
     if current.is_empty() {
-        ui.label(RichText::new("Calculando tamaños…").weak().size(10.5));
+        ui.label(RichText::new("Calculando tamaños…").weak().size(12.5));
     } else {
-        ui.add(egui::Label::new(RichText::new(current).monospace().size(10.5).weak()).truncate())
+        ui.add(egui::Label::new(RichText::new(current).size(12.5).weak()).truncate())
             .on_hover_text(operation.current_file.display().to_string());
     }
 
+    ui.add_space(4.0);
     let fraction = if operation.bytes_total > 0 {
         operation.bytes_done as f32 / operation.bytes_total as f32
     } else if operation.total > 0 {
@@ -275,27 +278,30 @@ fn operation_card(
     }
     .clamp(0.0, 1.0);
     let percent = fraction * 100.0;
+    let progress_label = if operation.bytes_total > 0 {
+        format!(
+            "{} / {} · {:.1} %",
+            format_size(operation.bytes_done.min(operation.bytes_total)),
+            format_size(operation.bytes_total),
+            percent
+        )
+    } else {
+        format!(
+            "{} / {} · {:.1} %",
+            operation.done.min(operation.total),
+            operation.total,
+            percent
+        )
+    };
     ui.add(
         egui::ProgressBar::new(fraction)
             .desired_width(ui.available_width())
-            .text(if operation.bytes_total > 0 {
-                format!(
-                    "{} / {} · {:.1} %",
-                    format_size(operation.bytes_done.min(operation.bytes_total)),
-                    format_size(operation.bytes_total),
-                    percent
-                )
-            } else {
-                format!(
-                    "{} / {} · {:.1} %",
-                    operation.done.min(operation.total),
-                    operation.total,
-                    percent
-                )
-            }),
+            .desired_height(20.0)
+            .text(RichText::new(progress_label).monospace().size(12.0)),
     );
 
     if details {
+        ui.add_space(4.0);
         let speed = if operation.pause.load(Ordering::Relaxed) {
             0.0
         } else {
@@ -310,13 +316,13 @@ fn operation_card(
             ui.label(
                 RichText::new(format!("Velocidad: {}", format_speed(speed as f32)))
                     .strong()
-                    .size(10.5),
+                    .size(12.0),
             );
             ui.separator();
             ui.label(
                 RichText::new(format!("Tiempo restante: {}", format_eta(remaining)))
                     .weak()
-                    .size(10.5),
+                    .size(12.0),
             );
         });
         paint_speed_graph(
@@ -327,6 +333,7 @@ fn operation_card(
         );
     }
 
+    ui.add_space(4.0);
     let paused = operation.pause.load(Ordering::Relaxed);
     let cancelling = operation.cancel.load(Ordering::Relaxed);
     ui.horizontal(|ui| {
@@ -351,7 +358,7 @@ fn operation_card(
             cancel_actions.push(operation.id);
         }
         if cancelling {
-            ui.label(RichText::new("Cancelando…").weak());
+            ui.label(RichText::new("Cancelando…").size(12.0).weak());
         }
     });
 }

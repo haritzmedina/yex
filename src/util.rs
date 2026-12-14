@@ -58,6 +58,26 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Formatea un entero con separadores de miles usando punto (`46.515.567`).
+pub fn format_bytes_thousands(bytes: u64) -> String {
+    let digits = bytes.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (len - index).is_multiple_of(3) {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Formatea un tamaño exacto en bytes junto a su equivalente legible (`46.515.567 bytes (44,4 MB)`).
+pub fn format_exact_size(bytes: u64) -> String {
+    let human = format_size(bytes).replace('.', ",");
+    format!("{} bytes ({human})", format_bytes_thousands(bytes))
+}
+
 pub fn format_optional_datetime(value: Option<SystemTime>) -> String {
     value
         .map(|time| {
@@ -159,6 +179,14 @@ mod tests {
         assert_eq!(format_size(0), "0 B");
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(1024 * 1024), "1.0 MB");
+        assert_eq!(format_bytes_thousands(0), "0");
+        assert_eq!(format_bytes_thousands(999), "999");
+        assert_eq!(format_bytes_thousands(1_000), "1.000");
+        assert_eq!(format_bytes_thousands(46_515_567), "46.515.567");
+        assert_eq!(
+            format_exact_size(46_515_567),
+            "46.515.567 bytes (44,4 MB)"
+        );
     }
 
     #[test]

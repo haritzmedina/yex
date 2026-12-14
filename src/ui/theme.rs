@@ -45,9 +45,33 @@ pub(crate) fn surface_raised(dark_mode: bool) -> Color32 {
 
 pub(crate) fn border_color(dark_mode: bool) -> Color32 {
     if dark_mode {
-        Color32::from_rgb(51, 58, 70)
+        Color32::from_rgb(51, 65, 85)
     } else {
-        Color32::from_rgb(216, 223, 232)
+        Color32::from_rgb(203, 213, 225)
+    }
+}
+
+pub(crate) fn card_fill(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(41, 46, 56)
+    } else {
+        Color32::from_rgb(248, 250, 252)
+    }
+}
+
+pub(crate) fn card_frame(dark_mode: bool) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(card_fill(dark_mode))
+        .stroke(Stroke::new(1.0, border_color(dark_mode)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 10))
+}
+
+pub(crate) fn secondary_text_color(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(164, 174, 190)
+    } else {
+        Color32::from_rgb(88, 99, 116)
     }
 }
 
@@ -96,19 +120,19 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
 
         style
             .text_styles
-            .insert(TextStyle::Small, FontId::proportional(11.0));
+            .insert(TextStyle::Small, FontId::proportional(11.5));
         style
             .text_styles
-            .insert(TextStyle::Body, FontId::proportional(14.0));
+            .insert(TextStyle::Body, FontId::proportional(13.5));
         style
             .text_styles
-            .insert(TextStyle::Button, FontId::proportional(14.0));
+            .insert(TextStyle::Button, FontId::proportional(13.0));
         style
             .text_styles
-            .insert(TextStyle::Heading, FontId::proportional(20.0));
+            .insert(TextStyle::Heading, FontId::proportional(19.0));
         style
             .text_styles
-            .insert(TextStyle::Monospace, FontId::monospace(13.0));
+            .insert(TextStyle::Monospace, FontId::monospace(12.5));
     });
 
     ctx.style_mut_of(egui::Theme::Dark, |style| {
@@ -116,25 +140,26 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
         visuals.dark_mode = true;
         visuals.panel_fill = surface_base(true);
         visuals.window_fill = surface_raised(true);
-        visuals.window_stroke = Stroke::new(1.0, border_color(true));
+        visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(51, 65, 85));
         visuals.window_corner_radius = egui::CornerRadius::same(10);
         visuals.window_shadow = egui::epaint::Shadow {
             offset: [0, 10],
             blur: 28,
             spread: 0,
-            color: Color32::from_black_alpha(110),
+            color: Color32::from_black_alpha(120),
         };
         visuals.window_highlight_topmost = true;
         visuals.menu_corner_radius = egui::CornerRadius::same(8);
         visuals.popup_shadow = egui::epaint::Shadow {
-            offset: [0, 6],
-            blur: 18,
+            offset: [0, 8],
+            blur: 22,
             spread: 0,
-            color: Color32::from_black_alpha(90),
+            color: Color32::from_black_alpha(125),
         };
         visuals.extreme_bg_color = Color32::from_rgb(15, 17, 20);
         visuals.faint_bg_color = Color32::from_rgb(28, 32, 39);
-        visuals.override_text_color = Some(Color32::from_rgb(231, 234, 240));
+        visuals.override_text_color = Some(Color32::from_rgb(233, 237, 244));
+        visuals.weak_text_color = Some(secondary_text_color(true));
         visuals.selection.bg_fill = Color32::from_rgb(38, 75, 118);
         visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(238, 245, 255));
         visuals.hyperlink_color = Color32::from_rgb(110, 168, 255);
@@ -152,7 +177,7 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
         visuals.widgets.open.weak_bg_fill = visuals.widgets.active.weak_bg_fill;
         visuals.widgets.open.bg_fill = visuals.widgets.active.bg_fill;
         visuals.widgets.open.bg_stroke = visuals.widgets.active.bg_stroke;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(45, 51, 61));
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(51, 65, 85));
         visuals.text_edit_bg_color = Some(Color32::from_rgb(16, 18, 22));
 
         visuals.table.header_fill = Color32::from_rgb(32, 36, 44);
@@ -173,25 +198,26 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
         visuals.dark_mode = false;
         visuals.panel_fill = surface_base(false);
         visuals.window_fill = surface_raised(false);
-        visuals.window_stroke = Stroke::new(1.0, border_color(false));
+        visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(203, 213, 225));
         visuals.window_corner_radius = egui::CornerRadius::same(10);
         visuals.window_shadow = egui::epaint::Shadow {
             offset: [0, 8],
             blur: 24,
             spread: 0,
-            color: Color32::from_black_alpha(38),
+            color: Color32::from_black_alpha(44),
         };
         visuals.window_highlight_topmost = true;
         visuals.menu_corner_radius = egui::CornerRadius::same(8);
         visuals.popup_shadow = egui::epaint::Shadow {
-            offset: [0, 5],
-            blur: 16,
+            offset: [0, 6],
+            blur: 20,
             spread: 0,
-            color: Color32::from_black_alpha(28),
+            color: Color32::from_black_alpha(46),
         };
         visuals.extreme_bg_color = Color32::from_rgb(255, 255, 255);
         visuals.faint_bg_color = Color32::from_rgb(242, 245, 249);
-        visuals.override_text_color = Some(Color32::from_rgb(30, 36, 46));
+        visuals.override_text_color = Some(Color32::from_rgb(24, 31, 42));
+        visuals.weak_text_color = Some(secondary_text_color(false));
         visuals.selection.bg_fill = Color32::from_rgb(214, 230, 250);
         visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(34, 53, 77));
         visuals.hyperlink_color = Color32::from_rgb(29, 78, 216);
@@ -210,7 +236,7 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
         visuals.widgets.open.bg_fill = visuals.widgets.active.bg_fill;
         visuals.widgets.open.bg_stroke = visuals.widgets.active.bg_stroke;
         visuals.widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0, Color32::from_rgb(226, 231, 238));
+            Stroke::new(1.0, Color32::from_rgb(203, 213, 225));
         visuals.text_edit_bg_color = Some(Color32::from_rgb(255, 255, 255));
 
         visuals.table.header_fill = Color32::from_rgb(242, 245, 249);

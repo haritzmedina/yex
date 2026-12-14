@@ -12,11 +12,17 @@ use crate::app::YexApp;
 use crate::config::{ThemeMode, ViewMode};
 use crate::fs_ops::{self, ConflictChoice, ConflictInfo, ConflictResponse, PropertiesData};
 use crate::network;
-use crate::ui::icons::{SettingsIcon, settings_close_button, settings_tab_button};
-use crate::ui::theme::{apply_theme, detect_system_dark, effective_dark, text_edit_bg};
+use crate::ui::icons::{
+    SettingsIcon, paint_entry_icon, settings_close_button, settings_tab_button,
+};
+use crate::ui::theme::{
+    apply_theme, border_color, card_frame, detect_system_dark, effective_dark, surface_base,
+    text_edit_bg,
+};
 use crate::updater::{self, UpdateStatus};
 use crate::util::{
-    count_elements, count_noun, format_full_datetime, format_size, path_kind_label, same_path,
+    count_elements, count_noun, format_exact_size, format_full_datetime, format_size,
+    path_kind_label, same_path,
 };
 
 pub(crate) struct PropertiesState {
@@ -157,6 +163,25 @@ fn yes_no(value: bool) -> &'static str {
     if value { "Sí" } else { "No" }
 }
 
+fn property_card_row(ui: &mut egui::Ui, label: &str, value: &str, divider: bool) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(135.0, 20.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(135.0);
+                ui.label(RichText::new(label).size(12.5).weak());
+            },
+        );
+        ui.add(egui::Label::new(RichText::new(value).size(13.0)).selectable(true));
+    });
+    if divider {
+        ui.add_space(2.0);
+        ui.separator();
+        ui.add_space(2.0);
+    }
+}
+
 impl YexApp {
     pub(crate) fn show_dialog(&mut self) {
         let Some(mut dialog) = self.dialog.take() else {
@@ -185,9 +210,7 @@ impl YexApp {
                         ui.add_space(2.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(path.display().to_string())
-                                    .monospace()
-                                    .weak(),
+                                RichText::new(path.display().to_string()).size(11.5).weak(),
                             )
                             .truncate(),
                         );
@@ -248,7 +271,7 @@ impl YexApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(parent.display().to_string())
-                                    .monospace()
+                                    .size(11.5)
                                     .weak(),
                             )
                             .truncate(),
@@ -311,7 +334,7 @@ impl YexApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(parent.display().to_string())
-                                    .monospace()
+                                    .size(11.5)
                                     .weak(),
                             )
                             .truncate(),
@@ -629,406 +652,632 @@ impl YexApp {
                                 .show(ui, |ui| {
                                     match section {
                                         SettingsSection::Appearance => {
-                                            ui.label(RichText::new("Apariencia").strong().size(15.0));
-                                            ui.add_space(4.0);
-                                            Self::settings_row_with_control(
-                                                ui,
-                                                "Tema",
-                                                "Sistema usa el tema claro u oscuro configurado en Windows.",
-                                                248.0,
-                                                |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        let system = ui.add(
-                                                            egui::Button::new("Sistema")
-                                                                .selected(theme == ThemeMode::System)
-                                                                .min_size(Vec2::new(82.0, 26.0)),
+                                            ui.label(RichText::new("Apariencia").strong().size(16.0));
+                                            ui.add_space(6.0);
+                                            card_frame(dark_mode).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                Self::settings_row_with_control(
+                                                    ui,
+                                                    "Tema",
+                                                    "Sistema usa el tema claro u oscuro configurado en Windows.",
+                                                    234.0,
+                                                    true,
+                                                    |ui| {
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(222.0, 26.0),
+                                                            Layout::left_to_right(Align::Center),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                                let system = ui.add(
+                                                                    egui::Button::new("Sistema")
+                                                                        .selected(
+                                                                            theme
+                                                                                == ThemeMode::System,
+                                                                        )
+                                                                        .min_size(Vec2::new(
+                                                                            76.0, 26.0,
+                                                                        )),
+                                                                );
+                                                                modal_focus.set_first(&system);
+                                                                if system.clicked() {
+                                                                    theme = ThemeMode::System;
+                                                                }
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new("Claro")
+                                                                            .selected(
+                                                                                theme
+                                                                                    == ThemeMode::Light,
+                                                                            )
+                                                                            .min_size(Vec2::new(
+                                                                                66.0, 26.0,
+                                                                            )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    theme = ThemeMode::Light;
+                                                                }
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new("Oscuro")
+                                                                            .selected(
+                                                                                theme
+                                                                                    == ThemeMode::Dark,
+                                                                            )
+                                                                            .min_size(Vec2::new(
+                                                                                70.0, 26.0,
+                                                                            )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    theme = ThemeMode::Dark;
+                                                                }
+                                                            },
                                                         );
-                                                        modal_focus.set_first(&system);
-                                                        if system.clicked() {
-                                                            theme = ThemeMode::System;
-                                                        }
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new("Claro")
-                                                                    .selected(theme == ThemeMode::Light)
-                                                                    .min_size(Vec2::new(70.0, 26.0)),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            theme = ThemeMode::Light;
-                                                        }
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new("Oscuro")
-                                                                    .selected(theme == ThemeMode::Dark)
-                                                                    .min_size(Vec2::new(70.0, 26.0)),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            theme = ThemeMode::Dark;
-                                                        }
-                                                    });
-                                                },
-                                            );
-                                            Self::settings_row_with_control(
-                                                ui,
-                                                "Modo de vista por defecto",
-                                                "Se aplica a las pestañas nuevas.",
-                                                160.0,
-                                                |ui| {
-                                                    egui::ComboBox::from_id_salt(
-                                                        "yex_settings_view_mode",
-                                                    )
-                                                    .width(150.0)
-                                                    .selected_text(view_mode.label())
-                                                    .show_ui(ui, |ui| {
-                                                        for mode in ViewMode::ALL {
-                                                            ui.selectable_value(
-                                                                &mut view_mode,
-                                                                mode,
-                                                                mode.label(),
-                                                            );
-                                                        }
-                                                    });
-                                                },
-                                            );
+                                                    },
+                                                );
+                                                Self::settings_row_with_control(
+                                                    ui,
+                                                    "Modo de vista por defecto",
+                                                    "Se aplica a las pestañas nuevas.",
+                                                    158.0,
+                                                    false,
+                                                    |ui| {
+                                                        egui::ComboBox::from_id_salt(
+                                                            "yex_settings_view_mode",
+                                                        )
+                                                        .width(150.0)
+                                                        .selected_text(view_mode.label())
+                                                        .show_ui(ui, |ui| {
+                                                            for mode in ViewMode::ALL {
+                                                                ui.selectable_value(
+                                                                    &mut view_mode,
+                                                                    mode,
+                                                                    mode.label(),
+                                                                );
+                                                            }
+                                                        });
+                                                    },
+                                                );
+                                            });
                                         }
                                         SettingsSection::Files => {
                                             ui.label(
-                                                RichText::new("Archivos y vistas").strong().size(15.0),
-                                            );
-                                            ui.add_space(4.0);
-                                            Self::settings_row(
-                                                ui,
-                                                "Mostrar archivos ocultos",
-                                                "Incluye elementos con el atributo oculto de Windows.",
-                                                |ui| {
-                                                    Self::toggle_switch(ui, &mut show_hidden);
-                                                },
-                                            );
-                                            Self::settings_row(
-                                                ui,
-                                                "Mostrar archivos del sistema",
-                                                "Incluye archivos protegidos del sistema.",
-                                                |ui| {
-                                                    Self::toggle_switch(ui, &mut show_system);
-                                                },
-                                            );
-                                            Self::settings_row(
-                                                ui,
-                                                "Ocultar extensiones conocidas",
-                                                "Muestra el nombre sin la extensión en la tabla.",
-                                                |ui| {
-                                                    Self::toggle_switch(ui, &mut hide_known_extensions);
-                                                },
-                                            );
-                                            Self::settings_row(
-                                                ui,
-                                                "Carpetas primero",
-                                                "Agrupa las carpetas antes que los archivos al ordenar.",
-                                                |ui| {
-                                                    Self::toggle_switch(ui, &mut folders_first);
-                                                },
-                                            );
-                                            Self::settings_row(
-                                                ui,
-                                                "Restaurar pestañas al iniciar",
-                                                "Reabre las carpetas de la última sesión al abrir yex sin argumentos.",
-                                                |ui| {
-                                                    Self::toggle_switch(ui, &mut restore_session);
-                                                },
+                                                RichText::new("Archivos y vistas").strong().size(16.0),
                                             );
                                             ui.add_space(6.0);
+                                            card_frame(dark_mode).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                Self::settings_row(
+                                                    ui,
+                                                    "Mostrar archivos ocultos",
+                                                    "Incluye elementos con el atributo oculto de Windows.",
+                                                    true,
+                                                    |ui| {
+                                                        Self::toggle_switch(ui, &mut show_hidden);
+                                                    },
+                                                );
+                                                Self::settings_row(
+                                                    ui,
+                                                    "Mostrar archivos del sistema",
+                                                    "Incluye archivos protegidos del sistema.",
+                                                    true,
+                                                    |ui| {
+                                                        Self::toggle_switch(ui, &mut show_system);
+                                                    },
+                                                );
+                                                Self::settings_row(
+                                                    ui,
+                                                    "Ocultar extensiones conocidas",
+                                                    "Muestra el nombre sin la extensión en la tabla.",
+                                                    true,
+                                                    |ui| {
+                                                        Self::toggle_switch(
+                                                            ui,
+                                                            &mut hide_known_extensions,
+                                                        );
+                                                    },
+                                                );
+                                                Self::settings_row(
+                                                    ui,
+                                                    "Carpetas primero",
+                                                    "Agrupa las carpetas antes que los archivos al ordenar.",
+                                                    true,
+                                                    |ui| {
+                                                        Self::toggle_switch(ui, &mut folders_first);
+                                                    },
+                                                );
+                                                Self::settings_row(
+                                                    ui,
+                                                    "Restaurar pestañas al iniciar",
+                                                    "Reabre las carpetas de la última sesión al abrir yex sin argumentos.",
+                                                    false,
+                                                    |ui| {
+                                                        Self::toggle_switch(
+                                                            ui,
+                                                            &mut restore_session,
+                                                        );
+                                                    },
+                                                );
+                                            });
+
+                                            ui.add_space(10.0);
                                             ui.label(
                                                 RichText::new("Columnas en modo Detalles")
-                                                    .size(11.0)
+                                                    .size(12.0)
+                                                    .strong()
                                                     .weak(),
                                             );
-                                            Self::settings_row(ui, "Tamaño", "Muestra el tamaño de cada elemento.", |ui| {
-                                                Self::toggle_switch(ui, &mut columns.size);
-                                            });
-                                            Self::settings_row(ui, "Fecha de modificación", "Fecha del último cambio.", |ui| {
-                                                Self::toggle_switch(ui, &mut columns.modified);
-                                            });
-                                            Self::settings_row(ui, "Fecha de creación", "Fecha de creación del elemento.", |ui| {
-                                                Self::toggle_switch(ui, &mut columns.created);
-                                            });
-                                            Self::settings_row(ui, "Tipo", "Tipo de archivo o carpeta.", |ui| {
-                                                Self::toggle_switch(ui, &mut columns.kind);
+                                            ui.add_space(4.0);
+                                            card_frame(dark_mode).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                Self::settings_row(
+                                                    ui,
+                                                    "Tamaño",
+                                                    "Muestra el tamaño de cada elemento.",
+                                                    true,
+                                                    |ui| {
+                                                        Self::toggle_switch(ui, &mut columns.size);
+                                                    },
+                                                );
+                                                Self::settings_row(
+                                                    ui,
+                                                    "Fecha de modificación",
+                                                    "Fecha del último cambio.",
+                                                    true,
+                                                    |ui| {
+                                                        Self::toggle_switch(
+                                                            ui,
+                                                            &mut columns.modified,
+                                                        );
+                                                    },
+                                                );
+                                                Self::settings_row(
+                                                    ui,
+                                                    "Fecha de creación",
+                                                    "Fecha de creación del elemento.",
+                                                    true,
+                                                    |ui| {
+                                                        Self::toggle_switch(
+                                                            ui,
+                                                            &mut columns.created,
+                                                        );
+                                                    },
+                                                );
+                                                Self::settings_row(
+                                                    ui,
+                                                    "Tipo",
+                                                    "Tipo de archivo o carpeta.",
+                                                    false,
+                                                    |ui| {
+                                                        Self::toggle_switch(ui, &mut columns.kind);
+                                                    },
+                                                );
                                             });
                                         }
                                         SettingsSection::Integrations => {
-                                            ui.label(
-                                                RichText::new("Integraciones").strong().size(15.0),
-                                            );
-                                            ui.add_space(4.0);
                                             ui.horizontal(|ui| {
-                                                if ui
-                                                    .add_enabled(
-                                                        !detecting_integrations,
-                                                        egui::Button::new("Detectar programas"),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    detect_integrations = true;
-                                                }
-                                                if detecting_integrations {
-                                                    ui.label(
-                                                        RichText::new("Buscando…").weak(),
-                                                    );
-                                                }
+                                                ui.label(
+                                                    RichText::new("Integraciones")
+                                                        .strong()
+                                                        .size(16.0),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add_enabled(
+                                                                !detecting_integrations,
+                                                                egui::Button::new(
+                                                                    if detecting_integrations {
+                                                                        "Buscando…"
+                                                                    } else {
+                                                                        "Detectar programas"
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            detect_integrations = true;
+                                                        }
+                                                    },
+                                                );
                                             });
-                                            ui.add_space(4.0);
-                                            Self::integration_setting_row(
-                                                ui,
-                                                "7-Zip",
-                                                "7zFM.exe o 7zG.exe",
-                                                &mut integrations.seven_zip.enabled,
-                                                &mut seven_zip_path,
-                                                available.seven_zip_fm.is_some()
-                                                    || available.seven_zip_g.is_some(),
-                                                dark_mode,
-                                            );
-                                            Self::integration_setting_row(
-                                                ui,
-                                                "Notepad++",
-                                                "notepad++.exe",
-                                                &mut integrations.notepad_plus_plus.enabled,
-                                                &mut notepad_path,
-                                                available.notepad_plus_plus.is_some(),
-                                                dark_mode,
-                                            );
-                                            Self::integration_setting_row(
-                                                ui,
-                                                "VLC",
-                                                "vlc.exe",
-                                                &mut integrations.vlc.enabled,
-                                                &mut vlc_path,
-                                                available.vlc.is_some(),
-                                                dark_mode,
-                                            );
-                                            Self::integration_setting_row(
-                                                ui,
-                                                "Windows Defender",
-                                                "MpCmdRun.exe",
-                                                &mut integrations.windows_defender.enabled,
-                                                &mut defender_path,
-                                                available.windows_defender.is_some(),
-                                                dark_mode,
-                                            );
-                                            Self::integration_setting_row(
-                                                ui,
-                                                "Visual Studio Code",
-                                                "Code.exe o code.cmd",
-                                                &mut integrations.vscode.enabled,
-                                                &mut vscode_path,
-                                                available.vscode.is_some(),
-                                                dark_mode,
-                                            );
-                                            Self::settings_row(
-                                                ui,
-                                                "Terminal de Windows",
-                                                "CMD y PowerShell en el menú contextual.",
-                                                |ui| {
-                                                    Self::toggle_switch(ui, &mut integrations.terminal);
-                                                },
-                                            );
+                                            ui.add_space(6.0);
+                                            card_frame(dark_mode).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                Self::integration_setting_row(
+                                                    ui,
+                                                    "7-Zip",
+                                                    "7zFM.exe o 7zG.exe",
+                                                    &mut integrations.seven_zip.enabled,
+                                                    &mut seven_zip_path,
+                                                    available.seven_zip_fm.is_some()
+                                                        || available.seven_zip_g.is_some(),
+                                                    dark_mode,
+                                                    true,
+                                                );
+                                                Self::integration_setting_row(
+                                                    ui,
+                                                    "Notepad++",
+                                                    "notepad++.exe",
+                                                    &mut integrations.notepad_plus_plus.enabled,
+                                                    &mut notepad_path,
+                                                    available.notepad_plus_plus.is_some(),
+                                                    dark_mode,
+                                                    true,
+                                                );
+                                                Self::integration_setting_row(
+                                                    ui,
+                                                    "VLC",
+                                                    "vlc.exe",
+                                                    &mut integrations.vlc.enabled,
+                                                    &mut vlc_path,
+                                                    available.vlc.is_some(),
+                                                    dark_mode,
+                                                    true,
+                                                );
+                                                Self::integration_setting_row(
+                                                    ui,
+                                                    "Windows Defender",
+                                                    "MpCmdRun.exe",
+                                                    &mut integrations.windows_defender.enabled,
+                                                    &mut defender_path,
+                                                    available.windows_defender.is_some(),
+                                                    dark_mode,
+                                                    true,
+                                                );
+                                                Self::integration_setting_row(
+                                                    ui,
+                                                    "Visual Studio Code",
+                                                    "Code.exe o code.cmd",
+                                                    &mut integrations.vscode.enabled,
+                                                    &mut vscode_path,
+                                                    available.vscode.is_some(),
+                                                    dark_mode,
+                                                    true,
+                                                );
+                                                Self::settings_row(
+                                                    ui,
+                                                    "Terminal de Windows",
+                                                    "CMD y PowerShell en el menú contextual.",
+                                                    false,
+                                                    |ui| {
+                                                        Self::toggle_switch(
+                                                            ui,
+                                                            &mut integrations.terminal,
+                                                        );
+                                                    },
+                                                );
+                                            });
                                         }
                                         SettingsSection::Updates => {
                                             ui.label(
-                                                RichText::new("Actualizaciones").strong().size(15.0),
+                                                RichText::new("Actualizaciones")
+                                                    .strong()
+                                                    .size(16.0),
                                             );
-                                            ui.add_space(4.0);
-                                            Self::settings_row(
-                                                ui,
-                                                "Versión actual",
-                                                "Versión de yex instalada en este equipo.",
-                                                |ui| {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "v{}",
-                                                            updater::CURRENT_VERSION
-                                                        ))
-                                                        .strong(),
-                                                    );
-                                                },
-                                            );
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new("Repositorio:").weak().size(10.0),
+                                            ui.add_space(6.0);
+                                            card_frame(dark_mode).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                Self::settings_row(
+                                                    ui,
+                                                    "Versión actual",
+                                                    "Versión de yex instalada en este equipo.",
+                                                    true,
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "v{}",
+                                                                updater::CURRENT_VERSION
+                                                            ))
+                                                            .size(13.0)
+                                                            .strong(),
+                                                        );
+                                                    },
                                                 );
-                                                ui.hyperlink_to(
-                                                    "github.com/haritzmedina/yex",
-                                                    updater::GITHUB_URL,
+                                                Self::settings_row_with_control(
+                                                    ui,
+                                                    "Repositorio",
+                                                    "Código fuente y lanzamientos oficiales.",
+                                                    185.0,
+                                                    false,
+                                                    |ui| {
+                                                        ui.hyperlink_to(
+                                                            "github.com/haritzmedina/yex",
+                                                            updater::GITHUB_URL,
+                                                        );
+                                                    },
                                                 );
                                             });
-                                            ui.add_space(4.0);
-                                            Self::settings_row(
-                                                ui,
-                                                "Comprobar actualizaciones al iniciar",
-                                                "Consulta GitHub Releases una vez por sesión.",
-                                                |ui| {
-                                                    Self::toggle_switch(
-                                                        ui,
-                                                        &mut auto_check_updates,
-                                                    );
-                                                },
-                                            );
-                                            ui.add_space(8.0);
 
-                                            let busy = matches!(
-                                                self.update_status,
-                                                UpdateStatus::Checking | UpdateStatus::Downloading
-                                            );
-                                            if ui
-                                                .add_enabled(
-                                                    !busy,
-                                                    egui::Button::new(if busy {
-                                                        "Comprobando…"
-                                                    } else {
-                                                        "Buscar actualizaciones ahora"
-                                                    }),
-                                                )
-                                                .clicked()
-                                            {
-                                                check_updates_now = true;
-                                            }
+                                            ui.add_space(10.0);
+                                            card_frame(dark_mode).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                Self::settings_row(
+                                                    ui,
+                                                    "Comprobar actualizaciones al iniciar",
+                                                    "Consulta GitHub Releases una vez por sesión.",
+                                                    true,
+                                                    |ui| {
+                                                        Self::toggle_switch(
+                                                            ui,
+                                                            &mut auto_check_updates,
+                                                        );
+                                                    },
+                                                );
 
-                                            match &self.update_status {
-                                                UpdateStatus::Checking => {
-                                                    ui.add_space(4.0);
-                                                    ui.label(
-                                                        RichText::new("Buscando actualizaciones…")
+                                                let busy = matches!(
+                                                    self.update_status,
+                                                    UpdateStatus::Checking
+                                                        | UpdateStatus::Downloading
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !busy,
+                                                            egui::Button::new(if busy {
+                                                                "Comprobando…"
+                                                            } else {
+                                                                "Buscar actualizaciones ahora"
+                                                            }),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        check_updates_now = true;
+                                                    }
+                                                    if let Some(info) = &self.update_info
+                                                        && ui
+                                                            .button(format!(
+                                                                "Actualizar a v{}",
+                                                                info.version
+                                                            ))
+                                                            .clicked()
+                                                    {
+                                                        open_update_dialog = true;
+                                                    }
+                                                });
+
+                                                match &self.update_status {
+                                                    UpdateStatus::Checking => {
+                                                        ui.add_space(4.0);
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "Buscando actualizaciones…",
+                                                            )
+                                                            .size(12.0)
                                                             .weak(),
-                                                    );
+                                                        );
+                                                    }
+                                                    UpdateStatus::UpToDate => {
+                                                        ui.add_space(4.0);
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "Estás en la última versión.",
+                                                            )
+                                                            .size(12.0)
+                                                            .weak(),
+                                                        );
+                                                    }
+                                                    UpdateStatus::Downloading => {
+                                                        ui.add_space(4.0);
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "Descargando actualización…",
+                                                            )
+                                                            .size(12.0)
+                                                            .weak(),
+                                                        );
+                                                    }
+                                                    UpdateStatus::Error(error) => {
+                                                        ui.add_space(4.0);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(error)
+                                                                    .size(12.0)
+                                                                    .color(
+                                                                        ui.visuals()
+                                                                            .error_fg_color,
+                                                                    ),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                    UpdateStatus::Idle
+                                                    | UpdateStatus::Available => {}
                                                 }
-                                                UpdateStatus::UpToDate => {
-                                                    ui.add_space(4.0);
-                                                    ui.label(
-                                                        RichText::new(
-                                                            "Estás en la última versión.",
-                                                        )
-                                                        .weak(),
-                                                    );
-                                                }
-                                                UpdateStatus::Downloading => {
-                                                    ui.add_space(4.0);
-                                                    ui.label(
-                                                        RichText::new(
-                                                            "Descargando actualización…",
-                                                        )
-                                                        .weak(),
-                                                    );
-                                                }
-                                                UpdateStatus::Error(error) => {
-                                                    ui.add_space(4.0);
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(error).color(
-                                                                ui.visuals().error_fg_color,
-                                                            ),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                }
-                                                UpdateStatus::Idle
-                                                | UpdateStatus::Available => {}
-                                            }
-
-                                            if let Some(info) = &self.update_info {
-                                                ui.add_space(4.0);
-                                                if ui
-                                                    .button(format!(
-                                                        "Actualizar a v{}",
-                                                        info.version
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    open_update_dialog = true;
-                                                }
-                                            }
+                                            });
                                         }
                                         SettingsSection::QuickAccess => {
                                             ui.label(
-                                                RichText::new("Accesos rápidos").strong().size(15.0),
+                                                RichText::new("Accesos rápidos")
+                                                    .strong()
+                                                    .size(16.0),
+                                            );
+                                            ui.add_space(6.0);
+                                            card_frame(dark_mode).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !importing_pins,
+                                                            egui::Button::new(if importing_pins {
+                                                                "Importando…"
+                                                            } else {
+                                                                "Importar de Windows"
+                                                            }),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Lee una vez los accesos fijados en el Explorador de Windows",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        import_pins = true;
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            !current_is_pinned,
+                                                            egui::Button::new(
+                                                                "Fijar carpeta actual",
+                                                            ),
+                                                        )
+                                                        .on_hover_text(
+                                                            current_dir.display().to_string(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        pin_current = true;
+                                                    }
+                                                    if importing_pins {
+                                                        ui.label(
+                                                            RichText::new("Buscando accesos…")
+                                                                .size(12.0)
+                                                                .weak(),
+                                                        );
+                                                    }
+                                                });
+                                            });
+
+                                            ui.add_space(10.0);
+                                            ui.label(
+                                                RichText::new("Carpetas fijadas")
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .weak(),
                                             );
                                             ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .add_enabled(
-                                                        !importing_pins,
-                                                        egui::Button::new(if importing_pins {
-                                                            "Importando…"
-                                                        } else {
-                                                            "Importar de Windows"
-                                                        }),
-                                                    )
-                                                    .on_hover_text(
-                                                        "Lee una vez los accesos fijados en el Explorador de Windows",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    import_pins = true;
-                                                }
-                                                if importing_pins {
-                                                    ui.label(RichText::new("Buscando accesos…").weak());
-                                                }
-                                            });
-                                            ui.add_space(8.0);
-                                            ui.label(RichText::new("Carpetas fijadas").size(11.0).weak());
-                                            if pinned_before.is_empty() {
-                                                ui.label(
-                                                    RichText::new("Todavía no hay carpetas fijadas.").weak(),
-                                                );
-                                            } else {
-                                                egui::ScrollArea::vertical()
-                                                    .id_salt("yex_settings_pins")
-                                                    .max_height(210.0)
-                                                    .auto_shrink([false, true])
-                                                    .show(ui, |ui| {
-                                                        for path in &pinned_before {
-                                                            ui.horizontal(|ui| {
+                                            card_frame(dark_mode).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                if pinned_before.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Todavía no hay carpetas fijadas.",
+                                                        )
+                                                        .size(12.5)
+                                                        .weak(),
+                                                    );
+                                                } else {
+                                                    egui::ScrollArea::vertical()
+                                                        .id_salt("yex_settings_pins")
+                                                        .max_height(240.0)
+                                                        .auto_shrink([false, true])
+                                                        .show(ui, |ui| {
+                                                            let total = pinned_before.len();
+                                                            for (index, path) in
+                                                                pinned_before.iter().enumerate()
+                                                            {
                                                                 let label = path
                                                                     .file_name()
                                                                     .map(|name| {
-                                                                        name.to_string_lossy().into_owned()
+                                                                        name.to_string_lossy()
+                                                                            .into_owned()
                                                                     })
                                                                     .filter(|name| !name.is_empty())
                                                                     .unwrap_or_else(|| {
                                                                         path.display().to_string()
                                                                     });
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        RichText::new(label)
-                                                                            .monospace()
-                                                                            .size(10.5),
-                                                                    )
-                                                                    .truncate(),
-                                                                )
-                                                                .on_hover_text(path.display().to_string());
-                                                                ui.with_layout(
-                                                                    Layout::right_to_left(Align::Center),
+                                                                let full_path =
+                                                                    path.display().to_string();
+
+                                                                ui.allocate_ui_with_layout(
+                                                                    Vec2::new(
+                                                                        ui.available_width(),
+                                                                        40.0,
+                                                                    ),
+                                                                    Layout::left_to_right(
+                                                                        Align::Center,
+                                                                    ),
                                                                     |ui| {
-                                                                        if ui.small_button("Quitar").clicked() {
-                                                                            remove_pin = Some(path.clone());
-                                                                        }
+                                                                        let (icon_rect, _) = ui
+                                                                            .allocate_exact_size(
+                                                                                Vec2::splat(22.0),
+                                                                                egui::Sense::hover(
+                                                                                ),
+                                                                            );
+                                                                        paint_entry_icon(
+                                                                            ui.painter(),
+                                                                            icon_rect,
+                                                                            true,
+                                                                            &label,
+                                                                            dark_mode,
+                                                                        );
+
+                                                                        let text_width =
+                                                                            (ui.available_width()
+                                                                                - 78.0)
+                                                                                .max(120.0);
+                                                                        ui.vertical(|ui| {
+                                                                            ui.set_max_width(
+                                                                                text_width,
+                                                                            );
+                                                                            ui.spacing_mut()
+                                                                                .item_spacing
+                                                                                .y = 1.0;
+                                                                            ui.add(
+                                                                                egui::Label::new(
+                                                                                    RichText::new(
+                                                                                        &label,
+                                                                                    )
+                                                                                    .size(13.5)
+                                                                                    .strong(),
+                                                                                )
+                                                                                .truncate(),
+                                                                            );
+                                                                            ui.add(
+                                                                                egui::Label::new(
+                                                                                    RichText::new(
+                                                                                        &full_path,
+                                                                                    )
+                                                                                    .size(11.5)
+                                                                                    .weak(),
+                                                                                )
+                                                                                .truncate(),
+                                                                            )
+                                                                            .on_hover_text(
+                                                                                &full_path,
+                                                                            );
+                                                                        });
+
+                                                                        ui.with_layout(
+                                                                            Layout::right_to_left(
+                                                                                Align::Center,
+                                                                            ),
+                                                                            |ui| {
+                                                                                if ui
+                                                                                    .add(
+                                                                                        egui::Button::new(
+                                                                                            RichText::new("Quitar")
+                                                                                                .size(12.5),
+                                                                                        )
+                                                                                        .min_size(
+                                                                                            Vec2::new(
+                                                                                                60.0,
+                                                                                                24.0,
+                                                                                            ),
+                                                                                        ),
+                                                                                    )
+                                                                                    .clicked()
+                                                                                {
+                                                                                    remove_pin =
+                                                                                        Some(
+                                                                                            path
+                                                                                                .clone(),
+                                                                                        );
+                                                                                }
+                                                                            },
+                                                                        );
                                                                     },
                                                                 );
-                                                            });
-                                                        }
-                                                    });
-                                            }
-                                            ui.add_space(6.0);
-                                            if ui
-                                                .add_enabled(
-                                                    !current_is_pinned,
-                                                    egui::Button::new("Fijar carpeta actual"),
-                                                )
-                                                .on_hover_text(current_dir.display().to_string())
-                                                .clicked()
-                                            {
-                                                pin_current = true;
-                                            }
+
+                                                                if index + 1 < total {
+                                                                    ui.add_space(2.0);
+                                                                    ui.separator();
+                                                                    ui.add_space(2.0);
+                                                                }
+                                                            }
+                                                        });
+                                                }
+                                            });
                                         }
                                     }
 
@@ -1219,9 +1468,10 @@ impl YexApp {
         ui: &mut egui::Ui,
         title: &str,
         description: &str,
+        divider: bool,
         control: impl FnOnce(&mut egui::Ui),
     ) {
-        Self::settings_row_with_control(ui, title, description, 56.0, control);
+        Self::settings_row_with_control(ui, title, description, 56.0, divider, control);
     }
 
     fn settings_row_with_control(
@@ -1229,15 +1479,16 @@ impl YexApp {
         title: &str,
         description: &str,
         control_width: f32,
+        divider: bool,
         control: impl FnOnce(&mut egui::Ui),
     ) {
         ui.horizontal(|ui| {
             let text_width = (ui.available_width() - control_width - 12.0).max(140.0);
             ui.vertical(|ui| {
                 ui.set_max_width(text_width);
-                ui.label(RichText::new(title).size(12.5).strong());
+                ui.label(RichText::new(title).size(13.0).strong());
                 ui.add(
-                    egui::Label::new(RichText::new(description).weak().size(10.0))
+                    egui::Label::new(RichText::new(description).weak().size(11.5))
                         .wrap_mode(TextWrapMode::Wrap),
                 );
             });
@@ -1245,10 +1496,14 @@ impl YexApp {
                 control(ui);
             });
         });
-        ui.add_space(4.0);
-        ui.separator();
+        if divider {
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn integration_setting_row(
         ui: &mut egui::Ui,
         title: &str,
@@ -1257,14 +1512,15 @@ impl YexApp {
         path: &mut String,
         detected: bool,
         dark_mode: bool,
+        divider: bool,
     ) {
         ui.horizontal(|ui| {
             let text_width = (ui.available_width() - 150.0 - 12.0).max(140.0);
             ui.vertical(|ui| {
                 ui.set_max_width(text_width);
-                ui.label(RichText::new(title).size(12.5).strong());
+                ui.label(RichText::new(title).size(13.0).strong());
                 ui.add(
-                    egui::Label::new(RichText::new(hint).weak().size(10.0))
+                    egui::Label::new(RichText::new(hint).weak().size(11.5))
                         .wrap_mode(TextWrapMode::Wrap),
                 );
             });
@@ -1275,21 +1531,25 @@ impl YexApp {
                 } else {
                     ("No encontrado", ui.visuals().weak_text_color())
                 };
-                ui.label(RichText::new(text).color(color).size(10.0));
+                ui.label(RichText::new(text).color(color).size(11.5));
             });
         });
+        ui.add_space(3.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Ruta:").weak().size(10.0));
+            ui.label(RichText::new("Ruta:").weak().size(11.5));
             ui.add_sized(
-                Vec2::new(360.0, 23.0),
+                Vec2::new(340.0, 24.0),
                 egui::TextEdit::singleline(path)
                     .font(egui::TextStyle::Monospace)
                     .hint_text("Ruta del ejecutable")
                     .background_color(text_edit_bg(dark_mode)),
             );
         });
-        ui.add_space(4.0);
-        ui.separator();
+        if divider {
+            ui.add_space(5.0);
+            ui.separator();
+            ui.add_space(5.0);
+        }
     }
     pub(crate) fn show_update_dialog(&mut self) {
         if !self.update_dialog_open {
@@ -1403,127 +1663,170 @@ impl YexApp {
         let mut close = false;
         let mut copy_path = false;
         let mut windows_properties = false;
+        let dark_mode = self.dark_mode;
         let properties_path = properties.path.clone();
+        let full_path = properties_path.display().to_string();
         let name = properties_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| properties_path.display().to_string());
+            .unwrap_or_else(|| full_path.clone());
+        let is_dir_hint = properties
+            .data
+            .as_ref()
+            .map(|data| data.is_dir || data.disk.is_some())
+            .unwrap_or_else(|| properties_path.extension().is_none());
 
         let modal = egui::Modal::new(egui::Id::unique("yex_properties")).show(&self.ctx, |ui| {
-            ui.set_width(610.0);
+            ui.set_width(580.0);
             let mut modal_focus = ModalFocus::default();
             ui.heading("Propiedades");
-            ui.add_space(4.0);
-            ui.label(RichText::new(name).size(15.0).strong());
-            ui.add(
-                egui::Label::new(
-                    RichText::new(properties_path.display().to_string())
-                        .monospace()
-                        .size(10.5)
-                        .weak(),
-                )
-                .truncate(),
-            )
-            .on_hover_text(properties_path.display().to_string());
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(8.0);
+
+            // Cabecera con icono vectorial, nombre y ruta seleccionable.
+            card_frame(dark_mode).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let (icon_box, _) =
+                        ui.allocate_exact_size(Vec2::splat(44.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        icon_box,
+                        egui::CornerRadius::same(8),
+                        surface_base(dark_mode),
+                    );
+                    ui.painter().rect_stroke(
+                        icon_box,
+                        egui::CornerRadius::same(8),
+                        egui::Stroke::new(1.0, border_color(dark_mode)),
+                        egui::StrokeKind::Inside,
+                    );
+                    paint_entry_icon(
+                        ui.painter(),
+                        icon_box.shrink(7.0),
+                        is_dir_hint,
+                        &name,
+                        dark_mode,
+                    );
+
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(&name).size(15.5).strong());
+                        ui.add(
+                            egui::Label::new(RichText::new(&full_path).size(11.5).weak())
+                                .selectable(true)
+                                .wrap(),
+                        );
+                    });
+                });
+            });
+
+            ui.add_space(10.0);
 
             if properties.loading {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Calculando propiedades y tamaño…").weak());
+                card_frame(dark_mode).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Calculando propiedades y tamaño…")
+                                .size(13.0)
+                                .weak(),
+                        );
+                    });
                 });
             } else if let Some(error) = &properties.error {
-                ui.label(
-                    RichText::new(error)
-                        .color(ui.visuals().error_fg_color)
-                        .strong(),
-                );
+                card_frame(dark_mode).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(error)
+                            .color(ui.visuals().error_fg_color)
+                            .strong(),
+                    );
+                });
             } else if let Some(data) = &properties.data {
-                egui::Grid::new("yex_properties_grid")
-                    .num_columns(2)
-                    .spacing([18.0, 7.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Tipo").strong());
-                        ui.label(if data.disk.is_some() {
-                            "Unidad de disco".to_owned()
-                        } else {
-                            path_kind_label(&data.path, data.is_dir)
-                        });
-                        ui.end_row();
+                // Tarjeta 1: Metadatos generales (Tipo, Tamaño, Contenido / Unidad).
+                card_frame(dark_mode).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let kind = if data.disk.is_some() {
+                        "Unidad de disco".to_owned()
+                    } else {
+                        path_kind_label(&data.path, data.is_dir)
+                    };
+                    property_card_row(ui, "Tipo", &kind, true);
 
-                        if let Some(disk) = &data.disk {
-                            ui.label(RichText::new("Capacidad total").strong());
-                            ui.label(format_size(disk.total));
-                            ui.end_row();
-
-                            ui.label(RichText::new("Espacio ocupado").strong());
-                            ui.label(format!(
+                    if let Some(disk) = &data.disk {
+                        property_card_row(ui, "Capacidad total", &format_size(disk.total), true);
+                        property_card_row(
+                            ui,
+                            "Espacio ocupado",
+                            &format!(
                                 "{} ({:.1} %)",
                                 format_size(disk.used()),
                                 disk.used_fraction() * 100.0
-                            ));
-                            ui.end_row();
-
-                            ui.label(RichText::new("Espacio libre").strong());
-                            ui.label(format_size(disk.available));
-                            ui.end_row();
-
-                            ui.label(RichText::new("Uso de la unidad").strong());
+                            ),
+                            true,
+                        );
+                        property_card_row(ui, "Espacio libre", &format_size(disk.available), true);
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(135.0, 20.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_min_width(135.0);
+                                    ui.label(RichText::new("Uso de la unidad").size(12.5).weak());
+                                },
+                            );
                             ui.add(
                                 egui::ProgressBar::new(disk.used_fraction())
-                                    .desired_width(320.0)
+                                    .desired_width(ui.available_width())
+                                    .desired_height(18.0)
                                     .text(format!("{:.1} %", disk.used_fraction() * 100.0)),
                             );
-                            ui.end_row();
-                        } else {
-                            ui.label(RichText::new("Tamaño exacto").strong());
-                            ui.label(format!("{} bytes ({})", data.size, format_size(data.size)));
-                            ui.end_row();
+                        });
+                    } else {
+                        let has_contents = data.is_dir;
+                        property_card_row(
+                            ui,
+                            "Tamaño exacto",
+                            &format_exact_size(data.size),
+                            has_contents,
+                        );
+                        if has_contents {
+                            property_card_row(
+                                ui,
+                                "Contenido",
+                                &format!(
+                                    "{} · {}",
+                                    count_noun(data.files, "archivo", "archivos"),
+                                    count_noun(data.folders, "carpeta", "carpetas")
+                                ),
+                                false,
+                            );
                         }
+                    }
+                });
 
-                        if data.is_dir && data.disk.is_none() {
-                            ui.label(RichText::new("Contenido").strong());
-                            ui.label(format!(
-                                "{} · {}",
-                                count_noun(data.files, "archivo", "archivos"),
-                                count_noun(data.folders, "carpeta", "carpetas")
-                            ));
-                            ui.end_row();
-                        }
+                ui.add_space(10.0);
 
-                        ui.label(RichText::new("Creado").strong());
-                        ui.label(format_full_datetime(data.created));
-                        ui.end_row();
-
-                        ui.label(RichText::new("Modificado").strong());
-                        ui.label(format_full_datetime(data.modified));
-                        ui.end_row();
-
-                        ui.label(RichText::new("Accedido").strong());
-                        ui.label(format_full_datetime(data.accessed));
-                        ui.end_row();
-
-                        ui.label(RichText::new("Solo lectura").strong());
-                        ui.label(yes_no(data.readonly));
-                        ui.end_row();
-
-                        ui.label(RichText::new("Oculto").strong());
-                        ui.label(yes_no(data.hidden));
-                        ui.end_row();
-
-                        ui.label(RichText::new("Sistema").strong());
-                        ui.label(yes_no(data.system));
-                        ui.end_row();
-                    });
+                // Tarjeta 2: Fechas y atributos.
+                card_frame(dark_mode).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    property_card_row(ui, "Creado", &format_full_datetime(data.created), true);
+                    property_card_row(
+                        ui,
+                        "Modificado",
+                        &format_full_datetime(data.modified),
+                        true,
+                    );
+                    property_card_row(ui, "Accedido", &format_full_datetime(data.accessed), true);
+                    property_card_row(ui, "Solo lectura", yes_no(data.readonly), true);
+                    property_card_row(ui, "Oculto", yes_no(data.hidden), true);
+                    property_card_row(ui, "Sistema", yes_no(data.system), false);
+                });
             }
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let copy_button = ui.button("Copiar ruta");
                 modal_focus.set_first(&copy_button);
@@ -1580,8 +1883,7 @@ impl YexApp {
                 ui.add(
                     egui::Label::new(
                         RichText::new(state.path.display().to_string())
-                            .monospace()
-                            .size(10.5)
+                            .size(11.5)
                             .weak(),
                     )
                     .truncate(),
@@ -1681,8 +1983,7 @@ impl YexApp {
             ui.add(
                 egui::Label::new(
                     RichText::new(state.target.display().to_string())
-                        .monospace()
-                        .size(10.5)
+                        .size(11.5)
                         .weak(),
                 )
                 .truncate(),

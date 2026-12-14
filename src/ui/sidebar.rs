@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::network;
 use crate::state::tab::ContextAction;
 use crate::ui::icons::{LinkIcon, paint_link_icon};
-use crate::ui::theme::surface_base;
+use crate::ui::theme::{secondary_text_color, surface_base};
 use crate::ui::views::{FolderMenuOptions, folder_context_menu, pinned_key};
 use crate::util::{format_size, same_path, user_home};
 
@@ -131,16 +131,17 @@ fn sidebar_drive_row(
     selected: bool,
     remote: bool,
 ) -> egui::Response {
-    let height = if usage.is_some() { 42.0 } else { 26.0 };
+    let height = if usage.is_some() { 46.0 } else { 26.0 };
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
 
     if ui.is_rect_visible(rect) {
+        let dark_mode = ui.visuals().dark_mode;
         let selected_fill = ui.visuals().selection.bg_fill;
         let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
         let normal_text = ui.visuals().text_color();
         let selected_text = ui.visuals().selection.stroke.color;
-        let weak_text = ui.visuals().weak_text_color();
+        let sub_text = secondary_text_color(dark_mode);
 
         if selected {
             ui.painter()
@@ -172,7 +173,7 @@ fn sidebar_drive_row(
             icon_color,
         );
         painter.text(
-            egui::Pos2::new(rect.left() + 34.0, rect.top() + 12.0),
+            egui::Pos2::new(rect.left() + 34.0, rect.top() + 13.0),
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(13.0),
@@ -181,32 +182,32 @@ fn sidebar_drive_row(
 
         if let Some(usage) = usage {
             painter.text(
-                egui::Pos2::new(rect.left() + 34.0, rect.top() + 28.0),
+                egui::Pos2::new(rect.left() + 34.0, rect.top() + 29.0),
                 Align2::LEFT_CENTER,
                 usage,
-                FontId::proportional(9.5),
-                if selected { color } else { weak_text },
+                FontId::proportional(11.5),
+                if selected { color } else { sub_text },
             );
 
             if let Some(fraction) = used_fraction {
                 let track = egui::Rect::from_min_size(
-                    egui::Pos2::new(rect.left() + 34.0, rect.bottom() - 6.0),
-                    Vec2::new((rect.width() - 44.0).max(20.0), 2.5),
+                    egui::Pos2::new(rect.left() + 34.0, rect.bottom() - 5.0),
+                    Vec2::new((rect.width() - 44.0).max(20.0), 3.0),
                 );
                 painter.rect_filled(
                     track,
                     egui::CornerRadius::same(2),
-                    ui.visuals().widgets.inactive.bg_fill,
+                    if dark_mode {
+                        egui::Color32::from_rgb(46, 52, 63)
+                    } else {
+                        egui::Color32::from_rgb(212, 219, 230)
+                    },
                 );
                 let used = track.width() * fraction.clamp(0.0, 1.0);
                 painter.rect_filled(
                     egui::Rect::from_min_size(track.min, Vec2::new(used, track.height())),
                     egui::CornerRadius::same(2),
-                    if selected {
-                        selected_fill
-                    } else {
-                        ui.visuals().hyperlink_color
-                    },
+                    ui.visuals().hyperlink_color,
                 );
             }
         }
@@ -296,7 +297,7 @@ impl YexApp {
                             ui.add_space(6.0);
                             ui.separator();
                             ui.add_space(4.0);
-                            ui.label(RichText::new("FIJADOS").size(10.0).weak());
+                            ui.label(RichText::new("FIJADOS").size(11.5).weak());
                             ui.add_space(3.0);
                             for link in &self.favorites {
                                 let response = sidebar_row(
@@ -426,7 +427,7 @@ impl YexApp {
                         ui.add_space(4.0);
 
                         if network_links.is_empty() {
-                            ui.label(RichText::new("Sin conexiones guardadas.").weak().size(10.5));
+                            ui.label(RichText::new("Sin conexiones guardadas.").weak().size(11.5));
                         } else {
                             for path in &network_links {
                                 let label = network::network_link_label(path);

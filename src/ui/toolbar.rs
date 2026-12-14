@@ -14,9 +14,12 @@ use crate::ui::icons::{
     PanelIcon, ToolbarIcon, icon_button, paint_breadcrumb_separator, paint_panel_icon,
     settings_button,
 };
-use crate::ui::theme::{border_color, surface_base, surface_main, surface_raised, text_edit_bg};
+use crate::ui::theme::{border_color, surface_base, surface_raised, text_edit_bg};
 
-const FILTER_WIDTH: f32 = 230.0;
+const FILTER_WIDTH: f32 = 240.0;
+const TAB_HEIGHT: f32 = 28.0;
+const TOOLBAR_CONTROL_HEIGHT: f32 = 28.0;
+const INPUT_CORNER_RADIUS: u8 = 6;
 
 #[derive(Debug)]
 pub(crate) enum ToolbarAction {
@@ -48,320 +51,434 @@ impl YexApp {
         let mut drag_stopped_tab: Option<usize> = None;
         let mut view_mode = self.config.view_mode;
         let dark_mode = self.dark_mode;
+        let base = surface_base(dark_mode);
         let raised = surface_raised(dark_mode);
         let border = border_color(dark_mode);
         let preview_visible = self.preview.visible;
 
         egui::Panel::top("yex_top")
-            .frame(
-                egui::Frame::NONE
-                    .fill(raised)
-                    .stroke(Stroke::new(1.0, border))
-                    .inner_margin(Margin::symmetric(8, 5)),
-            )
+            .frame(egui::Frame::NONE.fill(base).inner_margin(Margin::ZERO))
             .show(ui, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("yex_tabs")
-                    .max_height(34.0)
-                    .auto_shrink([false, true])
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                // --- Fila superior: barra de pestañas conectada ---
+                let mut active_tab_rect: Option<egui::Rect> = None;
+                let tab_strip_response = egui::Frame::NONE
+                    .fill(base)
+                    .inner_margin(Margin {
+                        left: 8,
+                        right: 8,
+                        top: 6,
+                        bottom: 0,
+                    })
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (index, tab) in self.tabs.iter().enumerate() {
-                                let is_active = index == self.active_tab;
-                                let is_secondary = self.split_view && index == self.secondary_tab;
-                                let title = tab.title();
-                                let tooltip = if is_active {
-                                    format!("{} · panel activo", tab.current_dir.display())
-                                } else if is_secondary {
-                                    format!("{} · panel secundario", tab.current_dir.display())
+                        egui::ScrollArea::horizontal()
+                            .id_salt("yex_tabs")
+                            .max_height(TAB_HEIGHT)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(ui.available_width(), TAB_HEIGHT),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        for (index, tab) in self.tabs.iter().enumerate() {
+                                            let is_active = index == self.active_tab;
+                                            let is_secondary =
+                                                self.split_view && index == self.secondary_tab;
+                                            let title = tab.title();
+                                            let tooltip = if is_active {
+                                                format!("{} · panel activo", tab.current_dir.display())
+                                            } else if is_secondary {
+                                                format!(
+                                                    "{} · panel secundario",
+                                                    tab.current_dir.display()
+                                                )
+                                            } else {
+                                                tab.current_dir.display().to_string()
+                                            };
+
+                                            let (tab_rect, response, close_response) = tab_chip(
+                                                ui,
+                                                &title,
+                                                is_active,
+                                                is_secondary,
+                                                &tooltip,
+                                            );
+                                            if is_active {
+                                                active_tab_rect = Some(tab_rect);
+                                            }
+                                            let response =
+                                                response.interact(egui::Sense::click_and_drag());
+
+                                            if response.clicked() {
+                                                activate_tab = Some(index);
+                                            }
+                                            if response.middle_clicked() {
+                                                close_tab = Some(index);
+                                            }
+                                            if close_response.clicked() {
+                                                close_tab = Some(index);
+                                            }
+                                            if response.drag_started() {
+                                                drag_started_tab = Some(index);
+                                            }
+                                            if response.dragged() {
+                                                dragged_tab = Some((index, response.drag_delta().y));
+                                            }
+                                            if response.drag_stopped() {
+                                                drag_stopped_tab = Some(index);
+                                            }
+                                            response.context_menu(|ui| {
+                                                if ui.button("Duplicar pestaña").clicked() {
+                                                    tab_menu_action =
+                                                        Some((TabMenuAction::Duplicate, index));
+                                                    ui.close();
+                                                }
+                                                if ui.button("Cerrar otras pestañas").clicked() {
+                                                    tab_menu_action =
+                                                        Some((TabMenuAction::CloseOthers, index));
+                                                    ui.close();
+                                                }
+                                                if ui.button("Cerrar esta pestaña").clicked() {
+                                                    tab_menu_action =
+                                                        Some((TabMenuAction::Close, index));
+                                                    ui.close();
+                                                }
+                                            });
+                                        }
+
+                                        ui.add_space(2.0);
+                                        if new_tab_button(ui).clicked() {
+                                            create_tab = true;
+                                        }
+                                    },
+                                );
+                            });
+                    });
+
+                // --- Fila inferior: barra de navegación nivelada (28 px) ---
+                let nav_response = egui::Frame::NONE
+                    .fill(raised)
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), TOOLBAR_CONTROL_HEIGHT),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let tab = &mut self.tabs[self.active_tab];
+
+                                let can_back = tab.history_index > 0;
+                                let can_forward = tab.history_index + 1 < tab.history.len();
+                                let can_up = network::parent_path(&tab.current_dir).is_some();
+
+                                if icon_button(
+                                    ui,
+                                    ToolbarIcon::Back,
+                                    "Atrás (Alt+Izquierda)",
+                                    "Atrás",
+                                    can_back,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    toolbar_action = Some(ToolbarAction::Back);
+                                }
+                                if icon_button(
+                                    ui,
+                                    ToolbarIcon::Forward,
+                                    "Adelante (Alt+Derecha)",
+                                    "Adelante",
+                                    can_forward,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    toolbar_action = Some(ToolbarAction::Forward);
+                                }
+                                if icon_button(
+                                    ui,
+                                    ToolbarIcon::Up,
+                                    "Subir un nivel (Alt+Arriba)",
+                                    "Subir",
+                                    can_up,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    toolbar_action = Some(ToolbarAction::Up);
+                                }
+                                if icon_button(
+                                    ui,
+                                    ToolbarIcon::Reload,
+                                    "Recargar (F5)",
+                                    "Recargar",
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    toolbar_action = Some(ToolbarAction::Reload);
+                                }
+
+                                // 4 botones a la derecha (28 px c/u) + espacios + caja de filtro
+                                let right_reserved = FILTER_WIDTH + 4.0 * 28.0 + 5.0 * 6.0;
+                                let path_width = (ui.available_width() - right_reserved).max(140.0);
+
+                                if tab.path_edit_mode {
+                                    let path_response = toolbar_text_field(
+                                        ui,
+                                        path_width,
+                                        dark_mode,
+                                        border,
+                                        |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut tab.path_input)
+                                                    .id_salt(("yex_path_input", tab.id))
+                                                    .frame(egui::Frame::NONE)
+                                                    .font(TextStyle::Monospace)
+                                                    .hint_text("Ruta")
+                                                    .desired_width(f32::INFINITY),
+                                            )
+                                        },
+                                    );
+                                    if tab.focus_path_input {
+                                        path_response.request_focus();
+                                        tab.focus_path_input = false;
+                                        if tab.path_select_all {
+                                            select_all_text(ui, &path_response, &tab.path_input);
+                                            tab.path_select_all = false;
+                                        }
+                                    }
+
+                                    let enter_pressed =
+                                        ui.input(|input| input.key_pressed(Key::Enter));
+                                    let escape_pressed =
+                                        ui.input(|input| input.key_pressed(Key::Escape));
+                                    let submitted = enter_pressed
+                                        && (path_response.has_focus()
+                                            || path_response.lost_focus());
+                                    if submitted {
+                                        if let Some(path) =
+                                            resolve_input_path(&tab.path_input, &tab.current_dir)
+                                        {
+                                            toolbar_action = Some(ToolbarAction::Navigate(path));
+                                        }
+                                        tab.path_edit_mode = false;
+                                        tab.path_input = tab.current_dir.display().to_string();
+                                    } else if escape_pressed && path_response.has_focus() {
+                                        tab.path_edit_mode = false;
+                                        tab.path_input = tab.current_dir.display().to_string();
+                                        path_response.surrender_focus();
+                                    } else if path_response.lost_focus() {
+                                        tab.path_edit_mode = false;
+                                        tab.path_input = tab.current_dir.display().to_string();
+                                    }
                                 } else {
-                                    tab.current_dir.display().to_string()
-                                };
+                                    let (rect, background_response) = ui.allocate_exact_size(
+                                        Vec2::new(path_width, TOOLBAR_CONTROL_HEIGHT),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        egui::CornerRadius::same(INPUT_CORNER_RADIUS),
+                                        text_edit_bg(dark_mode),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        egui::CornerRadius::same(INPUT_CORNER_RADIUS),
+                                        Stroke::new(1.0, border),
+                                        egui::StrokeKind::Inside,
+                                    );
 
-                                let (response, close_response) =
-                                    tab_chip(ui, &title, is_active, is_secondary, &tooltip);
-                                let response = response.interact(egui::Sense::click_and_drag());
+                                    let mut child = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(rect.shrink2(Vec2::new(6.0, 3.0)))
+                                            .layout(Layout::left_to_right(Align::Center)),
+                                    );
+                                    child.set_clip_rect(rect.shrink(1.0));
+                                    child.spacing_mut().item_spacing.x = 1.0;
+                                    let mut segment_clicked = false;
+                                    for (index, (label, path)) in
+                                        breadcrumb_segments(&tab.current_dir).iter().enumerate()
+                                    {
+                                        if index > 0 {
+                                            let (separator_rect, _) = child.allocate_exact_size(
+                                                Vec2::new(10.0, 22.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_breadcrumb_separator(
+                                                child.painter(),
+                                                separator_rect.shrink(1.0),
+                                                child.visuals().weak_text_color(),
+                                            );
+                                        }
+                                        let response = breadcrumb_pill(&mut child, label);
+                                        if response.clicked() {
+                                            segment_clicked = true;
+                                            toolbar_action =
+                                                Some(ToolbarAction::Navigate(path.clone()));
+                                        }
+                                        response.on_hover_text(path.display().to_string());
+                                    }
 
-                                if response.clicked() {
-                                    activate_tab = Some(index);
-                                }
-                                if response.middle_clicked() {
-                                    close_tab = Some(index);
-                                }
-                                if close_response.clicked() {
-                                    close_tab = Some(index);
-                                }
-                                if response.drag_started() {
-                                    drag_started_tab = Some(index);
-                                }
-                                if response.dragged() {
-                                    dragged_tab = Some((index, response.drag_delta().y));
-                                }
-                                if response.drag_stopped() {
-                                    drag_stopped_tab = Some(index);
-                                }
-                                response.context_menu(|ui| {
-                                    if ui.button("Duplicar pestaña").clicked() {
-                                        tab_menu_action = Some((TabMenuAction::Duplicate, index));
-                                        ui.close();
+                                    if background_response.clicked() && !segment_clicked {
+                                        tab.path_edit_mode = true;
+                                        tab.path_input = tab.current_dir.display().to_string();
+                                        tab.path_select_all = true;
+                                        tab.focus_path_input = true;
                                     }
-                                    if ui.button("Cerrar otras pestañas").clicked() {
-                                        tab_menu_action = Some((TabMenuAction::CloseOthers, index));
-                                        ui.close();
+                                    background_response.on_hover_cursor(CursorIcon::Text);
+                                }
+
+                                let search_active = tab.search.active;
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if settings_button(ui).on_hover_text("Ajustes").clicked() {
+                                        toolbar_action = Some(ToolbarAction::OpenSettings);
                                     }
-                                    if ui.button("Cerrar esta pestaña").clicked() {
-                                        tab_menu_action = Some((TabMenuAction::Close, index));
-                                        ui.close();
+
+                                    let view_response = icon_button(
+                                        ui,
+                                        ToolbarIcon::ViewMode,
+                                        &format!("Modo de vista: {}", view_mode.label()),
+                                        "Modo de vista",
+                                        true,
+                                        false,
+                                    );
+                                    egui::Popup::menu(&view_response).show(|ui| {
+                                        for mode in ViewMode::ALL {
+                                            if ui
+                                                .selectable_label(view_mode == mode, mode.label())
+                                                .clicked()
+                                            {
+                                                view_mode = mode;
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+
+                                    if icon_button(
+                                        ui,
+                                        ToolbarIcon::Preview,
+                                        "Mostrar u ocultar la vista previa (Alt+P)",
+                                        "Vista previa",
+                                        true,
+                                        preview_visible,
+                                    )
+                                    .clicked()
+                                    {
+                                        toolbar_action = Some(ToolbarAction::TogglePreview);
+                                    }
+
+                                    if icon_button(
+                                        ui,
+                                        ToolbarIcon::Recursive,
+                                        "Buscar también en todas las subcarpetas (Ctrl+Shift+F)",
+                                        "Recursivo",
+                                        true,
+                                        search_active,
+                                    )
+                                    .clicked()
+                                    {
+                                        toolbar_action = Some(ToolbarAction::ToggleSearch);
+                                    }
+
+                                    let filter_response = toolbar_text_field(
+                                        ui,
+                                        FILTER_WIDTH,
+                                        dark_mode,
+                                        border,
+                                        |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut tab.filter)
+                                                    .id_salt(("yex_filter", tab.id))
+                                                    .frame(egui::Frame::NONE)
+                                                    .font(egui::FontId::proportional(13.0))
+                                                    .hint_text(if search_active {
+                                                        "Buscar (* y ?) en subcarpetas…"
+                                                    } else {
+                                                        "Filtrar (* y ?) en esta carpeta…"
+                                                    })
+                                                    .desired_width(f32::INFINITY),
+                                            )
+                                        },
+                                    );
+                                    if tab.filter_focus_input {
+                                        filter_response.request_focus();
+                                        tab.filter_focus_input = false;
+                                        if tab.filter_select_all {
+                                            select_all_text(ui, &filter_response, &tab.filter);
+                                            tab.filter_select_all = false;
+                                        }
+                                    }
+                                    if filter_response.changed() {
+                                        tab.apply_filter();
+                                    }
+                                    let escape_pressed =
+                                        ui.input(|input| input.key_pressed(Key::Escape));
+                                    if filter_response.has_focus() && escape_pressed {
+                                        filter_response.surrender_focus();
                                     }
                                 });
-
-                                if index + 1 < self.tabs.len() {
-                                    ui.add_space(2.0);
-                                }
-                            }
-
-                            let new_response = ui
-                                .add(
-                                    egui::Button::new("+")
-                                        .frame(false)
-                                        .min_size(Vec2::new(24.0, 24.0)),
-                                )
-                                .on_hover_text("Nueva pestaña (Ctrl+T)");
-                            if new_response.clicked() {
-                                create_tab = true;
-                            }
-                        });
+                            },
+                        );
                     });
 
-                ui.add_space(2.0);
-
-                ui.horizontal(|ui| {
-                    let tab = &mut self.tabs[self.active_tab];
-
-                    let can_back = tab.history_index > 0;
-                    let can_forward = tab.history_index + 1 < tab.history.len();
-                    let can_up = network::parent_path(&tab.current_dir).is_some();
-
-                    if icon_button(
-                        ui,
-                        ToolbarIcon::Back,
-                        "Atrás (Alt+Izquierda)",
-                        "Atrás",
-                        can_back,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        toolbar_action = Some(ToolbarAction::Back);
+                // Dibuja el separador de 1 px entre la barra de pestañas y la barra de navegación,
+                // interrumpido bajo la pestaña activa para fusionarla con la barra inferior.
+                let painter = ui.painter();
+                let strip_rect = tab_strip_response.response.rect;
+                let seam_y = strip_rect.bottom() - 0.5;
+                let seam_stroke = Stroke::new(1.0, border);
+                if let Some(active_rect) = active_tab_rect {
+                    if active_rect.left() > strip_rect.left() {
+                        painter.line_segment(
+                            [
+                                egui::pos2(strip_rect.left(), seam_y),
+                                egui::pos2(active_rect.left() + 0.5, seam_y),
+                            ],
+                            seam_stroke,
+                        );
                     }
-                    if icon_button(
-                        ui,
-                        ToolbarIcon::Forward,
-                        "Adelante (Alt+Derecha)",
-                        "Adelante",
-                        can_forward,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        toolbar_action = Some(ToolbarAction::Forward);
+                    if active_rect.right() < strip_rect.right() {
+                        painter.line_segment(
+                            [
+                                egui::pos2(active_rect.right() - 0.5, seam_y),
+                                egui::pos2(strip_rect.right(), seam_y),
+                            ],
+                            seam_stroke,
+                        );
                     }
-                    if icon_button(
-                        ui,
-                        ToolbarIcon::Up,
-                        "Subir un nivel (Alt+Arriba)",
-                        "Subir",
-                        can_up,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        toolbar_action = Some(ToolbarAction::Up);
-                    }
-                    if icon_button(
-                        ui,
-                        ToolbarIcon::Reload,
-                        "Recargar (F5)",
-                        "Recargar",
-                        true,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        toolbar_action = Some(ToolbarAction::Reload);
-                    }
+                    // Sella cualquier costura entre la base de la pestaña activa y la barra de navegación.
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(active_rect.left() + 1.0, strip_rect.bottom() - 1.5),
+                            egui::pos2(active_rect.right() - 1.0, strip_rect.bottom() + 1.5),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        raised,
+                    );
+                } else {
+                    painter.line_segment(
+                        [
+                            egui::pos2(strip_rect.left(), seam_y),
+                            egui::pos2(strip_rect.right(), seam_y),
+                        ],
+                        seam_stroke,
+                    );
+                }
 
-                    let reserved = FILTER_WIDTH + 190.0;
-                    let path_width = (ui.available_width() - reserved).max(120.0);
-                    if tab.path_edit_mode {
-                        let path_response = ui.add_sized(
-                            Vec2::new(path_width, 24.0),
-                            egui::TextEdit::singleline(&mut tab.path_input)
-                                .font(TextStyle::Monospace)
-                                .hint_text("Ruta")
-                                .background_color(text_edit_bg(dark_mode)),
-                        );
-                        if tab.focus_path_input {
-                            path_response.request_focus();
-                            tab.focus_path_input = false;
-                            if tab.path_select_all {
-                                select_all_text(ui, &path_response, &tab.path_input);
-                                tab.path_select_all = false;
-                            }
-                        }
-
-                        let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
-                        let escape_pressed = ui.input(|input| input.key_pressed(Key::Escape));
-                        let submitted = enter_pressed
-                            && (path_response.has_focus() || path_response.lost_focus());
-                        if submitted {
-                            if let Some(path) =
-                                resolve_input_path(&tab.path_input, &tab.current_dir)
-                            {
-                                toolbar_action = Some(ToolbarAction::Navigate(path));
-                            }
-                            tab.path_edit_mode = false;
-                            tab.path_input = tab.current_dir.display().to_string();
-                        } else if escape_pressed && path_response.has_focus() {
-                            tab.path_edit_mode = false;
-                            tab.path_input = tab.current_dir.display().to_string();
-                            path_response.surrender_focus();
-                        } else if path_response.lost_focus() {
-                            tab.path_edit_mode = false;
-                            tab.path_input = tab.current_dir.display().to_string();
-                        }
-                    } else {
-                        let (rect, background_response) =
-                            ui.allocate_exact_size(Vec2::new(path_width, 24.0), Sense::click());
-                        ui.painter().rect_filled(
-                            rect,
-                            egui::CornerRadius::same(7),
-                            text_edit_bg(dark_mode),
-                        );
-                        ui.painter().rect_stroke(
-                            rect,
-                            egui::CornerRadius::same(7),
-                            Stroke::new(1.0, border),
-                            egui::StrokeKind::Inside,
-                        );
-
-                        let mut child = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(rect.shrink2(Vec2::new(5.0, 2.0)))
-                                .layout(Layout::left_to_right(Align::Center)),
-                        );
-                        child.set_clip_rect(rect);
-                        child.spacing_mut().item_spacing.x = 1.0;
-                        let mut segment_clicked = false;
-                        for (index, (label, path)) in
-                            breadcrumb_segments(&tab.current_dir).iter().enumerate()
-                        {
-                            if index > 0 {
-                                let (separator_rect, _) = child
-                                    .allocate_exact_size(Vec2::new(10.0, 20.0), Sense::hover());
-                                paint_breadcrumb_separator(
-                                    child.painter(),
-                                    separator_rect.shrink(1.0),
-                                    child.visuals().weak_text_color(),
-                                );
-                            }
-                            let response = breadcrumb_pill(&mut child, label);
-                            if response.clicked() {
-                                segment_clicked = true;
-                                toolbar_action = Some(ToolbarAction::Navigate(path.clone()));
-                            }
-                            response.on_hover_text(path.display().to_string());
-                        }
-
-                        if background_response.clicked() && !segment_clicked {
-                            tab.path_edit_mode = true;
-                            tab.path_input = tab.current_dir.display().to_string();
-                            tab.path_select_all = true;
-                            tab.focus_path_input = true;
-                        }
-                        background_response.on_hover_cursor(CursorIcon::Text);
-                    }
-
-                    let search_active = tab.search.active;
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if settings_button(ui).on_hover_text("Ajustes").clicked() {
-                            toolbar_action = Some(ToolbarAction::OpenSettings);
-                        }
-
-                        let view_response = icon_button(
-                            ui,
-                            ToolbarIcon::ViewMode,
-                            &format!("Modo de vista: {}", view_mode.label()),
-                            "Modo de vista",
-                            true,
-                            false,
-                        );
-                        egui::Popup::menu(&view_response).show(|ui| {
-                            for mode in ViewMode::ALL {
-                                if ui
-                                    .selectable_label(view_mode == mode, mode.label())
-                                    .clicked()
-                                {
-                                    view_mode = mode;
-                                    ui.close();
-                                }
-                            }
-                        });
-
-                        if icon_button(
-                            ui,
-                            ToolbarIcon::Preview,
-                            "Mostrar u ocultar la vista previa (Alt+P)",
-                            "Vista previa",
-                            true,
-                            preview_visible,
-                        )
-                        .clicked()
-                        {
-                            toolbar_action = Some(ToolbarAction::TogglePreview);
-                        }
-
-                        if icon_button(
-                            ui,
-                            ToolbarIcon::Recursive,
-                            "Buscar también en todas las subcarpetas (Ctrl+Shift+F)",
-                            "Recursivo",
-                            true,
-                            search_active,
-                        )
-                        .clicked()
-                        {
-                            toolbar_action = Some(ToolbarAction::ToggleSearch);
-                        }
-
-                        let filter_response = ui.add_sized(
-                            Vec2::new(FILTER_WIDTH, 24.0),
-                            egui::TextEdit::singleline(&mut tab.filter)
-                                .id_salt(("yex_filter", tab.id))
-                                .hint_text(if search_active {
-                                    "Buscar (* y ?) en subcarpetas…"
-                                } else {
-                                    "Filtrar (* y ?) en esta carpeta…"
-                                })
-                                .background_color(text_edit_bg(dark_mode)),
-                        );
-                        if tab.filter_focus_input {
-                            filter_response.request_focus();
-                            tab.filter_focus_input = false;
-                            if tab.filter_select_all {
-                                select_all_text(ui, &filter_response, &tab.filter);
-                                tab.filter_select_all = false;
-                            }
-                        }
-                        if filter_response.changed() {
-                            tab.apply_filter();
-                        }
-                        let escape_pressed = ui.input(|input| input.key_pressed(Key::Escape));
-                        if filter_response.has_focus() && escape_pressed {
-                            filter_response.surrender_focus();
-                        }
-                    });
-                });
+                // Borde inferior limpio de 1 px bajo la barra de navegación.
+                let nav_rect = nav_response.response.rect;
+                painter.line_segment(
+                    [
+                        egui::pos2(nav_rect.left(), nav_rect.bottom() - 0.5),
+                        egui::pos2(nav_rect.right(), nav_rect.bottom() - 0.5),
+                    ],
+                    Stroke::new(1.0, border),
+                );
             });
 
         if let Some(index) = close_tab {
@@ -423,13 +540,95 @@ impl YexApp {
     }
 }
 
+fn toolbar_text_field(
+    ui: &mut egui::Ui,
+    width: f32,
+    dark_mode: bool,
+    border: Color32,
+    add_edit: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, TOOLBAR_CONTROL_HEIGHT), Sense::hover());
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let stroke_idx = ui.painter().add(egui::Shape::Noop);
+
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(Vec2::new(8.0, 3.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let response = add_edit(&mut child);
+
+    let stroke_color = if response.has_focus() {
+        ui.visuals().hyperlink_color
+    } else {
+        border
+    };
+    ui.painter().set(
+        bg_idx,
+        egui::epaint::RectShape::filled(
+            rect,
+            egui::CornerRadius::same(INPUT_CORNER_RADIUS),
+            text_edit_bg(dark_mode),
+        ),
+    );
+    ui.painter().set(
+        stroke_idx,
+        egui::epaint::RectShape::stroke(
+            rect,
+            egui::CornerRadius::same(INPUT_CORNER_RADIUS),
+            Stroke::new(1.0, stroke_color),
+            egui::StrokeKind::Inside,
+        ),
+    );
+
+    response
+}
+
+fn new_tab_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(TAB_HEIGHT, TAB_HEIGHT), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(
+            rect.shrink(2.0),
+            egui::CornerRadius::same(5),
+            ui.visuals().widgets.hovered.weak_bg_fill,
+        );
+    }
+    let color = if hovered {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let center = rect.center();
+    let half = 4.5;
+    let stroke = Stroke::new(1.5, color);
+    painter.line_segment(
+        [
+            egui::pos2(center.x - half, center.y),
+            egui::pos2(center.x + half, center.y),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x, center.y - half),
+            egui::pos2(center.x, center.y + half),
+        ],
+        stroke,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Nueva pestaña"));
+    response.on_hover_text("Nueva pestaña (Ctrl+T)")
+}
+
 fn breadcrumb_pill(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let font = egui::FontId::proportional(12.5);
+    let font = egui::FontId::proportional(13.0);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
     let (rect, response) = ui.allocate_exact_size(
-        Vec2::new((galley.size().x + 14.0).max(20.0), 20.0),
+        Vec2::new((galley.size().x + 14.0).max(20.0), 22.0),
         Sense::click(),
     );
     let painter = ui.painter();
@@ -490,74 +689,85 @@ fn tab_chip(
     active: bool,
     secondary: bool,
     tooltip: &str,
-) -> (egui::Response, egui::Response) {
+) -> (egui::Rect, egui::Response, egui::Response) {
     let dark_mode = ui.visuals().dark_mode;
     let strong_text = ui.visuals().strong_text_color();
     let weak_text = ui.visuals().weak_text_color();
+    let raised = surface_raised(dark_mode);
+    let border = border_color(dark_mode);
     let (fill, stroke_color, text_color) = if active {
-        (
-            surface_main(dark_mode),
-            border_color(dark_mode),
-            strong_text,
-        )
+        (raised, border, strong_text)
     } else if secondary {
         (
-            surface_base(dark_mode),
+            Color32::TRANSPARENT,
             ui.visuals().hyperlink_color,
             ui.visuals().text_color(),
         )
     } else {
-        (surface_base(dark_mode), Color32::TRANSPARENT, weak_text)
+        (Color32::TRANSPARENT, Color32::TRANSPARENT, weak_text)
+    };
+
+    let corner_radius = egui::CornerRadius {
+        nw: 6,
+        ne: 6,
+        sw: 0,
+        se: 0,
     };
 
     let frame = egui::Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0, stroke_color))
-        .corner_radius(egui::CornerRadius {
-            nw: 8,
-            ne: 8,
-            sw: 3,
-            se: 3,
-        })
+        .corner_radius(corner_radius)
         .inner_margin(Margin {
-            left: 10,
-            right: 4,
-            top: 4,
-            bottom: 4,
+            left: 12,
+            right: 6,
+            top: 0,
+            bottom: 0,
         });
 
     let frame_response = frame.show(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        ui.horizontal(|ui| {
-            let mut text = RichText::new(title).size(13.0).color(text_color);
-            if active {
-                text = text.strong();
-            }
-            let title_response = ui.add(
-                egui::Button::new(text)
-                    .frame(false)
-                    .min_size(Vec2::new(0.0, 22.0)),
-            );
-            let close_response = tab_close_button(ui, text_color);
-            (title_response, close_response)
-        })
+        ui.allocate_ui_with_layout(
+            Vec2::new(0.0, TAB_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let mut text = RichText::new(title).size(13.0).color(text_color);
+                if active {
+                    text = text.strong();
+                }
+                let title_response = ui.add(
+                    egui::Button::new(text)
+                        .frame(false)
+                        .min_size(Vec2::new(0.0, TAB_HEIGHT - 2.0)),
+                );
+                let close_response = tab_close_button(ui, text_color);
+                (title_response, close_response)
+            },
+        )
         .inner
     });
 
+    let rect = frame_response.response.rect;
     if active {
-        let rect = frame_response.response.rect;
+        // Elimina el borde inferior de la pestaña activa para fusionarla con la barra de navegación.
         ui.painter().rect_filled(
             egui::Rect::from_min_max(
-                egui::pos2(rect.left() + 9.0, rect.top()),
-                egui::pos2(rect.right() - 9.0, rect.top() + 2.0),
+                egui::pos2(rect.left() + 1.0, rect.bottom() - 2.0),
+                egui::pos2(rect.right() - 1.0, rect.bottom() + 0.5),
             ),
-            egui::CornerRadius::same(1),
-            ui.visuals().hyperlink_color,
+            egui::CornerRadius::ZERO,
+            raised,
+        );
+    } else if frame_response.response.hovered() || frame_response.inner.0.hovered() {
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(0.0, 2.0)),
+            egui::CornerRadius::same(6),
+            ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.55),
         );
     }
 
     let inner = frame_response.inner;
-    (inner.0.on_hover_text(tooltip), inner.1)
+    (rect, inner.0.on_hover_text(tooltip), inner.1)
 }
 
 fn breadcrumb_segments(path: &Path) -> Vec<(String, PathBuf)> {
