@@ -994,97 +994,110 @@ impl YexApp {
                                             ui.add_space(10.0);
                                             card_frame(dark_mode).show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
-                                                Self::settings_row(
-                                                    ui,
-                                                    "Comprobar actualizaciones al iniciar",
-                                                    "Consulta GitHub Releases una vez por sesión.",
-                                                    true,
-                                                    |ui| {
-                                                        Self::toggle_switch(
-                                                            ui,
-                                                            &mut auto_check_updates,
-                                                        );
-                                                    },
-                                                );
-
-                                                let busy = matches!(
-                                                    self.update_status,
-                                                    UpdateStatus::Checking
-                                                        | UpdateStatus::Downloading
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    if ui
-                                                        .add_enabled(
-                                                            !busy,
-                                                            egui::Button::new(if busy {
-                                                                "Comprobando…"
-                                                            } else {
-                                                                "Buscar actualizaciones ahora"
-                                                            }),
+                                                if updater::is_packaged_msix() {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                "Actualizaciones gestionadas automáticamente por Microsoft Store",
+                                                            )
+                                                            .size(13.0)
+                                                            .weak(),
                                                         )
-                                                        .clicked()
-                                                    {
-                                                        check_updates_now = true;
-                                                    }
-                                                    if let Some(info) = &self.update_info
-                                                        && ui
-                                                            .button(format!(
-                                                                "Actualizar a v{}",
-                                                                info.version
-                                                            ))
-                                                            .clicked()
-                                                    {
-                                                        open_update_dialog = true;
-                                                    }
-                                                });
+                                                        .wrap(),
+                                                    );
+                                                } else {
+                                                    Self::settings_row(
+                                                        ui,
+                                                        "Comprobar actualizaciones al iniciar",
+                                                        "Consulta GitHub Releases una vez por sesión.",
+                                                        true,
+                                                        |ui| {
+                                                            Self::toggle_switch(
+                                                                ui,
+                                                                &mut auto_check_updates,
+                                                            );
+                                                        },
+                                                    );
 
-                                                match &self.update_status {
-                                                    UpdateStatus::Checking => {
-                                                        ui.add_space(4.0);
-                                                        ui.label(
-                                                            RichText::new(
-                                                                "Buscando actualizaciones…",
+                                                    let busy = matches!(
+                                                        self.update_status,
+                                                        UpdateStatus::Checking
+                                                            | UpdateStatus::Downloading
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        if ui
+                                                            .add_enabled(
+                                                                !busy,
+                                                                egui::Button::new(if busy {
+                                                                    "Comprobando…"
+                                                                } else {
+                                                                    "Buscar actualizaciones ahora"
+                                                                }),
                                                             )
-                                                            .size(12.0)
-                                                            .weak(),
-                                                        );
+                                                            .clicked()
+                                                        {
+                                                            check_updates_now = true;
+                                                        }
+                                                        if let Some(info) = &self.update_info
+                                                            && ui
+                                                                .button(format!(
+                                                                    "Actualizar a v{}",
+                                                                    info.version
+                                                                ))
+                                                                .clicked()
+                                                        {
+                                                            open_update_dialog = true;
+                                                        }
+                                                    });
+
+                                                    match &self.update_status {
+                                                        UpdateStatus::Checking => {
+                                                            ui.add_space(4.0);
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    "Buscando actualizaciones…",
+                                                                )
+                                                                .size(12.0)
+                                                                .weak(),
+                                                            );
+                                                        }
+                                                        UpdateStatus::UpToDate => {
+                                                            ui.add_space(4.0);
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    "Estás en la última versión.",
+                                                                )
+                                                                .size(12.0)
+                                                                .weak(),
+                                                            );
+                                                        }
+                                                        UpdateStatus::Downloading => {
+                                                            ui.add_space(4.0);
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    "Descargando actualización…",
+                                                                )
+                                                                .size(12.0)
+                                                                .weak(),
+                                                            );
+                                                        }
+                                                        UpdateStatus::Error(error) => {
+                                                            ui.add_space(4.0);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(error)
+                                                                        .size(12.0)
+                                                                        .color(
+                                                                            ui.visuals()
+                                                                                .error_fg_color,
+                                                                        ),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        }
+                                                        UpdateStatus::Idle
+                                                        | UpdateStatus::Available => {}
                                                     }
-                                                    UpdateStatus::UpToDate => {
-                                                        ui.add_space(4.0);
-                                                        ui.label(
-                                                            RichText::new(
-                                                                "Estás en la última versión.",
-                                                            )
-                                                            .size(12.0)
-                                                            .weak(),
-                                                        );
-                                                    }
-                                                    UpdateStatus::Downloading => {
-                                                        ui.add_space(4.0);
-                                                        ui.label(
-                                                            RichText::new(
-                                                                "Descargando actualización…",
-                                                            )
-                                                            .size(12.0)
-                                                            .weak(),
-                                                        );
-                                                    }
-                                                    UpdateStatus::Error(error) => {
-                                                        ui.add_space(4.0);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(error)
-                                                                    .size(12.0)
-                                                                    .color(
-                                                                        ui.visuals()
-                                                                            .error_fg_color,
-                                                                    ),
-                                                            )
-                                                            .wrap(),
-                                                        );
-                                                    }
-                                                    UpdateStatus::Idle
-                                                    | UpdateStatus::Available => {}
                                                 }
                                             });
                                         }

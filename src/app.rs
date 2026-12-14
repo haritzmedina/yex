@@ -250,7 +250,7 @@ impl YexApp {
         app.request_drives();
         app.refresh_available_integrations();
         app.start_integration_detection(false);
-        if app.config.auto_check_updates {
+        if app.config.auto_check_updates && !updater::is_packaged_msix() {
             app.start_update_check(true);
         }
         app
@@ -1038,6 +1038,9 @@ impl YexApp {
     }
 
     pub(crate) fn start_update_check(&mut self, silent: bool) {
+        if updater::is_packaged_msix() {
+            return;
+        }
         if matches!(
             self.update_status,
             UpdateStatus::Checking | UpdateStatus::Downloading
@@ -1049,6 +1052,9 @@ impl YexApp {
     }
 
     pub(crate) fn start_update_download(&mut self, url: String, expected_size: u64) {
+        if updater::is_packaged_msix() {
+            return;
+        }
         self.update_status = UpdateStatus::Downloading;
         updater::spawn_download(self.ctx.clone(), self.update_tx.clone(), url, expected_size);
     }

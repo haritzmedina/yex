@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
@@ -69,8 +70,42 @@ struct GithubAsset {
     size: u64,
 }
 
+/// Devuelve `true` si el proceso actual se ejecuta dentro de un paquete MSIX
+/// (por ejemplo, instalado desde Microsoft Store).
+pub fn is_packaged_msix() -> bool {
+    static PACKAGED: OnceLock<bool> = OnceLock::new();
+    *PACKAGED.get_or_init(detect_packaged_msix)
+}
+
+#[cfg(windows)]
+fn detect_packaged_msix() -> bool {
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentPackageFullName(
+            package_full_name_length: *mut u32,
+            package_full_name: *mut u16,
+        ) -> u32;
+    }
+
+    let mut buffer = [0u16; 256];
+    let mut len = buffer.len() as u32;
+    let status = unsafe { GetCurrentPackageFullName(&mut len, buffer.as_mut_ptr()) };
+    status == ERROR_SUCCESS || status == ERROR_INSUFFICIENT_BUFFER
+}
+
+#[cfg(not(windows))]
+fn detect_packaged_msix() -> bool {
+    false
+}
+
 /// Comprueba en segundo plano si hay una versión más nueva.
 pub fn spawn_check(ctx: eframe::egui::Context, tx: Sender<UpdateMessage>, silent: bool) {
+    if is_packaged_msix() {
+        return;
+    }
     thread::spawn(move || {
         let result = check_for_updates();
         let _ = tx.send(UpdateMessage::Checked { result, silent });
@@ -86,6 +121,9 @@ pub fn spawn_download(
     url: String,
     expected_size: u64,
 ) {
+    if is_packaged_msix() {
+        return;
+    }
     thread::spawn(move || {
         if let Err(error) = download_and_apply_update(&url, expected_size) {
             let _ = tx.send(UpdateMessage::DownloadFailed(error));
@@ -100,6 +138,9 @@ pub fn parse_release_version(tag: &str) -> Result<Version, String> {
 }
 
 fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
+    if is_packaged_msix() {
+        return Ok(None);
+    }
     let agent = agent(Duration::from_secs(20));
     let mut response = agent
         .get(LATEST_RELEASE_URL)
@@ -145,6 +186,9 @@ fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
 }
 
 fn download_and_apply_update(download_url: &str, expected_size: u64) -> Result<(), String> {
+    if is_packaged_msix() {
+        return Err("Actualizaciones gestionadas automáticamente por Microsoft Store".to_owned());
+    }
     let prefix = format!("https://github.com/{GITHUB_REPO}/releases/download/");
     if !download_url.starts_with(&prefix) {
         return Err("La URL de descarga no pertenece a las releases del repositorio.".to_owned());
@@ -230,6 +274,11 @@ mod tests {
         let current = Version::parse(CURRENT_VERSION).expect("versión local");
         assert!(Version::new(999, 0, 0) > current);
         assert!(Version::new(0, 0, 1) <= current);
+    }
+
+    #[test]
+    fn unpackaged_test_runner_is_not_msix() {
+        assert!(!is_packaged_msix());
     }
 
     #[test]
