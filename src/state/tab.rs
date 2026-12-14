@@ -12,6 +12,7 @@ use globset::GlobMatcher;
 
 use crate::config::{ColumnSettings, ViewMode};
 use crate::fs_ops::EntryInfo;
+use crate::i18n::Lang;
 use crate::integrations::{AvailableIntegrations, IntegrationAction};
 use crate::search;
 use crate::util::same_path;
@@ -81,6 +82,7 @@ pub(crate) struct TabUiOptions<'a> {
     pub(crate) columns: &'a ColumnSettings,
     pub(crate) pinned: &'a HashSet<String>,
     pub(crate) integrations: &'a AvailableIntegrations,
+    pub(crate) lang: Lang,
 }
 
 #[derive(Default)]

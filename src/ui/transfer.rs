@@ -7,9 +7,10 @@ use eframe::egui::{self, Align, Color32, Key, Layout, Margin, RichText, Sense, S
 
 use crate::app::YexApp;
 use crate::fs_ops::TransferMode;
+use crate::i18n::Lang;
 use crate::ui::icons::{PanelIcon, panel_action_button, panel_icon_button};
 use crate::ui::theme::{border_color, surface_raised, text_edit_bg};
-use crate::util::{count_elements, format_size};
+use crate::util::format_size;
 
 const PANEL_WIDTH: f32 = 520.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
@@ -36,6 +37,8 @@ impl YexApp {
 
         let ctx = self.ctx.clone();
         let dark_mode = self.dark_mode;
+        let lang = self.lang;
+        let s = lang.strings();
         let details = self.config.transfer_details;
         let active_count = self.transfer_active.len();
         let queued_count = self.transfer_queue.len();
@@ -57,11 +60,11 @@ impl YexApp {
                 transfer_frame(dark_mode).show(ui, |ui| {
                     ui.set_width(PANEL_WIDTH);
                     let title = if active_count == 0 {
-                        format!("Transferencias · {queued_count} en cola")
+                        lang.transfer_queued_title(queued_count)
                     } else if active_count == 1 {
                         self.transfer_active[0].title.clone()
                     } else {
-                        format!("Transfiriendo {active_count} elementos")
+                        lang.transfer_multi_title(active_count)
                     };
 
                     ui.horizontal(|ui| {
@@ -74,7 +77,7 @@ impl YexApp {
                                 } else {
                                     PanelIcon::ChevronDown
                                 },
-                                "Mostrar/ocultar detalles y gráfica",
+                                s.transfer_details_tooltip,
                                 dark_mode,
                             )
                             .clicked()
@@ -84,7 +87,7 @@ impl YexApp {
                             if panel_icon_button(
                                 ui,
                                 PanelIcon::Minimize,
-                                "Minimizar a la barra inferior",
+                                s.transfer_minimize_tooltip,
                                 dark_mode,
                             )
                             .clicked()
@@ -104,6 +107,7 @@ impl YexApp {
                             active_count > 1,
                             details,
                             dark_mode,
+                            lang,
                             &mut pause_toggles,
                             &mut cancel_actions,
                         );
@@ -114,23 +118,23 @@ impl YexApp {
                         ui.separator();
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(format!("EN COLA · {}", self.transfer_queue.len()))
+                            RichText::new(lang.transfer_in_queue_header(self.transfer_queue.len()))
                                 .size(11.5)
                                 .weak(),
                         );
                         for queued in &self.transfer_queue {
                             ui.horizontal(|ui| {
                                 let verb = if queued.mode == TransferMode::Copy {
-                                    "Copiar"
+                                    s.transfer_copy_verb
                                 } else {
-                                    "Mover"
+                                    s.transfer_move_verb
                                 };
                                 let name = queued
                                     .sources
                                     .first()
                                     .and_then(|path| path.file_name())
                                     .map(|name| name.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| count_elements(queued.sources.len()));
+                                    .unwrap_or_else(|| lang.count_elements(queued.sources.len()));
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(format!("{verb} {name}")).size(12.0).weak(),
@@ -141,7 +145,7 @@ impl YexApp {
                                     if panel_icon_button(
                                         ui,
                                         PanelIcon::Close,
-                                        "Quitar de la cola",
+                                        s.transfer_remove_queue_tooltip,
                                         dark_mode,
                                     )
                                     .clicked()
@@ -151,7 +155,7 @@ impl YexApp {
                                     if panel_icon_button(
                                         ui,
                                         PanelIcon::Play,
-                                        "Iniciar ahora en paralelo",
+                                        s.transfer_start_now_tooltip,
                                         dark_mode,
                                     )
                                     .clicked()
@@ -228,21 +232,24 @@ fn transfer_frame(dark_mode: bool) -> egui::Frame {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn operation_card(
     ui: &mut egui::Ui,
     operation: &crate::app::OperationState,
     show_title: bool,
     details: bool,
     dark_mode: bool,
+    lang: Lang,
     pause_toggles: &mut Vec<u64>,
     cancel_actions: &mut Vec<u64>,
 ) {
+    let s = lang.strings();
     if show_title {
         ui.horizontal(|ui| {
             ui.label(RichText::new(&operation.title).size(13.0).strong());
             if operation.pause.load(Ordering::Relaxed) {
                 ui.label(
-                    RichText::new("Pausado")
+                    RichText::new(s.transfer_paused)
                         .size(11.5)
                         .color(ui.visuals().hyperlink_color),
                 );
@@ -250,7 +257,7 @@ fn operation_card(
         });
     } else if operation.pause.load(Ordering::Relaxed) {
         ui.label(
-            RichText::new("Pausado")
+            RichText::new(s.transfer_paused)
                 .size(11.5)
                 .color(ui.visuals().hyperlink_color),
         );
@@ -262,7 +269,7 @@ fn operation_card(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| operation.current_file.display().to_string());
     if current.is_empty() {
-        ui.label(RichText::new("Calculando tamaños…").weak().size(12.5));
+        ui.label(RichText::new(s.transfer_calculating_sizes).weak().size(12.5));
     } else {
         ui.add(egui::Label::new(RichText::new(current).size(12.5).weak()).truncate())
             .on_hover_text(operation.current_file.display().to_string());
@@ -314,13 +321,13 @@ fn operation_card(
         };
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("Velocidad: {}", format_speed(speed as f32)))
+                RichText::new(lang.transfer_speed_label(&format_speed(speed as f32)))
                     .strong()
                     .size(12.0),
             );
             ui.separator();
             ui.label(
-                RichText::new(format!("Tiempo restante: {}", format_eta(remaining)))
+                RichText::new(lang.transfer_eta_label(&lang.format_eta(remaining)))
                     .weak()
                     .size(12.0),
             );
@@ -330,6 +337,7 @@ fn operation_card(
             &operation.speed_samples,
             operation.bytes_per_sec,
             dark_mode,
+            s.transfer_collecting_samples,
         );
     }
 
@@ -338,9 +346,9 @@ fn operation_card(
     let cancelling = operation.cancel.load(Ordering::Relaxed);
     ui.horizontal(|ui| {
         let (icon, text, tooltip) = if paused {
-            (PanelIcon::Play, "Reanudar", "Reanudar esta transferencia")
+            (PanelIcon::Play, s.transfer_resume, s.transfer_resume_tooltip)
         } else {
-            (PanelIcon::Pause, "Pausar", "Pausar esta transferencia")
+            (PanelIcon::Pause, s.transfer_pause, s.transfer_pause_tooltip)
         };
         if panel_action_button(ui, icon, text, tooltip, false, dark_mode).clicked() {
             pause_toggles.push(operation.id);
@@ -348,8 +356,8 @@ fn operation_card(
         if panel_action_button(
             ui,
             PanelIcon::Close,
-            "Cancelar",
-            "Cancelar esta transferencia",
+            s.cancel,
+            s.transfer_cancel_tooltip,
             true,
             dark_mode,
         )
@@ -358,7 +366,7 @@ fn operation_card(
             cancel_actions.push(operation.id);
         }
         if cancelling {
-            ui.label(RichText::new("Cancelando…").size(12.0).weak());
+            ui.label(RichText::new(s.transfer_cancelling).size(12.0).weak());
         }
     });
 }
@@ -368,6 +376,7 @@ fn paint_speed_graph(
     samples: &std::collections::VecDeque<f32>,
     current_speed: f64,
     dark_mode: bool,
+    collecting_label: &str,
 ) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 78.0), Sense::click());
@@ -433,7 +442,7 @@ fn paint_speed_graph(
         painter.text(
             graph.center(),
             egui::Align2::CENTER_CENTER,
-            "Recopilando muestras…",
+            collecting_label,
             egui::FontId::proportional(10.0),
             ui.visuals().weak_text_color(),
         );
@@ -466,23 +475,5 @@ fn format_speed(bytes_per_sec: f32) -> String {
         format!("{:.0} KB/s", bytes_per_sec / 1024.0)
     } else {
         format!("{:.0} B/s", bytes_per_sec.max(0.0))
-    }
-}
-
-fn format_eta(seconds: f64) -> String {
-    if !seconds.is_finite() || seconds <= 0.0 {
-        return "calculando…".to_owned();
-    }
-
-    let total = seconds.ceil() as u64;
-    let hours = total / 3600;
-    let minutes = (total % 3600) / 60;
-    let secs = total % 60;
-    if hours > 0 {
-        format!("{hours} h {minutes} min")
-    } else if minutes > 0 {
-        format!("{minutes} min {secs} s")
-    } else {
-        format!("{secs} s")
     }
 }

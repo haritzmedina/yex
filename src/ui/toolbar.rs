@@ -9,6 +9,7 @@ use eframe::egui::{
 
 use crate::app::{YexApp, open_new_window};
 use crate::config::ViewMode;
+use crate::i18n::Lang;
 use crate::network;
 use crate::ui::icons::{
     PanelIcon, ToolbarIcon, icon_button, paint_breadcrumb_separator, paint_panel_icon,
@@ -51,6 +52,8 @@ impl YexApp {
         let mut drag_stopped_tab: Option<usize> = None;
         let mut view_mode = self.config.view_mode;
         let dark_mode = self.dark_mode;
+        let lang = self.lang;
+        let s = lang.strings();
         let base = surface_base(dark_mode);
         let raised = surface_raised(dark_mode);
         let border = border_color(dark_mode);
@@ -88,12 +91,9 @@ impl YexApp {
                                                 self.split_view && index == self.secondary_tab;
                                             let title = tab.title();
                                             let tooltip = if is_active {
-                                                format!("{} · panel activo", tab.current_dir.display())
+                                                lang.tab_tooltip_active(&tab.current_dir)
                                             } else if is_secondary {
-                                                format!(
-                                                    "{} · panel secundario",
-                                                    tab.current_dir.display()
-                                                )
+                                                lang.tab_tooltip_secondary(&tab.current_dir)
                                             } else {
                                                 tab.current_dir.display().to_string()
                                             };
@@ -104,6 +104,7 @@ impl YexApp {
                                                 is_active,
                                                 is_secondary,
                                                 &tooltip,
+                                                lang,
                                             );
                                             if is_active {
                                                 active_tab_rect = Some(tab_rect);
@@ -130,17 +131,17 @@ impl YexApp {
                                                 drag_stopped_tab = Some(index);
                                             }
                                             response.context_menu(|ui| {
-                                                if ui.button("Duplicar pestaña").clicked() {
+                                                if ui.button(s.tab_duplicate).clicked() {
                                                     tab_menu_action =
                                                         Some((TabMenuAction::Duplicate, index));
                                                     ui.close();
                                                 }
-                                                if ui.button("Cerrar otras pestañas").clicked() {
+                                                if ui.button(s.tab_close_others).clicked() {
                                                     tab_menu_action =
                                                         Some((TabMenuAction::CloseOthers, index));
                                                     ui.close();
                                                 }
-                                                if ui.button("Cerrar esta pestaña").clicked() {
+                                                if ui.button(s.tab_close_this).clicked() {
                                                     tab_menu_action =
                                                         Some((TabMenuAction::Close, index));
                                                     ui.close();
@@ -149,7 +150,7 @@ impl YexApp {
                                         }
 
                                         ui.add_space(2.0);
-                                        if new_tab_button(ui).clicked() {
+                                        if new_tab_button(ui, lang).clicked() {
                                             create_tab = true;
                                         }
                                     },
@@ -176,8 +177,8 @@ impl YexApp {
                                 if icon_button(
                                     ui,
                                     ToolbarIcon::Back,
-                                    "Atrás (Alt+Izquierda)",
-                                    "Atrás",
+                                    s.toolbar_back_tooltip,
+                                    s.toolbar_back,
                                     can_back,
                                     false,
                                 )
@@ -188,8 +189,8 @@ impl YexApp {
                                 if icon_button(
                                     ui,
                                     ToolbarIcon::Forward,
-                                    "Adelante (Alt+Derecha)",
-                                    "Adelante",
+                                    s.toolbar_forward_tooltip,
+                                    s.toolbar_forward,
                                     can_forward,
                                     false,
                                 )
@@ -200,8 +201,8 @@ impl YexApp {
                                 if icon_button(
                                     ui,
                                     ToolbarIcon::Up,
-                                    "Subir un nivel (Alt+Arriba)",
-                                    "Subir",
+                                    s.toolbar_up_tooltip,
+                                    s.toolbar_up,
                                     can_up,
                                     false,
                                 )
@@ -212,8 +213,8 @@ impl YexApp {
                                 if icon_button(
                                     ui,
                                     ToolbarIcon::Reload,
-                                    "Recargar (F5)",
-                                    "Recargar",
+                                    s.toolbar_reload_tooltip,
+                                    s.toolbar_reload,
                                     true,
                                     false,
                                 )
@@ -238,7 +239,7 @@ impl YexApp {
                                                     .id_salt(("yex_path_input", tab.id))
                                                     .frame(egui::Frame::NONE)
                                                     .font(TextStyle::Monospace)
-                                                    .hint_text("Ruta")
+                                                    .hint_text(s.toolbar_path_hint)
                                                     .desired_width(f32::INFINITY),
                                             )
                                         },
@@ -335,22 +336,29 @@ impl YexApp {
                                 let search_active = tab.search.active;
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    if settings_button(ui).on_hover_text("Ajustes").clicked() {
+                                    if settings_button(ui, s.toolbar_settings)
+                                        .on_hover_text(s.toolbar_settings)
+                                        .clicked()
+                                    {
                                         toolbar_action = Some(ToolbarAction::OpenSettings);
                                     }
 
+                                    let view_tooltip = lang.view_mode_tooltip(view_mode);
                                     let view_response = icon_button(
                                         ui,
                                         ToolbarIcon::ViewMode,
-                                        &format!("Modo de vista: {}", view_mode.label()),
-                                        "Modo de vista",
+                                        &view_tooltip,
+                                        s.toolbar_view_mode,
                                         true,
                                         false,
                                     );
                                     egui::Popup::menu(&view_response).show(|ui| {
                                         for mode in ViewMode::ALL {
                                             if ui
-                                                .selectable_label(view_mode == mode, mode.label())
+                                                .selectable_label(
+                                                    view_mode == mode,
+                                                    lang.view_mode_label(mode),
+                                                )
                                                 .clicked()
                                             {
                                                 view_mode = mode;
@@ -362,8 +370,8 @@ impl YexApp {
                                     if icon_button(
                                         ui,
                                         ToolbarIcon::Preview,
-                                        "Mostrar u ocultar la vista previa (Alt+P)",
-                                        "Vista previa",
+                                        s.toolbar_preview_tooltip,
+                                        s.toolbar_preview,
                                         true,
                                         preview_visible,
                                     )
@@ -375,8 +383,8 @@ impl YexApp {
                                     if icon_button(
                                         ui,
                                         ToolbarIcon::Recursive,
-                                        "Buscar también en todas las subcarpetas (Ctrl+Shift+F)",
-                                        "Recursivo",
+                                        s.toolbar_recursive_tooltip,
+                                        s.toolbar_recursive,
                                         true,
                                         search_active,
                                     )
@@ -397,9 +405,9 @@ impl YexApp {
                                                     .frame(egui::Frame::NONE)
                                                     .font(egui::FontId::proportional(13.0))
                                                     .hint_text(if search_active {
-                                                        "Buscar (* y ?) en subcarpetas…"
+                                                        s.toolbar_search_hint
                                                     } else {
-                                                        "Filtrar (* y ?) en esta carpeta…"
+                                                        s.toolbar_filter_hint
                                                     })
                                                     .desired_width(f32::INFINITY),
                                             )
@@ -584,7 +592,8 @@ fn toolbar_text_field(
     response
 }
 
-fn new_tab_button(ui: &mut egui::Ui) -> egui::Response {
+fn new_tab_button(ui: &mut egui::Ui, lang: Lang) -> egui::Response {
+    let s = lang.strings();
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(TAB_HEIGHT, TAB_HEIGHT), Sense::click());
     let hovered = response.hovered();
@@ -618,8 +627,8 @@ fn new_tab_button(ui: &mut egui::Ui) -> egui::Response {
         ],
         stroke,
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Nueva pestaña"));
-    response.on_hover_text("Nueva pestaña (Ctrl+T)")
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, s.tab_new));
+    response.on_hover_text(s.tab_new_tooltip)
 }
 
 fn breadcrumb_pill(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -656,7 +665,8 @@ fn breadcrumb_pill(ui: &mut egui::Ui, label: &str) -> egui::Response {
     response
 }
 
-fn tab_close_button(ui: &mut egui::Ui, tint: Color32) -> egui::Response {
+fn tab_close_button(ui: &mut egui::Ui, tint: Color32, lang: Lang) -> egui::Response {
+    let s = lang.strings();
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
     let hovered = response.hovered();
     let painter = ui.painter();
@@ -679,8 +689,8 @@ fn tab_close_button(ui: &mut egui::Ui, tint: Color32) -> egui::Response {
         icon_rect,
         color,
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Cerrar pestaña"));
-    response.on_hover_text("Cerrar pestaña (Ctrl+W)")
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, s.tab_close));
+    response.on_hover_text(s.tab_close_tooltip)
 }
 
 fn tab_chip(
@@ -689,6 +699,7 @@ fn tab_chip(
     active: bool,
     secondary: bool,
     tooltip: &str,
+    lang: Lang,
 ) -> (egui::Rect, egui::Response, egui::Response) {
     let dark_mode = ui.visuals().dark_mode;
     let strong_text = ui.visuals().strong_text_color();
@@ -740,7 +751,7 @@ fn tab_chip(
                         .frame(false)
                         .min_size(Vec2::new(0.0, TAB_HEIGHT - 2.0)),
                 );
-                let close_response = tab_close_button(ui, text_color);
+                let close_response = tab_close_button(ui, text_color, lang);
                 (title_response, close_response)
             },
         )

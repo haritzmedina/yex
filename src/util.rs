@@ -72,12 +72,6 @@ pub fn format_bytes_thousands(bytes: u64) -> String {
     out
 }
 
-/// Formatea un tamaño exacto en bytes junto a su equivalente legible (`46.515.567 bytes (44,4 MB)`).
-pub fn format_exact_size(bytes: u64) -> String {
-    let human = format_size(bytes).replace('.', ",");
-    format!("{} bytes ({human})", format_bytes_thousands(bytes))
-}
-
 pub fn format_optional_datetime(value: Option<SystemTime>) -> String {
     value
         .map(|time| {
@@ -98,51 +92,6 @@ pub fn format_full_datetime(value: Option<SystemTime>) -> String {
 
 pub fn format_modified(modified: Option<SystemTime>) -> String {
     format_optional_datetime(modified)
-}
-
-pub fn path_kind_label(path: &Path, is_dir: bool) -> String {
-    if is_dir {
-        return "Carpeta".to_owned();
-    }
-
-    match path.extension() {
-        Some(extension) if !extension.is_empty() => {
-            format!("Archivo .{}", extension.to_string_lossy().to_uppercase())
-        }
-        _ => "Archivo".to_owned(),
-    }
-}
-
-pub fn count_elements(count: usize) -> String {
-    if count == 1 {
-        "1 elemento".to_owned()
-    } else {
-        format!("{count} elementos")
-    }
-}
-
-pub fn count_selected(count: usize) -> String {
-    if count == 1 {
-        "1 seleccionado".to_owned()
-    } else {
-        format!("{count} seleccionados")
-    }
-}
-
-pub fn count_paths(count: usize) -> String {
-    if count == 1 {
-        "1 ruta".to_owned()
-    } else {
-        format!("{count} rutas")
-    }
-}
-
-pub fn count_noun(count: usize, singular: &str, plural: &str) -> String {
-    if count == 1 {
-        format!("1 {singular}")
-    } else {
-        format!("{count} {plural}")
-    }
 }
 
 pub fn paths_as_text(paths: &[PathBuf]) -> String {
@@ -183,10 +132,6 @@ mod tests {
         assert_eq!(format_bytes_thousands(999), "999");
         assert_eq!(format_bytes_thousands(1_000), "1.000");
         assert_eq!(format_bytes_thousands(46_515_567), "46.515.567");
-        assert_eq!(
-            format_exact_size(46_515_567),
-            "46.515.567 bytes (44,4 MB)"
-        );
     }
 
     #[test]

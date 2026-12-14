@@ -236,14 +236,14 @@ pub(crate) fn paint_breadcrumb_separator(
     );
 }
 
-pub(crate) fn settings_button(ui: &mut egui::Ui) -> egui::Response {
+pub(crate) fn settings_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
     let color = if response.hovered() {
         ui.visuals().strong_text_color()
     } else {
         ui.visuals().text_color()
     };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Ajustes"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
 
     if response.hovered() {
         ui.painter().rect_filled(
@@ -549,7 +549,11 @@ pub(crate) fn settings_tab_button(
     response
 }
 
-pub(crate) fn settings_close_button(ui: &mut egui::Ui) -> egui::Response {
+pub(crate) fn settings_close_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    tooltip: &str,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
     if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(
@@ -565,8 +569,8 @@ pub(crate) fn settings_close_button(ui: &mut egui::Ui) -> egui::Response {
         icon_rect,
         ui.visuals().text_color(),
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Cerrar ajustes"));
-    response.on_hover_text("Cerrar ajustes (Esc)")
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response.on_hover_text(tooltip)
 }
 
 fn paint_settings_icon(

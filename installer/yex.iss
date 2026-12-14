@@ -3,7 +3,7 @@
 ;   iscc.exe installer\yex.iss
 
 #define MyAppName "yex"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "yex"
 #define MyAppExeName "yex.exe"
 #define MyAppId "{{6E2E0F5A-7B2C-4A91-9D3B-2F6A1C8E4B77}"
@@ -28,13 +28,36 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion=1.0.0.0
-VersionInfoProductVersion=1.0.0.0
-VersionInfoDescription=Instalador de yex
+VersionInfoVersion=1.1.0.0
+VersionInfoProductVersion=1.1.0.0
+VersionInfoDescription=yex Setup
 VersionInfoCompany=yex
 
 [Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+Name: "german"; MessagesFile: "compiler:Languages\German.isl"
+Name: "portuguese"; MessagesFile: "compiler:Languages\Portuguese.isl"
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
+
+[CustomMessages]
+english.OpenWithYex=Open with yex
+spanish.OpenWithYex=Abrir con yex
+french.OpenWithYex=Ouvrir avec yex
+german.OpenWithYex=Mit yex öffnen
+portuguese.OpenWithYex=Abrir com yex
+brazilianportuguese.OpenWithYex=Abrir com yex
+italian.OpenWithYex=Apri con yex
+
+english.AppComment=yex File Explorer
+spanish.AppComment=Explorador de archivos yex
+french.AppComment=Explorateur de fichiers yex
+german.AppComment=yex Datei-Explorer
+portuguese.AppComment=Explorador de ficheiros yex
+brazilianportuguese.AppComment=Explorador de arquivos yex
+italian.AppComment=Esplora file yex
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -43,14 +66,14 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Comment: "Explorador de archivos yex"
-Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "Explorador de archivos yex"
+Name: "{userprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Comment: "{cm:AppComment}"
+Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "{cm:AppComment}"
 
 [Registry]
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInYex"; ValueType: string; ValueName: ""; ValueData: "Abrir con yex"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInYex"; ValueType: string; ValueName: ""; ValueData: "{cm:OpenWithYex}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInYex"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInYex\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInYex"; ValueType: string; ValueName: ""; ValueData: "Abrir con yex"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInYex"; ValueType: string; ValueName: ""; ValueData: "{cm:OpenWithYex}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInYex"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInYex\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%V"""
 

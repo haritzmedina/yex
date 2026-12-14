@@ -7,6 +7,7 @@ use eframe::egui::{self, Align, Layout, RichText};
 use trash::TrashItem;
 
 use crate::app::YexApp;
+use crate::i18n::Lang;
 use crate::trash_bin::{self, TrashBinMessage, TrashEntry, TrashSize};
 use crate::util::format_size;
 
@@ -107,18 +108,15 @@ impl YexApp {
         let mut restore_items: Vec<TrashItem> = Vec::new();
         let mut purge_items: Vec<TrashItem> = Vec::new();
         let mut empty_bin = false;
+        let lang = self.lang;
+        let s = lang.strings();
 
         let modal = egui::Modal::new(egui::Id::unique("yex_trash_bin")).show(&self.ctx, |ui| {
             ui.set_width(800.0);
             ui.set_min_height(460.0);
-            ui.heading("Papelera de reciclaje");
+            ui.heading(s.trash_title);
             ui.add_space(2.0);
-            ui.label(
-                RichText::new(
-                    "Los elementos se restauran a su ubicación original. Eliminar o vaciar es permanente.",
-                )
-                .weak(),
-            );
+            ui.label(RichText::new(s.trash_subtitle).weak());
             ui.add_space(8.0);
 
             let has_selection = !state.selected.is_empty();
@@ -127,14 +125,14 @@ impl YexApp {
                 if ui
                     .add_enabled(
                         !state.busy && !state.loading,
-                        egui::Button::new("Actualizar"),
+                        egui::Button::new(s.refresh),
                     )
                     .clicked()
                 {
                     refresh = true;
                 }
                 if ui
-                    .add_enabled(can_act, egui::Button::new("Restaurar"))
+                    .add_enabled(can_act, egui::Button::new(s.trash_restore))
                     .clicked()
                 {
                     restore_items = state
@@ -145,7 +143,7 @@ impl YexApp {
                         .collect();
                 }
                 if ui
-                    .add_enabled(can_act, egui::Button::new("Eliminar permanentemente"))
+                    .add_enabled(can_act, egui::Button::new(s.trash_delete_permanent))
                     .clicked()
                 {
                     state.confirmation = Some(TrashConfirmation::DeleteSelected);
@@ -154,7 +152,7 @@ impl YexApp {
                     .with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled(
                             !state.busy && !state.loading && !state.entries.is_empty(),
-                            egui::Button::new("Vaciar papelera"),
+                            egui::Button::new(s.trash_empty),
                         )
                         .clicked()
                     })
@@ -168,7 +166,7 @@ impl YexApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Procesando…").weak());
+                    ui.label(RichText::new(s.trash_processing).weak());
                 });
             }
 
@@ -188,12 +186,12 @@ impl YexApp {
                 ui.add_space(18.0);
                 ui.vertical_centered(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Leyendo la Papelera de reciclaje…").weak());
+                    ui.label(RichText::new(s.trash_reading).weak());
                 });
             } else if state.entries.is_empty() {
                 ui.add_space(18.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("La Papelera de reciclaje está vacía.").weak());
+                    ui.label(RichText::new(s.trash_is_empty).weak());
                 });
             } else {
                 egui::ScrollArea::vertical()
@@ -207,10 +205,10 @@ impl YexApp {
                             .spacing([10.0, 6.0])
                             .show(ui, |ui| {
                                 ui.label(RichText::new("").strong());
-                                ui.label(RichText::new("Nombre").strong());
-                                ui.label(RichText::new("Ubicación original").strong());
-                                ui.label(RichText::new("Eliminado").strong());
-                                ui.label(RichText::new("Tamaño").strong());
+                                ui.label(RichText::new(s.col_name).strong());
+                                ui.label(RichText::new(s.trash_col_original_location).strong());
+                                ui.label(RichText::new(s.trash_col_deleted).strong());
+                                ui.label(RichText::new(s.col_size).strong());
                                 ui.end_row();
 
                                 for entry in &state.entries {
@@ -230,7 +228,7 @@ impl YexApp {
                                     ui.add(egui::Label::new(original_text.as_str()).truncate())
                                         .on_hover_text(original_text);
                                     ui.label(format_deleted(entry.item.time_deleted));
-                                    ui.label(format_trash_size(entry.size));
+                                    ui.label(format_trash_size(entry.size, lang));
                                     ui.end_row();
                                 }
                             });
@@ -241,7 +239,7 @@ impl YexApp {
             ui.separator();
             ui.add_space(6.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Cerrar").clicked() {
+                if ui.button(s.close).clicked() {
                     close = true;
                 }
             });
@@ -256,20 +254,14 @@ impl YexApp {
                 TrashConfirmation::DeleteSelected => {
                     let count = state.selected.len();
                     (
-                        format!(
-                            "¿Eliminar permanentemente {}? Esta acción no se puede deshacer.",
-                            count_label(count)
-                        ),
-                        "Eliminar permanentemente",
+                        lang.trash_confirm_delete_question(count),
+                        s.trash_delete_permanent,
                         count,
                     )
                 }
                 TrashConfirmation::Empty => (
-                    format!(
-                        "¿Vaciar la Papelera de reciclaje? Se eliminarán permanentemente {}.",
-                        count_label(state.entries.len())
-                    ),
-                    "Vaciar papelera",
+                    lang.trash_confirm_empty_question(state.entries.len()),
+                    s.trash_empty,
                     state.entries.len(),
                 ),
             };
@@ -277,7 +269,7 @@ impl YexApp {
             let confirm_modal =
                 egui::Modal::new(egui::Id::unique("yex_trash_confirm")).show(&self.ctx, |ui| {
                     ui.set_width(460.0);
-                    ui.heading("Confirmar eliminación");
+                    ui.heading(s.trash_confirm_title);
                     ui.add_space(6.0);
                     ui.label(question);
                     ui.add_space(10.0);
@@ -303,7 +295,7 @@ impl YexApp {
                             }
                             state.confirmation = None;
                         }
-                        if ui.button("Cancelar").clicked() {
+                        if ui.button(s.cancel).clicked() {
                             state.confirmation = None;
                         }
                     });
@@ -322,15 +314,25 @@ impl YexApp {
         }
         if !restore_items.is_empty() {
             state.busy = true;
-            trash_bin::spawn_restore(self.ctx.clone(), self.trash_bin_tx.clone(), restore_items);
+            trash_bin::spawn_restore(
+                self.ctx.clone(),
+                self.trash_bin_tx.clone(),
+                restore_items,
+                lang,
+            );
         }
         if !purge_items.is_empty() {
             state.busy = true;
-            trash_bin::spawn_purge(self.ctx.clone(), self.trash_bin_tx.clone(), purge_items);
+            trash_bin::spawn_purge(
+                self.ctx.clone(),
+                self.trash_bin_tx.clone(),
+                purge_items,
+                lang,
+            );
         }
         if empty_bin {
             state.busy = true;
-            trash_bin::spawn_empty(self.ctx.clone(), self.trash_bin_tx.clone());
+            trash_bin::spawn_empty(self.ctx.clone(), self.trash_bin_tx.clone(), lang);
         }
 
         if !close {
@@ -339,19 +341,10 @@ impl YexApp {
     }
 }
 
-fn count_label(count: usize) -> String {
-    if count == 1 {
-        "1 elemento".to_owned()
-    } else {
-        format!("{count} elementos")
-    }
-}
-
-fn format_trash_size(size: TrashSize) -> String {
+fn format_trash_size(size: TrashSize, lang: Lang) -> String {
     match size {
         TrashSize::Bytes(bytes) => format_size(bytes),
-        TrashSize::Entries(1) => "1 elemento".to_owned(),
-        TrashSize::Entries(entries) => format!("{entries} elementos"),
+        TrashSize::Entries(entries) => lang.count_elements(entries),
         TrashSize::Unknown => "—".to_owned(),
     }
 }

@@ -12,7 +12,7 @@
   <Identity
     Name="hmsoft.yex"
     Publisher="CN=BEE21EFA-9821-444E-BB39-44BBABD1C84B"
-    Version="1.0.0.0"
+    Version="1.1.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
@@ -26,7 +26,14 @@
   </Dependencies>
 
   <Resources>
+    <Resource Language="en-US" />
     <Resource Language="es-ES" />
+    <Resource Language="eu-ES" />
+    <Resource Language="fr-FR" />
+    <Resource Language="de-DE" />
+    <Resource Language="pt-PT" />
+    <Resource Language="pt-BR" />
+    <Resource Language="it-IT" />
   </Resources>
 
   <Applications>

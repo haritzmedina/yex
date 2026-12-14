@@ -10,6 +10,8 @@ use std::thread;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::LanguagePreference;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
@@ -36,15 +38,6 @@ impl ViewMode {
         Self::SmallIcons,
         Self::LargeIcons,
     ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Details => "Detalles",
-            Self::List => "Lista",
-            Self::SmallIcons => "Iconos pequeños",
-            Self::LargeIcons => "Iconos grandes",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +97,7 @@ impl Default for IntegrationsConfig {
 #[serde(default)]
 pub struct Config {
     pub theme: ThemeMode,
+    pub language: LanguagePreference,
     /// Carpetas fijadas manualmente o importadas desde Windows.
     pub favorites: Vec<PathBuf>,
     pub show_hidden: bool,
@@ -129,6 +123,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            language: LanguagePreference::System,
             favorites: Vec::new(),
             show_hidden: false,
             show_system: false,
@@ -317,6 +312,7 @@ mod tests {
     fn config_toml_roundtrip_with_windows_paths() {
         let config = Config {
             theme: ThemeMode::System,
+            language: LanguagePreference::De,
             favorites: vec![
                 PathBuf::from(r"C:\Users\demo\Descargas"),
                 PathBuf::from(r"\\servidor\equipo\recurso"),
@@ -357,6 +353,7 @@ mod tests {
         let loaded: Config = toml::from_str(&text).expect("deserializar configuración");
 
         assert_eq!(loaded.theme, config.theme);
+        assert_eq!(loaded.language, config.language);
         assert_eq!(loaded.favorites, config.favorites);
         assert!(loaded.show_hidden);
         assert!(!loaded.show_system);

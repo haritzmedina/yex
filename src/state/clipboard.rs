@@ -7,7 +7,7 @@ use eframe::egui;
 use crate::app::YexApp;
 use crate::fs_ops::{self, TransferMode};
 use crate::native_clipboard;
-use crate::util::{count_elements, count_paths, paths_as_text};
+use crate::util::paths_as_text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClipboardMode {
@@ -67,7 +67,7 @@ impl YexApp {
             return;
         }
         if self.active_operation.is_some() {
-            self.set_error("Espera a que termine la operación en curso.");
+            self.set_error(self.lang.strings().notice_op_wait);
             return;
         }
 
@@ -87,17 +87,7 @@ impl YexApp {
             cut,
         );
 
-        let text = if cut {
-            format!(
-                "{} en el portapapeles para mover. Pega con Ctrl+V.",
-                count_elements(paths.len())
-            )
-        } else {
-            format!(
-                "{} en el portapapeles. Pega con Ctrl+V.",
-                count_elements(paths.len())
-            )
-        };
+        let text = self.lang.clipboard_notice(paths.len(), cut);
         self.set_notice(text, false);
     }
 
@@ -121,12 +111,12 @@ impl YexApp {
         }
 
         let Some(clipboard) = self.file_clipboard.clone() else {
-            self.set_error("El portapapeles de archivos está vacío.");
+            self.set_error(self.lang.strings().notice_clipboard_empty);
             return;
         };
         if clipboard.paths.is_empty() {
             self.file_clipboard = None;
-            self.set_error("El portapapeles de archivos está vacío.");
+            self.set_error(self.lang.strings().notice_clipboard_empty);
             return;
         }
 
@@ -146,11 +136,7 @@ impl YexApp {
         let text = paths_as_text(&paths);
         fs_ops::spawn_copy_text(self.ctx.clone(), self.fs_tx.clone(), text);
 
-        let message = if paths.len() == 1 {
-            "Ruta copiada al portapapeles.".to_owned()
-        } else {
-            format!("{} copiadas al portapapeles.", count_paths(paths.len()))
-        };
+        let message = self.lang.paths_copied_notice(paths.len());
         self.set_notice(message, false);
     }
 }

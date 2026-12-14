@@ -6,6 +6,7 @@ use eframe::egui::{self, Align, Align2, FontId, Layout, Margin, RichText, Sense,
 
 use crate::app::YexApp;
 use crate::config::Config;
+use crate::i18n::Lang;
 use crate::network;
 use crate::state::tab::ContextAction;
 use crate::ui::icons::{LinkIcon, paint_link_icon};
@@ -224,8 +225,24 @@ fn sidebar_drive_row(
     response
 }
 
+fn quick_link_label(link: &QuickLink, lang: Lang) -> &str {
+    let s = lang.strings();
+    match link.icon {
+        LinkIcon::Home => s.sidebar_home,
+        LinkIcon::Desktop => s.sidebar_desktop,
+        LinkIcon::Downloads => s.sidebar_downloads,
+        LinkIcon::Documents => s.sidebar_documents,
+        LinkIcon::Pictures => s.sidebar_pictures,
+        LinkIcon::Music => s.sidebar_music,
+        LinkIcon::Videos => s.sidebar_videos,
+        _ => &link.label,
+    }
+}
+
 impl YexApp {
     pub(crate) fn show_sidebar(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let s = lang.strings();
         let mut navigate_to: Option<PathBuf> = None;
         let mut refresh_drives = false;
         let mut sidebar_action: Option<ContextAction> = None;
@@ -255,14 +272,15 @@ impl YexApp {
                     .id_salt("yex_sidebar_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("ACCESOS RÁPIDOS").size(11.0).weak());
+                        ui.label(RichText::new(s.sidebar_quick_access).size(11.0).weak());
                         ui.add_space(4.0);
 
                         for link in &self.quick_links {
+                            let label = quick_link_label(link, lang);
                             let response = sidebar_row(
                                 ui,
                                 link.icon,
-                                &link.label,
+                                label,
                                 same_path(&link.path, &current_dir),
                             );
                             if response.clicked() {
@@ -273,6 +291,7 @@ impl YexApp {
                                     has_clipboard,
                                     pinned: pinned_keys.contains(&pinned_key(&link.path)),
                                     integrations: &integrations,
+                                    lang,
                                     show_open: true,
                                     show_pin: true,
                                     show_refresh: false,
@@ -287,17 +306,18 @@ impl YexApp {
                         }
 
                         ui.add_space(2.0);
-                        let trash_response = sidebar_row(ui, LinkIcon::Trash, "Papelera", false);
+                        let trash_response =
+                            sidebar_row(ui, LinkIcon::Trash, s.sidebar_trash, false);
                         if trash_response.clicked() {
                             open_trash = true;
                         }
-                        trash_response.on_hover_text("Abrir la Papelera de reciclaje");
+                        trash_response.on_hover_text(s.sidebar_trash_tooltip);
 
                         if !self.favorites.is_empty() {
                             ui.add_space(6.0);
                             ui.separator();
                             ui.add_space(4.0);
-                            ui.label(RichText::new("FIJADOS").size(11.5).weak());
+                            ui.label(RichText::new(s.sidebar_pinned).size(11.5).weak());
                             ui.add_space(3.0);
                             for link in &self.favorites {
                                 let response = sidebar_row(
@@ -314,6 +334,7 @@ impl YexApp {
                                         has_clipboard,
                                         pinned: pinned_keys.contains(&pinned_key(&link.path)),
                                         integrations: &integrations,
+                                        lang,
                                         show_open: true,
                                         show_pin: true,
                                         show_refresh: false,
@@ -333,15 +354,15 @@ impl YexApp {
                         ui.add_space(8.0);
 
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("UNIDADES").size(11.0).weak());
+                            ui.label(RichText::new(s.sidebar_drives).size(11.0).weak());
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
                                     .add(
-                                        egui::Button::new(RichText::new("Actualizar").size(11.0))
+                                        egui::Button::new(RichText::new(s.refresh).size(11.0))
                                             .frame(false)
                                             .small(),
                                     )
-                                    .on_hover_text("Actualizar unidades")
+                                    .on_hover_text(s.sidebar_drives_refresh_tooltip)
                                     .clicked()
                                 {
                                     refresh_drives = true;
@@ -353,27 +374,25 @@ impl YexApp {
                         if self.drives.is_empty() && self.drives_loading {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new("Buscando unidades…").weak());
+                                ui.label(RichText::new(s.sidebar_drives_loading).weak());
                             });
                         } else {
                             for drive in &self.drives {
                                 let label = drive.display_name();
                                 let usage = if drive.remote {
                                     if drive.total_space > 0 {
-                                        Some(format!(
-                                            "Red · {} libres de {}",
-                                            format_size(drive.available_space),
-                                            format_size(drive.total_space)
+                                        Some(lang.drive_network_free_of(
+                                            &format_size(drive.available_space),
+                                            &format_size(drive.total_space),
                                         ))
                                     } else {
-                                        Some("Unidad de red".to_owned())
+                                        Some(s.sidebar_network_drive.to_owned())
                                     }
                                 } else {
                                     (drive.total_space > 0).then(|| {
-                                        format!(
-                                            "{} libres de {}",
-                                            format_size(drive.available_space),
-                                            format_size(drive.total_space)
+                                        lang.drive_free_of(
+                                            &format_size(drive.available_space),
+                                            &format_size(drive.total_space),
                                         )
                                     })
                                 };
@@ -389,13 +408,13 @@ impl YexApp {
                                     navigate_to = Some(drive.path.clone());
                                 }
                                 response.context_menu(|ui| {
-                                    if ui.button("Abrir en nueva pestaña").clicked() {
+                                    if ui.button(s.open_new_tab).clicked() {
                                         sidebar_action = Some(ContextAction::OpenNewTab {
                                             path: drive.path.clone(),
                                         });
                                         ui.close();
                                     }
-                                    if ui.button("Propiedades").clicked() {
+                                    if ui.button(s.properties).clicked() {
                                         sidebar_action =
                                             Some(ContextAction::Properties(drive.path.clone()));
                                         ui.close();
@@ -409,15 +428,17 @@ impl YexApp {
                         ui.add_space(8.0);
 
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("RED").size(11.0).weak());
+                            ui.label(RichText::new(s.sidebar_network).size(11.0).weak());
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
                                     .add(
-                                        egui::Button::new(RichText::new("+ Conectar").size(11.0))
-                                            .frame(false)
-                                            .small(),
+                                        egui::Button::new(
+                                            RichText::new(s.sidebar_connect).size(11.0),
+                                        )
+                                        .frame(false)
+                                        .small(),
                                     )
-                                    .on_hover_text("Conectar con una carpeta de red")
+                                    .on_hover_text(s.sidebar_connect_tooltip)
                                     .clicked()
                                 {
                                     open_network_dialog = true;
@@ -427,7 +448,11 @@ impl YexApp {
                         ui.add_space(4.0);
 
                         if network_links.is_empty() {
-                            ui.label(RichText::new("Sin conexiones guardadas.").weak().size(11.5));
+                            ui.label(
+                                RichText::new(s.sidebar_no_network_links)
+                                    .weak()
+                                    .size(11.5),
+                            );
                         } else {
                             for path in &network_links {
                                 let label = network::network_link_label(path);
@@ -442,17 +467,17 @@ impl YexApp {
                                     navigate_to = Some(path.clone());
                                 }
                                 response.context_menu(|ui| {
-                                    if ui.button("Abrir").clicked() {
+                                    if ui.button(s.open).clicked() {
                                         navigate_to = Some(path.clone());
                                         ui.close();
                                     }
-                                    if ui.button("Abrir en nueva pestaña").clicked() {
+                                    if ui.button(s.open_new_tab).clicked() {
                                         sidebar_action =
                                             Some(ContextAction::OpenNewTab { path: path.clone() });
                                         ui.close();
                                     }
                                     ui.separator();
-                                    if ui.button("Eliminar de la barra lateral").clicked() {
+                                    if ui.button(s.sidebar_remove_from_sidebar).clicked() {
                                         remove_network_link = Some(path.clone());
                                         ui.close();
                                     }
@@ -478,7 +503,7 @@ impl YexApp {
                 .network_links
                 .retain(|candidate| !same_path(candidate, &path));
             self.config.save_async();
-            self.set_notice("Enlace de red eliminado de la barra lateral.", false);
+            self.set_notice(s.sidebar_network_removed_notice, false);
         }
         if let Some(path) = navigate_to {
             self.navigate_active(path);

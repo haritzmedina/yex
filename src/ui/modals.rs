@@ -11,6 +11,7 @@ use zeroize::Zeroize;
 use crate::app::YexApp;
 use crate::config::{ThemeMode, ViewMode};
 use crate::fs_ops::{self, ConflictChoice, ConflictInfo, ConflictResponse, PropertiesData};
+use crate::i18n::{Lang, LanguagePreference};
 use crate::network;
 use crate::ui::icons::{
     SettingsIcon, paint_entry_icon, settings_close_button, settings_tab_button,
@@ -20,10 +21,7 @@ use crate::ui::theme::{
     text_edit_bg,
 };
 use crate::updater::{self, UpdateStatus};
-use crate::util::{
-    count_elements, count_noun, format_exact_size, format_full_datetime, format_size,
-    path_kind_label, same_path,
-};
+use crate::util::{format_full_datetime, format_size, same_path};
 
 pub(crate) struct PropertiesState {
     pub(crate) request_id: u64,
@@ -159,10 +157,6 @@ pub(crate) enum DialogSubmit {
     ConfirmDelete { paths: Vec<PathBuf> },
 }
 
-fn yes_no(value: bool) -> &'static str {
-    if value { "Sí" } else { "No" }
-}
-
 fn property_card_row(ui: &mut egui::Ui, label: &str, value: &str, divider: bool) {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
@@ -191,6 +185,8 @@ impl YexApp {
         let mut submit: Option<DialogSubmit> = None;
         let mut cancel = false;
         let dark_mode = self.dark_mode;
+        let lang = self.lang;
+        let s = lang.strings();
         let edit_background = text_edit_bg(dark_mode);
 
         let modal = egui::Modal::new(egui::Id::unique("yex_dialog")).show(
@@ -206,7 +202,7 @@ impl YexApp {
                         error,
                         focus,
                     } => {
-                        ui.heading("Renombrar");
+                        ui.heading(s.dlg_rename_title);
                         ui.add_space(2.0);
                         ui.add(
                             egui::Label::new(
@@ -237,10 +233,10 @@ impl YexApp {
                         let mut do_submit = false;
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Renombrar").clicked() {
+                            if ui.button(s.dlg_rename_title).clicked() {
                                 do_submit = true;
                             }
-                            if ui.button("Cancelar").clicked() {
+                            if ui.button(s.cancel).clicked() {
                                 cancel = true;
                             }
                         });
@@ -259,15 +255,16 @@ impl YexApp {
                                 }
                             }
                         }
-                    }                    Dialog::NewFolder {
+                    }
+                    Dialog::NewFolder {
                         parent,
                         input,
                         error,
                         focus,
                     } => {
-                        ui.heading("Nueva carpeta");
+                        ui.heading(s.dlg_new_folder_title);
                         ui.add_space(2.0);
-                        ui.label(RichText::new("Se creará en:").weak());
+                        ui.label(RichText::new(s.dlg_create_in).weak());
                         ui.add(
                             egui::Label::new(
                                 RichText::new(parent.display().to_string())
@@ -299,10 +296,10 @@ impl YexApp {
                         let mut do_submit = false;
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Crear carpeta").clicked() {
+                            if ui.button(s.dlg_create_folder).clicked() {
                                 do_submit = true;
                             }
-                            if ui.button("Cancelar").clicked() {
+                            if ui.button(s.cancel).clicked() {
                                 cancel = true;
                             }
                         });
@@ -328,9 +325,9 @@ impl YexApp {
                         error,
                         focus,
                     } => {
-                        ui.heading("Nuevo archivo con Notepad++");
+                        ui.heading(s.dlg_new_notepad_title);
                         ui.add_space(2.0);
-                        ui.label(RichText::new("Se creará en:").weak());
+                        ui.label(RichText::new(s.dlg_create_in).weak());
                         ui.add(
                             egui::Label::new(
                                 RichText::new(parent.display().to_string())
@@ -345,7 +342,7 @@ impl YexApp {
                             egui::TextEdit::singleline(input)
                                 .id_salt("yex_new_file_input")
                                 .desired_width(f32::INFINITY)
-                                .hint_text("nombre.extensión")
+                                .hint_text(s.dlg_new_file_hint)
                                 .background_color(edit_background),
                         );
                         if *focus {
@@ -363,10 +360,10 @@ impl YexApp {
                         let mut do_submit = false;
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Crear y editar").clicked() {
+                            if ui.button(s.dlg_create_and_edit).clicked() {
                                 do_submit = true;
                             }
-                            if ui.button("Cancelar").clicked() {
+                            if ui.button(s.cancel).clicked() {
                                 cancel = true;
                             }
                         });
@@ -392,21 +389,16 @@ impl YexApp {
                         error,
                         focus,
                     } => {
-                        ui.heading("Conectar con la red");
+                        ui.heading(s.dlg_connect_network_title);
                         ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(
-                                r"Introduce una ruta UNC o una URL smb://, por ejemplo \\servidor\recurso.",
-                            )
-                            .weak(),
-                        );
+                        ui.label(RichText::new(s.dlg_connect_network_desc).weak());
                         ui.add_space(8.0);
 
                         let response = ui.add(
                             egui::TextEdit::singleline(input)
                                 .id_salt("yex_network_input")
                                 .desired_width(f32::INFINITY)
-                                .hint_text(r"\\servidor\recurso")
+                                .hint_text(s.dlg_connect_network_hint)
                                 .background_color(edit_background),
                         );
                         if *focus {
@@ -421,16 +413,16 @@ impl YexApp {
                         }
 
                         ui.add_space(6.0);
-                        ui.checkbox(save, "Guardar en la barra lateral");
+                        ui.checkbox(save, s.dlg_connect_network_save);
 
                         let enter = ui.input(|input| input.key_pressed(Key::Enter));
                         let mut do_submit = false;
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Conectar").clicked() {
+                            if ui.button(s.dlg_connect_btn).clicked() {
                                 do_submit = true;
                             }
-                            if ui.button("Cancelar").clicked() {
+                            if ui.button(s.cancel).clicked() {
                                 cancel = true;
                             }
                         });
@@ -439,10 +431,7 @@ impl YexApp {
                             let normalized = network::normalize_path_input(input);
                             let path = PathBuf::from(&normalized);
                             if normalized.is_empty() || !network::is_unc_path(&path) {
-                                *error = Some(
-                                    r"Introduce una ruta de red válida, por ejemplo \\servidor\recurso o smb://servidor/recurso."
-                                        .to_owned(),
-                                );
+                                *error = Some(s.dlg_connect_network_invalid.to_owned());
                                 response.request_focus();
                             } else {
                                 submit = Some(DialogSubmit::ConnectNetwork {
@@ -454,16 +443,11 @@ impl YexApp {
                     }
                     Dialog::ConfirmDelete { paths } => {
                         let error_color = ui.visuals().error_fg_color;
-                        ui.heading("Eliminar permanentemente");
+                        ui.heading(s.dlg_delete_permanent_title);
                         ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(
-                                "Esta acción no se puede deshacer. Los elementos no se enviarán a la Papelera.",
-                            )
-                            .color(error_color),
-                        );
+                        ui.label(RichText::new(s.dlg_delete_permanent_warning).color(error_color));
                         ui.add_space(8.0);
-                        ui.label(RichText::new(count_elements(paths.len())).strong());
+                        ui.label(RichText::new(lang.count_elements(paths.len())).strong());
                         ui.add_space(4.0);
 
                         for path in paths.iter().take(6) {
@@ -475,14 +459,14 @@ impl YexApp {
                         }
                         if paths.len() > 6 {
                             ui.label(
-                                RichText::new(format!("… y {} más", paths.len() - 6)).weak(),
+                                RichText::new(lang.and_more_items(paths.len() - 6)).weak(),
                             );
                         }
 
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             let confirm = ui.add(egui::Button::new(
-                                RichText::new("Eliminar permanentemente").color(error_color),
+                                RichText::new(s.dlg_delete_permanent_title).color(error_color),
                             ));
                             modal_focus.set_first(&confirm);
                             if confirm.clicked() {
@@ -490,7 +474,7 @@ impl YexApp {
                                     paths: paths.clone(),
                                 });
                             }
-                            if ui.button("Cancelar").clicked() {
+                            if ui.button(s.cancel).clicked() {
                                 cancel = true;
                             }
                         });
@@ -548,7 +532,10 @@ impl YexApp {
 
         let mut close = false;
         let dark_mode = self.dark_mode;
+        let lang = self.lang;
+        let s = lang.strings();
         let mut theme = self.config.theme;
+        let mut language = self.config.language;
         let mut show_hidden = self.config.show_hidden;
         let mut show_system = self.config.show_system;
         let mut hide_known_extensions = self.config.hide_known_extensions;
@@ -589,9 +576,11 @@ impl YexApp {
                 let mut modal_focus = ModalFocus::default();
 
                 ui.horizontal(|ui| {
-                    ui.heading("Ajustes");
+                    ui.heading(s.settings_title);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if settings_close_button(ui).clicked() {
+                        if settings_close_button(ui, s.settings_close_label, s.settings_close_tooltip)
+                            .clicked()
+                        {
                             close = true;
                         }
                     });
@@ -602,30 +591,34 @@ impl YexApp {
 
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(155.0, 410.0),
+                        Vec2::new(165.0, 410.0),
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             for (value, icon, label) in [
                                 (
                                     SettingsSection::Appearance,
                                     SettingsIcon::Appearance,
-                                    "Apariencia",
+                                    s.settings_tab_appearance,
                                 ),
-                                (SettingsSection::Files, SettingsIcon::Files, "Archivos y vistas"),
+                                (
+                                    SettingsSection::Files,
+                                    SettingsIcon::Files,
+                                    s.settings_tab_files,
+                                ),
                                 (
                                     SettingsSection::Integrations,
                                     SettingsIcon::Integrations,
-                                    "Integraciones",
+                                    s.settings_tab_integrations,
                                 ),
                                 (
                                     SettingsSection::QuickAccess,
                                     SettingsIcon::QuickAccess,
-                                    "Accesos rápidos",
+                                    s.settings_tab_quick_access,
                                 ),
                                 (
                                     SettingsSection::Updates,
                                     SettingsIcon::Updates,
-                                    "Actualizaciones",
+                                    s.settings_tab_updates,
                                 ),
                             ] {
                                 let response =
@@ -642,7 +635,7 @@ impl YexApp {
                     );
                     ui.separator();
                     ui.allocate_ui_with_layout(
-                        Vec2::new(455.0, 410.0),
+                        Vec2::new(445.0, 410.0),
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             egui::ScrollArea::vertical()
@@ -652,14 +645,18 @@ impl YexApp {
                                 .show(ui, |ui| {
                                     match section {
                                         SettingsSection::Appearance => {
-                                            ui.label(RichText::new("Apariencia").strong().size(16.0));
+                                            ui.label(
+                                                RichText::new(s.settings_tab_appearance)
+                                                    .strong()
+                                                    .size(16.0),
+                                            );
                                             ui.add_space(6.0);
                                             card_frame(dark_mode).show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
                                                 Self::settings_row_with_control(
                                                     ui,
-                                                    "Tema",
-                                                    "Sistema usa el tema claro u oscuro configurado en Windows.",
+                                                    s.settings_theme,
+                                                    s.settings_theme_desc,
                                                     234.0,
                                                     true,
                                                     |ui| {
@@ -669,14 +666,15 @@ impl YexApp {
                                                             |ui| {
                                                                 ui.spacing_mut().item_spacing.x = 4.0;
                                                                 let system = ui.add(
-                                                                    egui::Button::new("Sistema")
-                                                                        .selected(
-                                                                            theme
-                                                                                == ThemeMode::System,
-                                                                        )
-                                                                        .min_size(Vec2::new(
-                                                                            76.0, 26.0,
-                                                                        )),
+                                                                    egui::Button::new(
+                                                                        s.settings_theme_system,
+                                                                    )
+                                                                    .selected(
+                                                                        theme == ThemeMode::System,
+                                                                    )
+                                                                    .min_size(Vec2::new(
+                                                                        76.0, 26.0,
+                                                                    )),
                                                                 );
                                                                 modal_focus.set_first(&system);
                                                                 if system.clicked() {
@@ -684,14 +682,16 @@ impl YexApp {
                                                                 }
                                                                 if ui
                                                                     .add(
-                                                                        egui::Button::new("Claro")
-                                                                            .selected(
-                                                                                theme
-                                                                                    == ThemeMode::Light,
-                                                                            )
-                                                                            .min_size(Vec2::new(
-                                                                                66.0, 26.0,
-                                                                            )),
+                                                                        egui::Button::new(
+                                                                            s.settings_theme_light,
+                                                                        )
+                                                                        .selected(
+                                                                            theme
+                                                                                == ThemeMode::Light,
+                                                                        )
+                                                                        .min_size(Vec2::new(
+                                                                            66.0, 26.0,
+                                                                        )),
                                                                     )
                                                                     .clicked()
                                                                 {
@@ -699,14 +699,16 @@ impl YexApp {
                                                                 }
                                                                 if ui
                                                                     .add(
-                                                                        egui::Button::new("Oscuro")
-                                                                            .selected(
-                                                                                theme
-                                                                                    == ThemeMode::Dark,
-                                                                            )
-                                                                            .min_size(Vec2::new(
-                                                                                70.0, 26.0,
-                                                                            )),
+                                                                        egui::Button::new(
+                                                                            s.settings_theme_dark,
+                                                                        )
+                                                                        .selected(
+                                                                            theme
+                                                                                == ThemeMode::Dark,
+                                                                        )
+                                                                        .min_size(Vec2::new(
+                                                                            70.0, 26.0,
+                                                                        )),
                                                                     )
                                                                     .clicked()
                                                                 {
@@ -718,22 +720,54 @@ impl YexApp {
                                                 );
                                                 Self::settings_row_with_control(
                                                     ui,
-                                                    "Modo de vista por defecto",
-                                                    "Se aplica a las pestañas nuevas.",
-                                                    158.0,
+                                                    s.settings_default_view,
+                                                    s.settings_default_view_desc,
+                                                    166.0,
                                                     false,
                                                     |ui| {
                                                         egui::ComboBox::from_id_salt(
                                                             "yex_settings_view_mode",
                                                         )
-                                                        .width(150.0)
-                                                        .selected_text(view_mode.label())
+                                                        .width(158.0)
+                                                        .selected_text(
+                                                            lang.view_mode_label(view_mode),
+                                                        )
                                                         .show_ui(ui, |ui| {
                                                             for mode in ViewMode::ALL {
                                                                 ui.selectable_value(
                                                                     &mut view_mode,
                                                                     mode,
-                                                                    mode.label(),
+                                                                    lang.view_mode_label(mode),
+                                                                );
+                                                            }
+                                                        });
+                                                    },
+                                                );
+                                            });
+
+                                            ui.add_space(10.0);
+                                            card_frame(dark_mode).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                Self::settings_row_with_control(
+                                                    ui,
+                                                    s.settings_language,
+                                                    s.settings_language_desc,
+                                                    166.0,
+                                                    false,
+                                                    |ui| {
+                                                        egui::ComboBox::from_id_salt(
+                                                            "yex_settings_language",
+                                                        )
+                                                        .width(158.0)
+                                                        .selected_text(
+                                                            language.display_label(lang),
+                                                        )
+                                                        .show_ui(ui, |ui| {
+                                                            for pref in LanguagePreference::ALL {
+                                                                ui.selectable_value(
+                                                                    &mut language,
+                                                                    pref,
+                                                                    pref.display_label(lang),
                                                                 );
                                                             }
                                                         });
@@ -743,59 +777,75 @@ impl YexApp {
                                         }
                                         SettingsSection::Files => {
                                             ui.label(
-                                                RichText::new("Archivos y vistas").strong().size(16.0),
+                                                RichText::new(s.settings_tab_files)
+                                                    .strong()
+                                                    .size(16.0),
                                             );
                                             ui.add_space(6.0);
                                             card_frame(dark_mode).show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
                                                 Self::settings_row(
                                                     ui,
-                                                    "Mostrar archivos ocultos",
-                                                    "Incluye elementos con el atributo oculto de Windows.",
-                                                    true,
-                                                    |ui| {
-                                                        Self::toggle_switch(ui, &mut show_hidden);
-                                                    },
-                                                );
-                                                Self::settings_row(
-                                                    ui,
-                                                    "Mostrar archivos del sistema",
-                                                    "Incluye archivos protegidos del sistema.",
-                                                    true,
-                                                    |ui| {
-                                                        Self::toggle_switch(ui, &mut show_system);
-                                                    },
-                                                );
-                                                Self::settings_row(
-                                                    ui,
-                                                    "Ocultar extensiones conocidas",
-                                                    "Muestra el nombre sin la extensión en la tabla.",
+                                                    s.settings_show_hidden,
+                                                    s.settings_show_hidden_desc,
                                                     true,
                                                     |ui| {
                                                         Self::toggle_switch(
                                                             ui,
-                                                            &mut hide_known_extensions,
+                                                            &mut show_hidden,
+                                                            lang,
                                                         );
                                                     },
                                                 );
                                                 Self::settings_row(
                                                     ui,
-                                                    "Carpetas primero",
-                                                    "Agrupa las carpetas antes que los archivos al ordenar.",
+                                                    s.settings_show_system,
+                                                    s.settings_show_system_desc,
                                                     true,
                                                     |ui| {
-                                                        Self::toggle_switch(ui, &mut folders_first);
+                                                        Self::toggle_switch(
+                                                            ui,
+                                                            &mut show_system,
+                                                            lang,
+                                                        );
                                                     },
                                                 );
                                                 Self::settings_row(
                                                     ui,
-                                                    "Restaurar pestañas al iniciar",
-                                                    "Reabre las carpetas de la última sesión al abrir yex sin argumentos.",
+                                                    s.settings_hide_ext,
+                                                    s.settings_hide_ext_desc,
+                                                    true,
+                                                    |ui| {
+                                                        Self::toggle_switch(
+                                                            ui,
+                                                            &mut hide_known_extensions,
+                                                            lang,
+                                                        );
+                                                    },
+                                                );
+                                                Self::settings_row(
+                                                    ui,
+                                                    s.settings_folders_first,
+                                                    s.settings_folders_first_desc,
+                                                    true,
+                                                    |ui| {
+                                                        Self::toggle_switch(
+                                                            ui,
+                                                            &mut folders_first,
+                                                            lang,
+                                                        );
+                                                    },
+                                                );
+                                                Self::settings_row(
+                                                    ui,
+                                                    s.settings_restore_session,
+                                                    s.settings_restore_session_desc,
                                                     false,
                                                     |ui| {
                                                         Self::toggle_switch(
                                                             ui,
                                                             &mut restore_session,
+                                                            lang,
                                                         );
                                                     },
                                                 );
@@ -803,7 +853,7 @@ impl YexApp {
 
                                             ui.add_space(10.0);
                                             ui.label(
-                                                RichText::new("Columnas en modo Detalles")
+                                                RichText::new(s.settings_details_columns)
                                                     .size(12.0)
                                                     .strong()
                                                     .weak(),
@@ -813,44 +863,54 @@ impl YexApp {
                                                 ui.set_width(ui.available_width());
                                                 Self::settings_row(
                                                     ui,
-                                                    "Tamaño",
-                                                    "Muestra el tamaño de cada elemento.",
+                                                    s.col_size,
+                                                    s.settings_col_size_desc,
                                                     true,
                                                     |ui| {
-                                                        Self::toggle_switch(ui, &mut columns.size);
+                                                        Self::toggle_switch(
+                                                            ui,
+                                                            &mut columns.size,
+                                                            lang,
+                                                        );
                                                     },
                                                 );
                                                 Self::settings_row(
                                                     ui,
-                                                    "Fecha de modificación",
-                                                    "Fecha del último cambio.",
+                                                    s.col_modified_long,
+                                                    s.settings_col_modified_desc,
                                                     true,
                                                     |ui| {
                                                         Self::toggle_switch(
                                                             ui,
                                                             &mut columns.modified,
+                                                            lang,
                                                         );
                                                     },
                                                 );
                                                 Self::settings_row(
                                                     ui,
-                                                    "Fecha de creación",
-                                                    "Fecha de creación del elemento.",
+                                                    s.col_created_long,
+                                                    s.settings_col_created_desc,
                                                     true,
                                                     |ui| {
                                                         Self::toggle_switch(
                                                             ui,
                                                             &mut columns.created,
+                                                            lang,
                                                         );
                                                     },
                                                 );
                                                 Self::settings_row(
                                                     ui,
-                                                    "Tipo",
-                                                    "Tipo de archivo o carpeta.",
+                                                    s.col_kind,
+                                                    s.settings_col_kind_desc,
                                                     false,
                                                     |ui| {
-                                                        Self::toggle_switch(ui, &mut columns.kind);
+                                                        Self::toggle_switch(
+                                                            ui,
+                                                            &mut columns.kind,
+                                                            lang,
+                                                        );
                                                     },
                                                 );
                                             });
@@ -858,7 +918,7 @@ impl YexApp {
                                         SettingsSection::Integrations => {
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    RichText::new("Integraciones")
+                                                    RichText::new(s.settings_tab_integrations)
                                                         .strong()
                                                         .size(16.0),
                                                 );
@@ -870,9 +930,9 @@ impl YexApp {
                                                                 !detecting_integrations,
                                                                 egui::Button::new(
                                                                     if detecting_integrations {
-                                                                        "Buscando…"
+                                                                        s.settings_detecting
                                                                     } else {
-                                                                        "Detectar programas"
+                                                                        s.settings_detect_programs
                                                                     },
                                                                 ),
                                                             )
@@ -889,12 +949,13 @@ impl YexApp {
                                                 Self::integration_setting_row(
                                                     ui,
                                                     "7-Zip",
-                                                    "7zFM.exe o 7zG.exe",
+                                                    s.settings_7z_hint,
                                                     &mut integrations.seven_zip.enabled,
                                                     &mut seven_zip_path,
                                                     available.seven_zip_fm.is_some()
                                                         || available.seven_zip_g.is_some(),
                                                     dark_mode,
+                                                    lang,
                                                     true,
                                                 );
                                                 Self::integration_setting_row(
@@ -905,6 +966,7 @@ impl YexApp {
                                                     &mut notepad_path,
                                                     available.notepad_plus_plus.is_some(),
                                                     dark_mode,
+                                                    lang,
                                                     true,
                                                 );
                                                 Self::integration_setting_row(
@@ -915,6 +977,7 @@ impl YexApp {
                                                     &mut vlc_path,
                                                     available.vlc.is_some(),
                                                     dark_mode,
+                                                    lang,
                                                     true,
                                                 );
                                                 Self::integration_setting_row(
@@ -925,27 +988,30 @@ impl YexApp {
                                                     &mut defender_path,
                                                     available.windows_defender.is_some(),
                                                     dark_mode,
+                                                    lang,
                                                     true,
                                                 );
                                                 Self::integration_setting_row(
                                                     ui,
                                                     "Visual Studio Code",
-                                                    "Code.exe o code.cmd",
+                                                    s.settings_vscode_hint,
                                                     &mut integrations.vscode.enabled,
                                                     &mut vscode_path,
                                                     available.vscode.is_some(),
                                                     dark_mode,
+                                                    lang,
                                                     true,
                                                 );
                                                 Self::settings_row(
                                                     ui,
-                                                    "Terminal de Windows",
-                                                    "CMD y PowerShell en el menú contextual.",
+                                                    s.settings_windows_terminal,
+                                                    s.settings_windows_terminal_desc,
                                                     false,
                                                     |ui| {
                                                         Self::toggle_switch(
                                                             ui,
                                                             &mut integrations.terminal,
+                                                            lang,
                                                         );
                                                     },
                                                 );
@@ -953,7 +1019,7 @@ impl YexApp {
                                         }
                                         SettingsSection::Updates => {
                                             ui.label(
-                                                RichText::new("Actualizaciones")
+                                                RichText::new(s.settings_tab_updates)
                                                     .strong()
                                                     .size(16.0),
                                             );
@@ -962,8 +1028,8 @@ impl YexApp {
                                                 ui.set_width(ui.available_width());
                                                 Self::settings_row(
                                                     ui,
-                                                    "Versión actual",
-                                                    "Versión de yex instalada en este equipo.",
+                                                    s.settings_current_version,
+                                                    s.settings_current_version_desc,
                                                     true,
                                                     |ui| {
                                                         ui.label(
@@ -978,8 +1044,8 @@ impl YexApp {
                                                 );
                                                 Self::settings_row_with_control(
                                                     ui,
-                                                    "Repositorio",
-                                                    "Código fuente y lanzamientos oficiales.",
+                                                    s.settings_repository,
+                                                    s.settings_repository_desc,
                                                     185.0,
                                                     false,
                                                     |ui| {
@@ -997,24 +1063,23 @@ impl YexApp {
                                                 if updater::is_packaged_msix() {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(
-                                                                "Actualizaciones gestionadas automáticamente por Microsoft Store",
-                                                            )
-                                                            .size(13.0)
-                                                            .weak(),
+                                                            RichText::new(s.settings_msix_updates)
+                                                                .size(13.0)
+                                                                .weak(),
                                                         )
                                                         .wrap(),
                                                     );
                                                 } else {
                                                     Self::settings_row(
                                                         ui,
-                                                        "Comprobar actualizaciones al iniciar",
-                                                        "Consulta GitHub Releases una vez por sesión.",
+                                                        s.settings_auto_check_updates,
+                                                        s.settings_auto_check_updates_desc,
                                                         true,
                                                         |ui| {
                                                             Self::toggle_switch(
                                                                 ui,
                                                                 &mut auto_check_updates,
+                                                                lang,
                                                             );
                                                         },
                                                     );
@@ -1029,9 +1094,9 @@ impl YexApp {
                                                             .add_enabled(
                                                                 !busy,
                                                                 egui::Button::new(if busy {
-                                                                    "Comprobando…"
+                                                                    s.settings_checking
                                                                 } else {
-                                                                    "Buscar actualizaciones ahora"
+                                                                    s.settings_check_now
                                                                 }),
                                                             )
                                                             .clicked()
@@ -1040,10 +1105,11 @@ impl YexApp {
                                                         }
                                                         if let Some(info) = &self.update_info
                                                             && ui
-                                                                .button(format!(
-                                                                    "Actualizar a v{}",
-                                                                    info.version
-                                                                ))
+                                                                .button(
+                                                                    lang.update_to_version_button(
+                                                                        &info.version,
+                                                                    ),
+                                                                )
                                                                 .clicked()
                                                         {
                                                             open_update_dialog = true;
@@ -1055,7 +1121,7 @@ impl YexApp {
                                                             ui.add_space(4.0);
                                                             ui.label(
                                                                 RichText::new(
-                                                                    "Buscando actualizaciones…",
+                                                                    s.settings_checking_status,
                                                                 )
                                                                 .size(12.0)
                                                                 .weak(),
@@ -1064,18 +1130,16 @@ impl YexApp {
                                                         UpdateStatus::UpToDate => {
                                                             ui.add_space(4.0);
                                                             ui.label(
-                                                                RichText::new(
-                                                                    "Estás en la última versión.",
-                                                                )
-                                                                .size(12.0)
-                                                                .weak(),
+                                                                RichText::new(s.settings_up_to_date)
+                                                                    .size(12.0)
+                                                                    .weak(),
                                                             );
                                                         }
                                                         UpdateStatus::Downloading => {
                                                             ui.add_space(4.0);
                                                             ui.label(
                                                                 RichText::new(
-                                                                    "Descargando actualización…",
+                                                                    s.settings_downloading_update,
                                                                 )
                                                                 .size(12.0)
                                                                 .weak(),
@@ -1103,7 +1167,7 @@ impl YexApp {
                                         }
                                         SettingsSection::QuickAccess => {
                                             ui.label(
-                                                RichText::new("Accesos rápidos")
+                                                RichText::new(s.settings_tab_quick_access)
                                                     .strong()
                                                     .size(16.0),
                                             );
@@ -1115,13 +1179,13 @@ impl YexApp {
                                                         .add_enabled(
                                                             !importing_pins,
                                                             egui::Button::new(if importing_pins {
-                                                                "Importando…"
+                                                                s.settings_importing
                                                             } else {
-                                                                "Importar de Windows"
+                                                                s.settings_import_windows
                                                             }),
                                                         )
                                                         .on_hover_text(
-                                                            "Lee una vez los accesos fijados en el Explorador de Windows",
+                                                            s.settings_import_windows_tooltip,
                                                         )
                                                         .clicked()
                                                     {
@@ -1131,7 +1195,7 @@ impl YexApp {
                                                         .add_enabled(
                                                             !current_is_pinned,
                                                             egui::Button::new(
-                                                                "Fijar carpeta actual",
+                                                                s.settings_pin_current,
                                                             ),
                                                         )
                                                         .on_hover_text(
@@ -1143,7 +1207,7 @@ impl YexApp {
                                                     }
                                                     if importing_pins {
                                                         ui.label(
-                                                            RichText::new("Buscando accesos…")
+                                                            RichText::new(s.settings_searching_pins)
                                                                 .size(12.0)
                                                                 .weak(),
                                                         );
@@ -1153,7 +1217,7 @@ impl YexApp {
 
                                             ui.add_space(10.0);
                                             ui.label(
-                                                RichText::new("Carpetas fijadas")
+                                                RichText::new(s.settings_pinned_folders)
                                                     .size(12.0)
                                                     .strong()
                                                     .weak(),
@@ -1163,11 +1227,9 @@ impl YexApp {
                                                 ui.set_width(ui.available_width());
                                                 if pinned_before.is_empty() {
                                                     ui.label(
-                                                        RichText::new(
-                                                            "Todavía no hay carpetas fijadas.",
-                                                        )
-                                                        .size(12.5)
-                                                        .weak(),
+                                                        RichText::new(s.settings_no_pinned_folders)
+                                                            .size(12.5)
+                                                            .weak(),
                                                     );
                                                 } else {
                                                     egui::ScrollArea::vertical()
@@ -1259,7 +1321,7 @@ impl YexApp {
                                                                                 if ui
                                                                                     .add(
                                                                                         egui::Button::new(
-                                                                                            RichText::new("Quitar")
+                                                                                            RichText::new(s.remove)
                                                                                                 .size(12.5),
                                                                                         )
                                                                                         .min_size(
@@ -1338,6 +1400,12 @@ impl YexApp {
             }
             self.dark_mode = effective_dark(self.config.theme, self.system_dark);
             apply_theme(&self.ctx, self.dark_mode);
+            changed = true;
+        }
+
+        if language != self.config.language {
+            self.config.language = language;
+            self.lang = Lang::resolve(language, self.system_lang);
             changed = true;
         }
 
@@ -1433,7 +1501,7 @@ impl YexApp {
         }
     }
 
-    fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> egui::Response {
+    fn toggle_switch(ui: &mut egui::Ui, value: &mut bool, lang: Lang) -> egui::Response {
         let (rect, mut response) =
             ui.allocate_exact_size(Vec2::new(40.0, 22.0), egui::Sense::click());
         if response.clicked() {
@@ -1466,12 +1534,13 @@ impl YexApp {
         let radius = 8.0;
         let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
         painter.circle_filled(egui::pos2(x, rect.center().y), radius, Color32::WHITE);
+        let s = lang.strings();
         response.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::Role::CheckBox,
                 true,
                 *value,
-                if *value { "Activado" } else { "Desactivado" },
+                if *value { s.enabled } else { s.disabled },
             )
         });
         response
@@ -1525,8 +1594,10 @@ impl YexApp {
         path: &mut String,
         detected: bool,
         dark_mode: bool,
+        lang: Lang,
         divider: bool,
     ) {
+        let s = lang.strings();
         ui.horizontal(|ui| {
             let text_width = (ui.available_width() - 150.0 - 12.0).max(140.0);
             ui.vertical(|ui| {
@@ -1538,23 +1609,23 @@ impl YexApp {
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                Self::toggle_switch(ui, enabled);
+                Self::toggle_switch(ui, enabled, lang);
                 let (text, color) = if detected {
-                    ("Detectado", Color32::from_rgb(86, 190, 120))
+                    (s.settings_detected, Color32::from_rgb(86, 190, 120))
                 } else {
-                    ("No encontrado", ui.visuals().weak_text_color())
+                    (s.settings_not_found, ui.visuals().weak_text_color())
                 };
                 ui.label(RichText::new(text).color(color).size(11.5));
             });
         });
         ui.add_space(3.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Ruta:").weak().size(11.5));
+            ui.label(RichText::new(s.settings_path_label).weak().size(11.5));
             ui.add_sized(
                 Vec2::new(340.0, 24.0),
                 egui::TextEdit::singleline(path)
                     .font(egui::TextStyle::Monospace)
-                    .hint_text("Ruta del ejecutable")
+                    .hint_text(s.settings_exe_path_hint)
                     .background_color(text_edit_bg(dark_mode)),
             );
         });
@@ -1575,6 +1646,8 @@ impl YexApp {
 
         let mut close = false;
         let mut start_download = false;
+        let lang = self.lang;
+        let s = lang.strings();
         let downloading = matches!(self.update_status, UpdateStatus::Downloading);
         let download_error = match &self.update_status {
             UpdateStatus::Error(error) => Some(error.clone()),
@@ -1585,19 +1658,18 @@ impl YexApp {
             ui.set_width(560.0);
             let mut modal_focus = ModalFocus::default();
 
-            ui.heading(format!("Actualización {} disponible", info.tag));
+            ui.heading(lang.update_available_title(&info.tag));
             ui.add_space(2.0);
             ui.label(
-                RichText::new(format!(
-                    "Versión actual: v{} · Nueva versión: v{}",
+                RichText::new(lang.update_version_comparison(
                     updater::CURRENT_VERSION,
-                    info.version
+                    &info.version,
                 ))
                 .weak(),
             );
             if info.asset_size > 0 {
                 ui.label(
-                    RichText::new(format!("Descarga: {}", format_size(info.asset_size)))
+                    RichText::new(lang.update_download_size(&format_size(info.asset_size)))
                         .weak()
                         .size(10.0),
                 );
@@ -1612,7 +1684,7 @@ impl YexApp {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     let notes = if info.notes.trim().is_empty() {
-                        "Esta versión no incluye notas."
+                        s.update_no_notes
                     } else {
                         info.notes.trim()
                     };
@@ -1626,7 +1698,7 @@ impl YexApp {
             if downloading {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Descargando actualización…").weak());
+                    ui.label(RichText::new(s.settings_downloading_update).weak());
                 });
             } else if let Some(error) = &download_error {
                 ui.add(
@@ -1640,16 +1712,16 @@ impl YexApp {
                 let update = ui.add_enabled(
                     !downloading,
                     egui::Button::new(if downloading {
-                        "Descargando…"
+                        s.update_downloading
                     } else {
-                        "Actualizar y reiniciar"
+                        s.update_apply_restart
                     }),
                 );
                 modal_focus.set_first(&update);
                 if update.clicked() {
                     start_download = true;
                 }
-                if ui.button("Cancelar").clicked() {
+                if ui.button(s.cancel).clicked() {
                     close = true;
                 }
             });
@@ -1677,6 +1749,8 @@ impl YexApp {
         let mut copy_path = false;
         let mut windows_properties = false;
         let dark_mode = self.dark_mode;
+        let lang = self.lang;
+        let s = lang.strings();
         let properties_path = properties.path.clone();
         let full_path = properties_path.display().to_string();
         let name = properties_path
@@ -1693,7 +1767,7 @@ impl YexApp {
         let modal = egui::Modal::new(egui::Id::unique("yex_properties")).show(&self.ctx, |ui| {
             ui.set_width(580.0);
             let mut modal_focus = ModalFocus::default();
-            ui.heading("Propiedades");
+            ui.heading(s.properties);
             ui.add_space(8.0);
 
             // Cabecera con icono vectorial, nombre y ruta seleccionable.
@@ -1741,11 +1815,7 @@ impl YexApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(
-                            RichText::new("Calculando propiedades y tamaño…")
-                                .size(13.0)
-                                .weak(),
-                        );
+                        ui.label(RichText::new(s.props_calculating).size(13.0).weak());
                     });
                 });
             } else if let Some(error) = &properties.error {
@@ -1762,17 +1832,22 @@ impl YexApp {
                 card_frame(dark_mode).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let kind = if data.disk.is_some() {
-                        "Unidad de disco".to_owned()
+                        s.kind_disk_drive.to_owned()
                     } else {
-                        path_kind_label(&data.path, data.is_dir)
+                        lang.path_kind_label(&data.path, data.is_dir)
                     };
-                    property_card_row(ui, "Tipo", &kind, true);
+                    property_card_row(ui, s.col_kind, &kind, true);
 
                     if let Some(disk) = &data.disk {
-                        property_card_row(ui, "Capacidad total", &format_size(disk.total), true);
                         property_card_row(
                             ui,
-                            "Espacio ocupado",
+                            s.props_total_capacity,
+                            &format_size(disk.total),
+                            true,
+                        );
+                        property_card_row(
+                            ui,
+                            s.props_used_space,
                             &format!(
                                 "{} ({:.1} %)",
                                 format_size(disk.used()),
@@ -1780,14 +1855,19 @@ impl YexApp {
                             ),
                             true,
                         );
-                        property_card_row(ui, "Espacio libre", &format_size(disk.available), true);
+                        property_card_row(
+                            ui,
+                            s.props_free_space,
+                            &format_size(disk.available),
+                            true,
+                        );
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(135.0, 20.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.set_min_width(135.0);
-                                    ui.label(RichText::new("Uso de la unidad").size(12.5).weak());
+                                    ui.label(RichText::new(s.props_drive_usage).size(12.5).weak());
                                 },
                             );
                             ui.add(
@@ -1801,19 +1881,15 @@ impl YexApp {
                         let has_contents = data.is_dir;
                         property_card_row(
                             ui,
-                            "Tamaño exacto",
-                            &format_exact_size(data.size),
+                            s.props_exact_size,
+                            &lang.format_exact_size(data.size),
                             has_contents,
                         );
                         if has_contents {
                             property_card_row(
                                 ui,
-                                "Contenido",
-                                &format!(
-                                    "{} · {}",
-                                    count_noun(data.files, "archivo", "archivos"),
-                                    count_noun(data.folders, "carpeta", "carpetas")
-                                ),
+                                s.props_contents,
+                                &lang.count_files_and_folders(data.files, data.folders),
                                 false,
                             );
                         }
@@ -1825,32 +1901,42 @@ impl YexApp {
                 // Tarjeta 2: Fechas y atributos.
                 card_frame(dark_mode).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    property_card_row(ui, "Creado", &format_full_datetime(data.created), true);
                     property_card_row(
                         ui,
-                        "Modificado",
+                        s.col_created_short,
+                        &format_full_datetime(data.created),
+                        true,
+                    );
+                    property_card_row(
+                        ui,
+                        s.col_modified_short,
                         &format_full_datetime(data.modified),
                         true,
                     );
-                    property_card_row(ui, "Accedido", &format_full_datetime(data.accessed), true);
-                    property_card_row(ui, "Solo lectura", yes_no(data.readonly), true);
-                    property_card_row(ui, "Oculto", yes_no(data.hidden), true);
-                    property_card_row(ui, "Sistema", yes_no(data.system), false);
+                    property_card_row(
+                        ui,
+                        s.props_accessed,
+                        &format_full_datetime(data.accessed),
+                        true,
+                    );
+                    property_card_row(ui, s.props_readonly, lang.yes_no(data.readonly), true);
+                    property_card_row(ui, s.props_hidden, lang.yes_no(data.hidden), true);
+                    property_card_row(ui, s.props_system, lang.yes_no(data.system), false);
                 });
             }
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let copy_button = ui.button("Copiar ruta");
+                let copy_button = ui.button(s.ctx_copy_path);
                 modal_focus.set_first(&copy_button);
                 if copy_button.clicked() {
                     copy_path = true;
                 }
-                if ui.button("Propiedades de Windows…").clicked() {
+                if ui.button(s.props_windows_properties).clicked() {
                     windows_properties = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Cerrar").clicked() {
+                    if ui.button(s.close).clicked() {
                         close = true;
                     }
                 });
@@ -1887,6 +1973,7 @@ impl YexApp {
         };
 
         let mut close = false;
+        let s = self.lang.strings();
         let modal =
             egui::Modal::new(egui::Id::unique("yex_defender_result")).show(&self.ctx, |ui| {
                 ui.set_width(580.0);
@@ -1909,7 +1996,7 @@ impl YexApp {
                 match &state.result {
                     Ok(output) => {
                         ui.label(
-                            RichText::new("Análisis completado sin errores.")
+                            RichText::new(s.defender_scan_ok)
                                 .strong()
                                 .color(ui.visuals().hyperlink_color),
                         );
@@ -1927,7 +2014,7 @@ impl YexApp {
                     }
                     Err(error) => {
                         ui.label(
-                            RichText::new("El análisis no terminó correctamente.")
+                            RichText::new(s.defender_scan_err)
                                 .strong()
                                 .color(ui.visuals().error_fg_color),
                         );
@@ -1953,7 +2040,7 @@ impl YexApp {
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(6.0);
-                let close_button = ui.button("Cerrar");
+                let close_button = ui.button(s.close);
                 modal_focus.set_first(&close_button);
                 if close_button.clicked() {
                     close = true;
@@ -1979,20 +2066,16 @@ impl YexApp {
 
         let mut submit = false;
         let mut cancel = false;
+        let lang = self.lang;
+        let s = lang.strings();
         let edit_background = text_edit_bg(self.dark_mode);
 
         let modal = egui::Modal::new(egui::Id::unique("yex_smb_login")).show(&self.ctx, |ui| {
             ui.set_width(470.0);
             let mut modal_focus = ModalFocus::default();
-            ui.heading("Conectar a la red");
+            ui.heading(s.smb_title);
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
-                    "El servidor «{}» ha pedido credenciales.",
-                    state.server
-                ))
-                .weak(),
-            );
+            ui.label(RichText::new(lang.smb_server_prompt(&state.server)).weak());
             ui.add(
                 egui::Label::new(
                     RichText::new(state.target.display().to_string())
@@ -2004,12 +2087,12 @@ impl YexApp {
             .on_hover_text(state.target.display().to_string());
             ui.add_space(8.0);
 
-            ui.label(RichText::new("Usuario").strong());
+            ui.label(RichText::new(s.smb_user).strong());
             let user_response = ui.add(
                 egui::TextEdit::singleline(&mut state.user)
                     .id_salt("yex_smb_user")
                     .desired_width(f32::INFINITY)
-                    .hint_text(r"usuario o DOMINIO\usuario")
+                    .hint_text(s.smb_user_hint)
                     .background_color(edit_background),
             );
             if state.focus {
@@ -2019,7 +2102,7 @@ impl YexApp {
             modal_focus.set_first(&user_response);
 
             ui.add_space(6.0);
-            ui.label(RichText::new("Contraseña").strong());
+            ui.label(RichText::new(s.smb_password).strong());
             ui.add(
                 egui::TextEdit::singleline(&mut state.password)
                     .id_salt("yex_smb_password")
@@ -2029,13 +2112,13 @@ impl YexApp {
             );
 
             ui.add_space(6.0);
-            ui.checkbox(&mut state.remember, "Recordar credenciales en Windows");
+            ui.checkbox(&mut state.remember, s.smb_remember);
 
             if state.pending {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Conectando con el servidor…").weak());
+                    ui.label(RichText::new(s.smb_connecting).weak());
                 });
             }
             if let Some(error) = &state.error {
@@ -2048,13 +2131,13 @@ impl YexApp {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!state.pending, egui::Button::new("Conectar"))
+                    .add_enabled(!state.pending, egui::Button::new(s.dlg_connect_btn))
                     .clicked()
                 {
                     submit = true;
                 }
                 if ui
-                    .add_enabled(!state.pending, egui::Button::new("Cancelar"))
+                    .add_enabled(!state.pending, egui::Button::new(s.cancel))
                     .clicked()
                 {
                     cancel = true;
@@ -2113,18 +2196,15 @@ impl YexApp {
 
         let mut choice: Option<ConflictChoice> = None;
         let mut cancel = false;
+        let lang = self.lang;
+        let s = lang.strings();
 
         let modal = egui::Modal::new(egui::Id::unique("yex_conflict")).show(&self.ctx, |ui| {
             ui.set_width(640.0);
             let mut modal_focus = ModalFocus::default();
-            ui.heading("Conflicto de nombres");
+            ui.heading(s.conflict_title);
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
-                    "Ya existe un elemento llamado «{source_name}» en el destino."
-                ))
-                .strong(),
-            );
+            ui.label(RichText::new(lang.conflict_exists_message(&source_name)).strong());
             ui.add_space(8.0);
 
             egui::Grid::new("yex_conflict_grid")
@@ -2133,11 +2213,11 @@ impl YexApp {
                 .striped(true)
                 .show(ui, |ui| {
                     ui.label("");
-                    ui.label(RichText::new("Origen").strong());
-                    ui.label(RichText::new("Destino").strong());
+                    ui.label(RichText::new(s.conflict_source).strong());
+                    ui.label(RichText::new(s.conflict_destination).strong());
                     ui.end_row();
 
-                    ui.label(RichText::new("Archivo").weak());
+                    ui.label(RichText::new(s.conflict_file).weak());
                     ui.add(egui::Label::new(RichText::new(&source_name).monospace()).truncate())
                         .on_hover_text(state.info.source.display().to_string());
                     ui.add(
@@ -2146,12 +2226,12 @@ impl YexApp {
                     .on_hover_text(state.info.destination.display().to_string());
                     ui.end_row();
 
-                    ui.label(RichText::new("Tamaño").weak());
+                    ui.label(RichText::new(s.col_size).weak());
                     ui.label(format_size(state.info.source_size));
                     ui.label(format_size(state.info.destination_size));
                     ui.end_row();
 
-                    ui.label(RichText::new("Modificado").weak());
+                    ui.label(RichText::new(s.col_modified_short).weak());
                     ui.label(format_full_datetime(state.info.source_modified));
                     ui.label(format_full_datetime(state.info.destination_modified));
                     ui.end_row();
@@ -2159,29 +2239,26 @@ impl YexApp {
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let replace = ui.button(RichText::new("Reemplazar (R)").strong());
+                let replace = ui.button(RichText::new(s.conflict_replace).strong());
                 modal_focus.set_first(&replace);
                 if replace.clicked() {
                     choice = Some(ConflictChoice::Replace);
                 }
-                if ui.button("Omitir (O)").clicked() {
+                if ui.button(s.conflict_skip).clicked() {
                     choice = Some(ConflictChoice::Skip);
                 }
-                if ui.button("Mantener ambos (M)").clicked() {
+                if ui.button(s.conflict_keep_both).clicked() {
                     choice = Some(ConflictChoice::KeepBoth);
                 }
             });
 
             ui.add_space(8.0);
-            ui.checkbox(
-                &mut state.apply_to_all,
-                "Hacer esto para los siguientes conflictos (A)",
-            );
+            ui.checkbox(&mut state.apply_to_all, s.conflict_apply_all);
 
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(6.0);
-            let cancel_button = ui.button("Cancelar operación (Esc)");
+            let cancel_button = ui.button(s.conflict_cancel_op);
             if cancel_button.clicked() {
                 cancel = true;
             }
@@ -2248,49 +2325,33 @@ impl YexApp {
         let mut keep_open = false;
         let mut cancel_and_close = false;
         let mut background = false;
+        let s = self.lang.strings();
 
         let modal =
             egui::Modal::new(egui::Id::unique("yex_close_confirmation")).show(&self.ctx, |ui| {
                 ui.set_width(560.0);
                 let mut modal_focus = ModalFocus::default();
-                ui.heading("Cerrar yex");
+                ui.heading(s.close_title);
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Hay una copia o un movimiento en curso. ¿Qué quieres hacer?")
-                        .strong(),
-                );
+                ui.label(RichText::new(s.close_question).strong());
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Si cierras y continúas en segundo plano, la operación seguirá \
-                             hasta terminar y recibirás una notificación de Windows.",
-                    )
-                    .weak()
-                    .size(10.5),
-                );
+                ui.label(RichText::new(s.close_bg_hint).weak().size(10.5));
                 ui.add_space(10.0);
 
-                let keep = ui.button(RichText::new("Mantener abierta (Esc)").strong());
+                let keep = ui.button(RichText::new(s.close_keep_open).strong());
                 modal_focus.set_first(&keep);
                 if keep.clicked() {
                     keep_open = true;
                 }
-                if ui.button("Cancelar operación y cerrar").clicked() {
+                if ui.button(s.close_cancel_and_close).clicked() {
                     cancel_and_close = true;
                 }
-                if ui
-                    .button("Cerrar ventana y continuar en segundo plano")
-                    .clicked()
-                {
+                if ui.button(s.close_continue_bg).clicked() {
                     background = true;
                 }
 
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Tab o flechas para moverte; Enter o Espacio para elegir.")
-                        .weak()
-                        .size(10.0),
-                );
+                ui.label(RichText::new(s.close_keyboard_hint).weak().size(10.0));
                 modal_focus.finish(ui);
             });
 

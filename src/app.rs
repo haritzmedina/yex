@@ -15,6 +15,7 @@ use crate::fs_ops::{
     self, ConflictChoice, ConflictResponse, DriveInfo, FsMessage, OperationOutcome, TransferMode,
     TransferRequest, VisibilityOptions,
 };
+use crate::i18n::Lang;
 use crate::integrations::{
     self, AvailableIntegrations, DetectedIntegrations, IntegrationAction, IntegrationMessage,
 };
@@ -41,10 +42,7 @@ use crate::ui::trash_bin::TrashBinState;
 use crate::ui::views::{DragPayload, pinned_key};
 use crate::undo::{self, UndoAction};
 use crate::updater::{self, UpdateInfo, UpdateMessage, UpdateStatus};
-use crate::util::{
-    count_elements, count_selected, format_modified, format_size, path_is_within, same_path,
-    user_home,
-};
+use crate::util::{format_modified, format_size, path_is_within, same_path, user_home};
 use crate::watcher::FileWatcher;
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -76,6 +74,8 @@ pub struct YexApp {
     pub(crate) notice: Option<Notice>,
     pub(crate) dark_mode: bool,
     pub(crate) system_dark: bool,
+    pub(crate) system_lang: Lang,
+    pub(crate) lang: Lang,
     pub(crate) settings_open: bool,
     pub(crate) settings_section: SettingsSection,
     pub(crate) importing_pins: bool,
@@ -144,6 +144,8 @@ impl YexApp {
         let session_tabs = config.last_session_tabs.clone();
         let system_dark = detect_system_dark();
         let dark_mode = effective_dark(config.theme, system_dark);
+        let system_lang = Lang::detect_system();
+        let lang = Lang::resolve(config.language, system_lang);
         apply_theme(&ctx, dark_mode);
 
         let (fs_tx, fs_rx) = mpsc::channel();
@@ -186,6 +188,8 @@ impl YexApp {
             notice: None,
             dark_mode,
             system_dark,
+            system_lang,
+            lang,
             settings_open: false,
             settings_section: SettingsSection::default(),
             importing_pins: false,
@@ -607,15 +611,9 @@ impl YexApp {
                             if added > 0 {
                                 self.favorites = favorites_from_config(&self.config);
                                 self.config.save_async();
-                                self.set_notice(
-                                    format!("{} acceso(s) importados desde Windows.", added),
-                                    false,
-                                );
+                                self.set_notice(self.lang.pins_imported_notice(added), false);
                             } else {
-                                self.set_notice(
-                                    "No se encontraron accesos nuevos para importar.",
-                                    false,
-                                );
+                                self.set_notice(self.lang.strings().notice_no_new_pins, false);
                             }
                         }
                         Err(error) => self.set_error(error),
@@ -756,7 +754,7 @@ impl YexApp {
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string());
-                        self.set_notice(format!("Archivo «{name}» creado."), false);
+                        self.set_notice(self.lang.file_created_notice(&name), false);
                         self.record_undo(Some(UndoAction::Create {
                             created: vec![path.clone()],
                         }));
@@ -1016,7 +1014,7 @@ impl YexApp {
     pub(crate) fn run_integration_action(&mut self, action: IntegrationAction) {
         if matches!(action, IntegrationAction::DefenderScan { .. }) {
             if self.defender_scanning {
-                self.set_notice("Ya hay un análisis de Windows Defender en curso.", false);
+                self.set_notice(self.lang.strings().defender_already_running, false);
                 return;
             }
             self.defender_scanning = true;
@@ -1067,28 +1065,25 @@ impl YexApp {
                         self.update_info = Some(info.clone());
                         self.update_status = UpdateStatus::Available;
                         if !silent {
-                            self.set_notice(
-                                format!("Actualización {} disponible.", info.tag),
-                                false,
-                            );
+                            self.set_notice(self.lang.update_available_notice(&info.tag), false);
                         }
                     }
                     Ok(None) => {
                         self.update_info = None;
                         self.update_status = UpdateStatus::UpToDate;
                         if !silent {
-                            self.set_notice("Estás en la última versión.", false);
+                            self.set_notice(self.lang.strings().settings_up_to_date, false);
                         }
                     }
                     Err(error) => {
                         self.update_status = UpdateStatus::Error(error);
                         if !silent {
-                            self.set_error("No se pudo comprobar si hay actualizaciones.");
+                            self.set_error(self.lang.strings().update_check_failed);
                         }
                     }
                 },
                 UpdateMessage::DownloadFailed(error) => {
-                    self.set_error(format!("No se pudo actualizar: {error}"));
+                    self.set_error(self.lang.update_failed_notice(&error));
                     self.update_status = UpdateStatus::Error(error);
                 }
             }
@@ -1107,20 +1102,18 @@ impl YexApp {
     }
 
     pub(crate) fn undo_last(&mut self) {
+        let s = self.lang.strings();
         if self.undo_in_progress {
-            self.set_notice(
-                "Espera a que termine de deshacerse la última acción.",
-                false,
-            );
+            self.set_notice(s.notice_undo_wait, false);
             return;
         }
         let Some(action) = self.undo_stack.pop_back() else {
-            self.set_notice("No hay acciones que deshacer.", false);
+            self.set_notice(s.notice_undo_empty, false);
             return;
         };
 
         self.undo_in_progress = true;
-        self.set_notice("Deshaciendo…", false);
+        self.set_notice(s.notice_undoing, false);
         undo::spawn_undo(self.ctx.clone(), self.fs_tx.clone(), action);
     }
 
@@ -1135,11 +1128,11 @@ impl YexApp {
             if !text.is_empty() {
                 text.push_str(" · ");
             }
-            text.push_str(&format!(
-                "{} error(es). {}",
-                outcome.errors.len(),
-                outcome.errors[0]
-            ));
+            text.push_str(
+                &self
+                    .lang
+                    .operation_errors_suffix(outcome.errors.len(), &outcome.errors[0]),
+            );
             if outcome.cancelled {
                 self.set_notice(text, false);
             } else {
@@ -1157,7 +1150,7 @@ impl YexApp {
         prune_clipboard_paths: Vec<PathBuf>,
     ) -> Option<u64> {
         if self.active_operation.is_some() {
-            self.set_error("Hay una operación en curso. Espera a que termine.");
+            self.set_error(self.lang.strings().notice_op_in_progress);
             return None;
         }
 
@@ -1218,24 +1211,15 @@ impl YexApp {
         } else {
             self.transfer_queue.push_back(queued);
             let queued_count = self.transfer_queue.len();
-            self.set_notice(
-                format!(
-                    "Transferencia añadida a la cola · {} en cola.",
-                    queued_count
-                ),
-                false,
-            );
+            self.set_notice(self.lang.transfer_queued_notice(queued_count), false);
         }
     }
 
     fn start_transfer(&mut self, queued: QueuedTransfer) {
         let op_id = queued.id;
-        let verb = if queued.mode == TransferMode::Copy {
-            "Copiando"
-        } else {
-            "Moviendo"
-        };
-        let title = format!("{verb} {}…", count_elements(queued.sources.len()));
+        let title = self
+            .lang
+            .transfer_title(queued.mode == TransferMode::Copy, queued.sources.len());
         let mode = queued.mode;
         let cancel = Arc::new(AtomicBool::new(false));
         let pause = Arc::new(AtomicBool::new(false));
@@ -1710,7 +1694,7 @@ impl YexApp {
         }
 
         if self.active_operation.is_some() {
-            self.set_error("Hay una operación en curso. Espera a que termine.");
+            self.set_error(self.lang.strings().notice_op_in_progress);
             return;
         }
 
@@ -1719,8 +1703,11 @@ impl YexApp {
             return;
         }
 
-        let Some(op_id) = self.begin_operation("Enviando a la papelera…", false, paths.clone())
-        else {
+        let Some(op_id) = self.begin_operation(
+            self.lang.strings().notice_trashing,
+            false,
+            paths.clone(),
+        ) else {
             return;
         };
 
@@ -1737,8 +1724,11 @@ impl YexApp {
             return;
         }
 
-        let Some(op_id) = self.begin_operation("Eliminando permanentemente…", false, paths.clone())
-        else {
+        let Some(op_id) = self.begin_operation(
+            self.lang.strings().notice_deleting_permanent,
+            false,
+            paths.clone(),
+        ) else {
             return;
         };
 
@@ -1747,7 +1737,7 @@ impl YexApp {
 
     pub(crate) fn open_rename_dialog(&mut self, path: PathBuf) {
         if self.active_operation.is_some() {
-            self.set_error("Hay una operación en curso. Espera a que termine.");
+            self.set_error(self.lang.strings().notice_op_in_progress);
             return;
         }
 
@@ -1769,12 +1759,13 @@ impl YexApp {
         match paths.as_slice() {
             [] => {}
             [path] => self.open_rename_dialog(path.clone()),
-            _ => self.set_error("Selecciona un único elemento para renombrar."),
+            _ => self.set_error(self.lang.strings().notice_rename_single_only),
         }
     }
 
     pub(crate) fn execute_rename(&mut self, path: PathBuf, new_name: String) {
-        let Some(op_id) = self.begin_operation("Renombrando…", false, Vec::new()) else {
+        let Some(op_id) = self.begin_operation(self.lang.strings().notice_renaming, false, Vec::new())
+        else {
             return;
         };
 
@@ -1783,13 +1774,13 @@ impl YexApp {
 
     pub(crate) fn open_new_folder_dialog(&mut self, parent: PathBuf) {
         if self.active_operation.is_some() {
-            self.set_error("Hay una operación en curso. Espera a que termine.");
+            self.set_error(self.lang.strings().notice_op_in_progress);
             return;
         }
 
         self.dialog = Some(Dialog::NewFolder {
             parent,
-            input: "Nueva carpeta".to_owned(),
+            input: self.lang.strings().dlg_new_folder_default.to_owned(),
             error: None,
             focus: true,
         });
@@ -1798,14 +1789,16 @@ impl YexApp {
     pub(crate) fn open_new_notepad_file_dialog(&mut self, parent: PathBuf) {
         self.dialog = Some(Dialog::NewNotepadFile {
             parent,
-            input: "notas.txt".to_owned(),
+            input: self.lang.strings().dlg_new_notepad_default.to_owned(),
             error: None,
             focus: true,
         });
     }
 
     pub(crate) fn execute_create_folder(&mut self, parent: PathBuf, name: String) {
-        let Some(op_id) = self.begin_operation("Creando carpeta…", false, Vec::new()) else {
+        let Some(op_id) =
+            self.begin_operation(self.lang.strings().notice_creating_folder, false, Vec::new())
+        else {
             return;
         };
 
@@ -1842,20 +1835,14 @@ impl YexApp {
         self.favorites = favorites_from_config(&self.config);
         self.config.save_async();
 
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
         let message = if already_pinned {
-            format!(
-                "«{}» eliminado de accesos rápidos.",
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string())
-            )
+            self.lang.pin_removed_notice(&name)
         } else {
-            format!(
-                "«{}» fijado en accesos rápidos.",
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string())
-            )
+            self.lang.pin_added_notice(&name)
         };
         self.set_notice(message, false);
     }
@@ -2251,6 +2238,8 @@ impl YexApp {
         let mut toggle_transfer_panel = false;
         let mut open_update_dialog = false;
         let dark_mode = self.dark_mode;
+        let lang = self.lang;
+        let s = lang.strings();
         let base = surface_base(dark_mode);
         let border = border_color(dark_mode);
 
@@ -2270,11 +2259,7 @@ impl YexApp {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
                         if self.defender_scanning {
-                            ui.label(
-                                RichText::new("Analizando con Windows Defender…")
-                                    .size(12.0)
-                                    .weak(),
-                            );
+                            ui.label(RichText::new(s.status_defender_scanning).size(12.0).weak());
                             status_divider(ui, border);
                         }
 
@@ -2299,14 +2284,14 @@ impl YexApp {
                                         ),
                                 );
                             } else {
-                                ui.label(RichText::new("Preparando…").size(12.0).weak());
+                                ui.label(RichText::new(s.status_preparing).size(12.0).weak());
                             }
                         } else if tab.loading {
-                            ui.label(RichText::new("Leyendo carpeta…").size(12.0).weak());
+                            ui.label(RichText::new(s.view_reading_folder).size(12.0).weak());
                         } else if tab.error.is_some() {
                             let color = ui.visuals().error_fg_color;
                             ui.label(
-                                RichText::new("No se pudo cargar la carpeta")
+                                RichText::new(s.status_folder_load_error)
                                     .size(12.0)
                                     .color(color)
                                     .strong(),
@@ -2314,53 +2299,40 @@ impl YexApp {
                         } else if tab.search.active {
                             if tab.filter.trim().is_empty() {
                                 ui.label(
-                                    RichText::new(
-                                        "Búsqueda recursiva activa. Escribe un término.",
-                                    )
-                                    .size(12.0)
-                                    .weak(),
+                                    RichText::new(s.status_search_active_hint)
+                                        .size(12.0)
+                                        .weak(),
                                 );
                             } else if tab.search.loading {
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Buscando en subcarpetas… {} encontrados",
-                                        tab.search.found
-                                    ))
-                                    .size(12.0)
-                                    .weak(),
+                                    RichText::new(lang.search_status_progress(tab.search.found))
+                                        .size(12.0)
+                                        .weak(),
                                 );
                             } else if tab.search.error.is_some() {
                                 let color = ui.visuals().error_fg_color;
                                 ui.label(
-                                    RichText::new("Error en la búsqueda")
+                                    RichText::new(s.status_search_error)
                                         .size(12.0)
                                         .color(color)
                                         .strong(),
                                 );
                             } else {
                                 let total = tab.search.results.len();
-                                let mut text = if total == 1 {
-                                    "1 resultado en subcarpetas".to_owned()
-                                } else {
-                                    format!("{total} resultados en subcarpetas")
-                                };
+                                let mut text = lang.search_results_in_subfolders(total);
                                 if tab.search.truncated {
-                                    text.push_str(&format!(
-                                        " · límite de {}",
-                                        search::result_limit()
-                                    ));
+                                    text.push_str(
+                                        &lang.search_truncated_suffix(search::result_limit()),
+                                    );
                                 }
                                 if tab.search.errors > 0 {
-                                    text.push_str(&format!(
-                                        " · {} sin acceso",
-                                        tab.search.errors
-                                    ));
+                                    text.push_str(&lang.search_errors_suffix(tab.search.errors));
                                 }
                                 ui.label(RichText::new(text).size(12.0));
                                 if !tab.selected.is_empty() {
                                     status_divider(ui, border);
                                     ui.label(
-                                        RichText::new(count_selected(tab.selected.len()))
+                                        RichText::new(lang.count_selected(tab.selected.len()))
                                             .size(12.0),
                                     );
                                 }
@@ -2369,20 +2341,17 @@ impl YexApp {
                             let total = tab.entries.len();
                             let shown = tab.visible.len();
                             let count_text = if tab.filter.is_empty() {
-                                count_elements(total)
+                                lang.count_elements(total)
                             } else {
-                                format!(
-                                    "{} de {}",
-                                    count_elements(shown),
-                                    count_elements(total)
-                                )
+                                lang.elements_of_total(shown, total)
                             };
                             ui.label(RichText::new(count_text).size(12.0));
 
                             if !tab.selected.is_empty() {
                                 status_divider(ui, border);
                                 ui.label(
-                                    RichText::new(count_selected(tab.selected.len())).size(12.0),
+                                    RichText::new(lang.count_selected(tab.selected.len()))
+                                        .size(12.0),
                                 );
 
                                 let (selected_files, selected_bytes) = tab
@@ -2409,14 +2378,14 @@ impl YexApp {
                             status_divider(ui, border);
                             ui.label(
                                 RichText::new(if self.focused_left {
-                                    "Panel izquierdo"
+                                    s.status_left_pane
                                 } else {
-                                    "Panel derecho"
+                                    s.status_right_pane
                                 })
                                 .weak()
                                 .size(12.0),
                             )
-                            .on_hover_text("F6 cambia el panel activo");
+                            .on_hover_text(s.status_switch_pane_tooltip);
                         }
 
                         if let Some(notice) = &self.notice {
@@ -2442,7 +2411,7 @@ impl YexApp {
                                     .small()
                                     .min_size(Vec2::new(16.0, 16.0)),
                                 )
-                                .on_hover_text("Descartar aviso")
+                                .on_hover_text(s.status_dismiss_notice)
                                 .clicked()
                             {
                                 dismiss_notice = true;
@@ -2460,18 +2429,15 @@ impl YexApp {
                                     let response = ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new(format!(
-                                                    "Actualización {} disponible",
-                                                    info.tag
-                                                ))
-                                                .strong()
-                                                .size(12.0)
-                                                .color(ui.visuals().hyperlink_color),
+                                                RichText::new(lang.update_available_title(&info.tag))
+                                                    .strong()
+                                                    .size(12.0)
+                                                    .color(ui.visuals().hyperlink_color),
                                             )
                                             .frame(false)
                                             .small(),
                                         )
-                                        .on_hover_text("Ver notas y actualizar");
+                                        .on_hover_text(s.status_update_tooltip);
                                     if response.clicked() {
                                         open_update_dialog = true;
                                     }
@@ -2497,21 +2463,15 @@ impl YexApp {
                                             .is_some_and(|info| info.mode == TransferMode::Move)
                                     });
                                     let verb = if active == 0 {
-                                        "Transferencias"
+                                        s.status_transfers
                                     } else if all_copy {
-                                        "Copiando"
+                                        s.status_copying
                                     } else if all_move {
-                                        "Moviendo"
+                                        s.status_moving
                                     } else {
-                                        "Transfiriendo"
+                                        s.status_transferring
                                     };
-                                    let summary = if queued > 0 {
-                                        format!("{verb} {active} · {queued} en cola")
-                                    } else if active > 1 {
-                                        format!("{verb} {active}")
-                                    } else {
-                                        verb.to_owned()
-                                    };
+                                    let summary = lang.transfer_status_summary(verb, active, queued);
                                     let bytes_done: u64 = self
                                         .transfer_active
                                         .iter()
@@ -2532,7 +2492,7 @@ impl YexApp {
                                             ),
                                         )
                                     } else {
-                                        (0.0, "Preparando…".to_owned())
+                                        (0.0, s.status_preparing.to_owned())
                                     };
 
                                     if status_transfer_indicator(
@@ -2541,6 +2501,7 @@ impl YexApp {
                                         &progress_text,
                                         fraction,
                                         dark_mode,
+                                        s.status_transfer_panel_tooltip,
                                     )
                                     .clicked()
                                     {
@@ -2581,6 +2542,8 @@ impl YexApp {
 
         let mut close = false;
         let dark_mode = self.dark_mode;
+        let lang = self.lang;
+        let s = lang.strings();
         let base = surface_base(dark_mode);
         let selection_count = self.active().selected.len();
 
@@ -2596,7 +2559,7 @@ impl YexApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("VISTA PREVIA").size(11.0).weak());
+                    ui.label(RichText::new(s.preview_title).size(11.0).weak());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
@@ -2605,7 +2568,7 @@ impl YexApp {
                                     .small()
                                     .min_size(Vec2::new(18.0, 18.0)),
                             )
-                            .on_hover_text("Cerrar vista previa (Alt+P)")
+                            .on_hover_text(s.preview_close_tooltip)
                             .clicked()
                         {
                             close = true;
@@ -2627,13 +2590,13 @@ impl YexApp {
                             .as_ref()
                             .and_then(|path| path.file_name())
                             .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Archivo".to_owned());
-                        ui.label(RichText::new(format!("Cargando «{name}»…")).weak());
+                            .unwrap_or_else(|| s.kind_file.to_owned());
+                        ui.label(RichText::new(lang.preview_loading_file(&name)).weak());
                     });
                 } else if let Some(error) = &self.preview.error {
                     let error_color = ui.visuals().error_fg_color;
                     ui.label(
-                        RichText::new("No se pudo cargar la vista previa")
+                        RichText::new(s.preview_error_title)
                             .color(error_color)
                             .strong(),
                     );
@@ -2659,21 +2622,12 @@ impl YexApp {
                     .on_hover_text(data.path.display().to_string());
                     ui.add_space(8.0);
 
-                    let size_text = if data.is_dir {
-                        "Tamaño: — (carpeta)".to_owned()
-                    } else {
-                        format!(
-                            "Tamaño: {} ({} bytes)",
-                            format_size(data.size),
-                            data.size
-                        )
-                    };
+                    let size_text = lang.format_preview_size(data.size, data.is_dir);
                     ui.label(RichText::new(size_text).weak());
                     ui.label(
-                        RichText::new(format!(
-                            "Modificado: {}",
-                            format_modified(data.modified)
-                        ))
+                        RichText::new(
+                            lang.format_preview_modified(&format_modified(data.modified)),
+                        )
                         .weak(),
                     );
                     ui.add_space(6.0);
@@ -2684,7 +2638,7 @@ impl YexApp {
                         PreviewContent::Text { text, truncated } => {
                             if *truncated {
                                 ui.label(
-                                    RichText::new("Mostrando los primeros 64 KB.")
+                                    RichText::new(s.preview_truncated_notice)
                                         .weak()
                                         .size(10.5),
                                 );
@@ -2730,57 +2684,35 @@ impl YexApp {
                                     .size(10.5),
                                 );
                             } else {
-                                ui.label(
-                                    RichText::new("Preparando la imagen…").weak(),
-                                );
+                                ui.label(RichText::new(s.preview_preparing_image).weak());
                             }
                         }
                         PreviewContent::Metadata => {
                             if data.is_dir {
-                                ui.label(
-                                    RichText::new(
-                                        "Carpeta: no hay una previsualización de contenido.",
-                                    )
-                                    .weak(),
-                                );
+                                ui.label(RichText::new(s.preview_folder_no_content).weak());
                             } else {
-                                ui.label(
-                                    RichText::new(
-                                        "Sin previsualización. Se muestran los metadatos del archivo.",
-                                    )
-                                    .weak(),
-                                );
+                                ui.label(RichText::new(s.preview_metadata_only).weak());
                             }
                         }
                     }
                 } else if selection_count == 0 {
                     ui.add_space((ui.available_height() * 0.25).max(24.0));
                     ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("Selecciona un archivo para previsualizarlo.")
-                                .weak(),
-                        );
+                        ui.label(RichText::new(s.preview_select_file).weak());
                     });
                 } else if selection_count == 1 {
                     ui.add_space((ui.available_height() * 0.25).max(24.0));
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("Preparando la vista previa…").weak());
+                        ui.label(RichText::new(s.preview_preparing).weak());
                     });
                 } else {
                     ui.add_space((ui.available_height() * 0.25).max(24.0));
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new(format!(
-                                "{} elementos seleccionados.",
-                                selection_count
-                            ))
-                            .weak(),
+                            RichText::new(lang.preview_selected_count(selection_count)).weak(),
                         );
                         ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Selecciona un único elemento para ver su vista previa.")
-                                .weak(),
-                        );
+                        ui.label(RichText::new(s.preview_select_single).weak());
                     });
                 }
             });
@@ -2930,6 +2862,7 @@ impl YexApp {
             .map(|info| info.mode)
             .unwrap_or(TransferMode::Copy);
         let hwnd = self.window_hwnd;
+        let lang = self.lang;
 
         let spawned = std::thread::Builder::new()
             .name("yex-background-close".to_owned())
@@ -2941,27 +2874,28 @@ impl YexApp {
                 let total = total.load(AtomicOrdering::Relaxed);
                 let failures = failures.load(AtomicOrdering::Relaxed);
                 let moving = mode == TransferMode::Move;
+                let s = lang.strings();
                 let title = if failures > 0 {
                     if moving {
-                        "Error al mover"
+                        s.bg_move_error_title
                     } else {
-                        "Error al copiar"
+                        s.bg_copy_error_title
                     }
                 } else if moving {
-                    "Movimiento completado"
+                    s.bg_move_done_title
                 } else {
-                    "Copia completada"
+                    s.bg_copy_done_title
                 };
                 let body = if total <= 1 {
                     if failures > 0 {
-                        "La transferencia no se completó correctamente.".to_owned()
+                        s.bg_transfer_error_body.to_owned()
                     } else {
-                        "Transferencia completada.".to_owned()
+                        s.bg_transfer_done_body.to_owned()
                     }
                 } else if failures > 0 {
-                    format!("{failures} de {total} transferencias con error.")
+                    lang.bg_transfer_multi_error(failures, total)
                 } else {
-                    format!("{total} transferencias completadas.")
+                    lang.bg_transfer_multi_done(total)
                 };
 
                 crate::taskbar::notify_native(hwnd, title, &body, failures > 0);
@@ -2970,7 +2904,7 @@ impl YexApp {
             });
 
         if spawned.is_err() {
-            self.set_error("No se pudo iniciar el cierre en segundo plano.");
+            self.set_error(self.lang.strings().notice_bg_close_failed);
             return;
         }
 
@@ -3200,6 +3134,7 @@ fn status_transfer_indicator(
     progress_text: &str,
     fraction: f32,
     dark_mode: bool,
+    tooltip: &str,
 ) -> egui::Response {
     let summary_galley = ui.painter().layout_no_wrap(
         summary.to_owned(),
@@ -3287,7 +3222,7 @@ fn status_transfer_indicator(
     });
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Mostrar u ocultar el panel de transferencias")
+        .on_hover_text(tooltip)
 }
 
 #[cfg(test)]

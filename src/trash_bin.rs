@@ -9,6 +9,8 @@ use eframe::egui;
 use trash::TrashItem;
 use trash::os_limited;
 
+use crate::i18n::Lang;
+
 #[derive(Clone, Copy, Debug)]
 pub enum TrashSize {
     Bytes(u64),
@@ -47,43 +49,44 @@ pub fn spawn_list(ctx: egui::Context, tx: Sender<TrashBinMessage>) {
     });
 }
 
-pub fn spawn_restore(ctx: egui::Context, tx: Sender<TrashBinMessage>, items: Vec<TrashItem>) {
+pub fn spawn_restore(
+    ctx: egui::Context,
+    tx: Sender<TrashBinMessage>,
+    items: Vec<TrashItem>,
+    lang: Lang,
+) {
     thread::spawn(move || {
         let count = items.len();
         let result = os_limited::restore_all(items)
-            .map_err(|err| format!("No se pudieron restaurar los elementos: {err}"));
-        let summary = if count == 1 {
-            "1 elemento restaurado.".to_owned()
-        } else {
-            format!("{count} elementos restaurados.")
-        };
+            .map_err(|err| format!("{err}"));
+        let summary = lang.trash_restored_summary(count);
         let _ = tx.send(TrashBinMessage::ActionFinished { summary, result });
         ctx.request_repaint();
     });
 }
 
-pub fn spawn_purge(ctx: egui::Context, tx: Sender<TrashBinMessage>, items: Vec<TrashItem>) {
+pub fn spawn_purge(
+    ctx: egui::Context,
+    tx: Sender<TrashBinMessage>,
+    items: Vec<TrashItem>,
+    lang: Lang,
+) {
     thread::spawn(move || {
         let count = items.len();
         let result = os_limited::purge_all(items.iter())
-            .map_err(|err| format!("No se pudieron eliminar los elementos: {err}"));
-        let summary = if count == 1 {
-            "1 elemento eliminado permanentemente.".to_owned()
-        } else {
-            format!("{count} elementos eliminados permanentemente.")
-        };
+            .map_err(|err| format!("{err}"));
+        let summary = lang.trash_purged_summary(count);
         let _ = tx.send(TrashBinMessage::ActionFinished { summary, result });
         ctx.request_repaint();
     });
 }
 
-pub fn spawn_empty(ctx: egui::Context, tx: Sender<TrashBinMessage>) {
+pub fn spawn_empty(ctx: egui::Context, tx: Sender<TrashBinMessage>, lang: Lang) {
     thread::spawn(move || {
         let result = empty_recycle_bin();
         let summary = match &result {
-            Ok(count) if *count == 1 => "1 elemento eliminado permanentemente.".to_owned(),
-            Ok(count) => format!("{count} elementos eliminados permanentemente."),
-            Err(_) => "No se pudo vaciar la papelera.".to_owned(),
+            Ok(count) => lang.trash_purged_summary(*count),
+            Err(_) => String::new(),
         };
         let result = result.map(|_| ());
         let _ = tx.send(TrashBinMessage::ActionFinished { summary, result });

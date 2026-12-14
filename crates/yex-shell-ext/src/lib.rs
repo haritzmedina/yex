@@ -15,6 +15,7 @@ use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY,
     E_POINTER, HMODULE, S_FALSE, S_OK,
 };
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Com::{
     CoTaskMemAlloc, CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl,
 };
@@ -30,9 +31,35 @@ use windows::core::{BOOL, Error, GUID, HRESULT, IUnknown, Interface, PWSTR, Ref,
 /// `{9F4E2B61-7C3A-4D85-A1B2-6E8F0C4D9A31}`
 pub const CLSID_OPEN_WITH_YEX: GUID = GUID::from_u128(0x9f4e_2b61_7c3a_4d85_a1b2_6e8f_0c4d_9a31);
 
-const COMMAND_TITLE: &str = "Abrir con yex";
-const COMMAND_TOOLTIP: &str = "Abrir esta carpeta con yex";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn localized_title_for_lang_id(lang_id: u16) -> &'static str {
+    match lang_id & 0x03FF {
+        0x0A => "Abrir con yex",
+        0x2D => "Ireki yex-ekin",
+        0x0C => "Ouvrir avec yex",
+        0x07 => "Mit yex öffnen",
+        0x16 => "Abrir com yex",
+        0x10 => "Apri con yex",
+        _ => "Open with yex",
+    }
+}
+
+fn localized_tooltip_for_lang_id(lang_id: u16) -> &'static str {
+    match lang_id & 0x03FF {
+        0x0A => "Abrir esta carpeta con yex",
+        0x2D => "Ireki karpeta hau yex-ekin",
+        0x0C => "Ouvrir ce dossier avec yex",
+        0x07 => "Diesen Ordner mit yex öffnen",
+        0x16 => "Abrir esta pasta com yex",
+        0x10 => "Apri questa cartella con yex",
+        _ => "Open this folder with yex",
+    }
+}
+
+fn current_ui_lang_id() -> u16 {
+    unsafe { GetUserDefaultUILanguage() }
+}
 
 static DLL_MODULE: AtomicUsize = AtomicUsize::new(0);
 static OBJECT_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -159,7 +186,7 @@ impl Drop for OpenWithYexCommand {
 
 impl IExplorerCommand_Impl for OpenWithYexCommand_Impl {
     fn GetTitle(&self, _psiitemarray: Ref<'_, IShellItemArray>) -> Result<PWSTR> {
-        alloc_co_task_mem_wide(COMMAND_TITLE)
+        alloc_co_task_mem_wide(localized_title_for_lang_id(current_ui_lang_id()))
     }
 
     fn GetIcon(&self, _psiitemarray: Ref<'_, IShellItemArray>) -> Result<PWSTR> {
@@ -168,7 +195,7 @@ impl IExplorerCommand_Impl for OpenWithYexCommand_Impl {
     }
 
     fn GetToolTip(&self, _psiitemarray: Ref<'_, IShellItemArray>) -> Result<PWSTR> {
-        alloc_co_task_mem_wide(COMMAND_TOOLTIP)
+        alloc_co_task_mem_wide(localized_tooltip_for_lang_id(current_ui_lang_id()))
     }
 
     fn GetCanonicalName(&self) -> Result<GUID> {
@@ -300,12 +327,30 @@ mod tests {
     }
 
     #[test]
+    fn localized_strings_cover_supported_languages_with_english_fallback() {
+        assert_eq!(localized_title_for_lang_id(0x0409), "Open with yex");
+        assert_eq!(localized_title_for_lang_id(0x0C0A), "Abrir con yex");
+        assert_eq!(localized_title_for_lang_id(0x042D), "Ireki yex-ekin");
+        assert_eq!(localized_title_for_lang_id(0x040C), "Ouvrir avec yex");
+        assert_eq!(localized_title_for_lang_id(0x0407), "Mit yex öffnen");
+        assert_eq!(localized_title_for_lang_id(0x0416), "Abrir com yex");
+        assert_eq!(localized_title_for_lang_id(0x0410), "Apri con yex");
+        assert_eq!(localized_title_for_lang_id(0x0411), "Open with yex");
+
+        assert_eq!(localized_tooltip_for_lang_id(0x0409), "Open this folder with yex");
+        assert_eq!(localized_tooltip_for_lang_id(0x0C0A), "Abrir esta carpeta con yex");
+        assert_eq!(localized_tooltip_for_lang_id(0x0407), "Diesen Ordner mit yex öffnen");
+        assert_eq!(localized_tooltip_for_lang_id(0x0410), "Apri questa cartella con yex");
+    }
+
+    #[test]
     fn alloc_co_task_mem_wide_roundtrip() {
-        let pwstr = alloc_co_task_mem_wide(COMMAND_TITLE).expect("debe asignar cadena COM");
+        let expected = localized_title_for_lang_id(current_ui_lang_id());
+        let pwstr = alloc_co_task_mem_wide(expected).expect("debe asignar cadena COM");
         unsafe {
             let text = pwstr.to_string().expect("UTF-16 válido");
             CoTaskMemFree(Some(pwstr.0.cast()));
-            assert_eq!(text, COMMAND_TITLE);
+            assert_eq!(text, expected);
         }
     }
 
@@ -330,11 +375,12 @@ mod tests {
                 .expect("debe crear IExplorerCommand")
         };
 
+        let expected_title = localized_title_for_lang_id(current_ui_lang_id());
         unsafe {
             let title = command.GetTitle(None).expect("GetTitle");
             let title_str = title.to_string().expect("UTF-16 válido");
             CoTaskMemFree(Some(title.0.cast()));
-            assert_eq!(title_str, COMMAND_TITLE);
+            assert_eq!(title_str, expected_title);
 
             assert_eq!(command.GetCanonicalName().expect("GetCanonicalName"), CLSID_OPEN_WITH_YEX);
             assert_eq!(command.GetState(None, false).expect("GetState"), ECS_ENABLED.0 as u32);

@@ -11,12 +11,13 @@ use egui_extras::{Column, TableBuilder};
 use crate::app::YexApp;
 use crate::config::{ColumnSettings, ViewMode};
 use crate::fs_ops::EntryInfo;
+use crate::i18n::Lang;
 use crate::integrations::{self, AvailableIntegrations, IntegrationAction, TerminalShell};
 use crate::state::tab::{ContextAction, Marquee, SortColumn, Tab, TabAction, TabUiOptions};
 use crate::thumbnails::{self, ThumbnailCache};
 use crate::ui::icons::{paint_entry_icon, paint_sort_indicator};
 use crate::ui::theme::{content_bg, pane_frame};
-use crate::util::{format_optional_datetime, format_size, path_key, path_kind_label, same_volume};
+use crate::util::{format_optional_datetime, format_size, path_key, same_volume};
 
 const ROW_HEIGHT: f32 = 27.0;
 const HEADER_HEIGHT: f32 = 30.0;
@@ -101,6 +102,7 @@ pub(crate) struct FolderMenuOptions<'a> {
     pub(crate) has_clipboard: bool,
     pub(crate) pinned: bool,
     pub(crate) integrations: &'a AvailableIntegrations,
+    pub(crate) lang: Lang,
     pub(crate) show_open: bool,
     pub(crate) show_pin: bool,
     pub(crate) show_refresh: bool,
@@ -112,15 +114,16 @@ pub(crate) fn folder_context_menu(
     options: &FolderMenuOptions<'_>,
 ) -> Option<ContextAction> {
     let mut action = None;
+    let s = options.lang.strings();
 
-    if options.show_open && ui.button("Abrir").clicked() {
+    if options.show_open && ui.button(s.open).clicked() {
         action = Some(ContextAction::Open {
             path: dir.to_path_buf(),
             is_dir: true,
         });
         ui.close();
     }
-    if ui.button("Abrir en nueva pestaña").clicked() {
+    if ui.button(s.open_new_tab).clicked() {
         action = Some(ContextAction::OpenNewTab {
             path: dir.to_path_buf(),
         });
@@ -128,15 +131,15 @@ pub(crate) fn folder_context_menu(
     }
 
     ui.separator();
-    ui.menu_button("Nuevo", |ui| {
-        if ui.button("Carpeta nueva").clicked() {
+    ui.menu_button(s.ctx_new, |ui| {
+        if ui.button(s.ctx_new_folder).clicked() {
             action = Some(ContextAction::NewFolder {
                 parent: dir.to_path_buf(),
             });
             ui.close();
         }
         if options.integrations.notepad_plus_plus.is_some()
-            && ui.button("Archivo nuevo con Notepad++").clicked()
+            && ui.button(s.ctx_new_notepad_file).clicked()
         {
             action = Some(ContextAction::NewNotepadFile {
                 parent: dir.to_path_buf(),
@@ -144,7 +147,7 @@ pub(crate) fn folder_context_menu(
             ui.close();
         }
     });
-    if options.has_clipboard && ui.button("Pegar").clicked() {
+    if options.has_clipboard && ui.button(s.ctx_paste).clicked() {
         action = Some(ContextAction::Paste {
             target_dir: dir.to_path_buf(),
         });
@@ -152,17 +155,17 @@ pub(crate) fn folder_context_menu(
     }
 
     ui.separator();
-    if ui.button("Copiar ruta").clicked() {
+    if ui.button(s.ctx_copy_path).clicked() {
         action = Some(ContextAction::CopyPath(vec![dir.to_path_buf()]));
         ui.close();
     }
     if options.integrations.terminal {
-        ui.menu_button("Terminal", |ui| {
+        ui.menu_button(s.ctx_terminal, |ui| {
             for (label, shell) in [
                 ("CMD", TerminalShell::Cmd),
                 ("PowerShell", TerminalShell::PowerShell),
-                ("CMD (Administrador)", TerminalShell::CmdAdmin),
-                ("PowerShell (Administrador)", TerminalShell::PowerShellAdmin),
+                (s.ctx_cmd_admin, TerminalShell::CmdAdmin),
+                (s.ctx_powershell_admin, TerminalShell::PowerShellAdmin),
             ] {
                 if ui.button(label).clicked() {
                     action = Some(ContextAction::Integration(IntegrationAction::Terminal {
@@ -175,7 +178,7 @@ pub(crate) fn folder_context_menu(
         });
     }
     if let Some(exe) = &options.integrations.vscode
-        && ui.button("Abrir en VS Code").clicked()
+        && ui.button(s.ctx_open_in_vscode).clicked()
     {
         action = Some(ContextAction::Integration(IntegrationAction::VsCode {
             exe: exe.clone(),
@@ -187,21 +190,17 @@ pub(crate) fn folder_context_menu(
     ui.separator();
     if options.show_pin
         && ui
-            .button(if options.pinned {
-                "Desfijar de accesos rápidos"
-            } else {
-                "Fijar en accesos rápidos"
-            })
+            .button(if options.pinned { s.ctx_unpin } else { s.ctx_pin })
             .clicked()
     {
         action = Some(ContextAction::TogglePin(dir.to_path_buf()));
         ui.close();
     }
-    if ui.button("Propiedades").clicked() {
+    if ui.button(s.properties).clicked() {
         action = Some(ContextAction::Properties(dir.to_path_buf()));
         ui.close();
     }
-    if options.show_refresh && ui.button("Actualizar").clicked() {
+    if options.show_refresh && ui.button(s.refresh).clicked() {
         action = Some(ContextAction::Refresh);
         ui.close();
     }
@@ -227,6 +226,7 @@ impl YexApp {
             columns: &columns,
             pinned: &pinned_keys,
             integrations: &integrations,
+            lang: self.lang,
         };
         let dark_mode = self.dark_mode;
         let content = content_bg(dark_mode);
@@ -321,7 +321,12 @@ impl YexApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).size(12.5).strong());
                 if focused {
-                    ui.label(RichText::new("ACTIVO").size(9.0).strong().color(accent));
+                    ui.label(
+                        RichText::new(options.lang.strings().pane_active_badge)
+                            .size(9.0)
+                            .strong()
+                            .color(accent),
+                    );
                 }
             });
             ui.add(egui::Label::new(RichText::new(&path).monospace().size(10.0).weak()).truncate())
@@ -367,11 +372,7 @@ impl YexApp {
             painter.text(
                 pane_rect.center_bottom() - Vec2::new(0.0, 14.0),
                 Align2::CENTER_BOTTOM,
-                format!(
-                    "Suelta para {} en {}",
-                    if copy { "copiar" } else { "mover" },
-                    current_dir.display()
-                ),
+                options.lang.drop_hint(copy, &current_dir),
                 FontId::proportional(12.0),
                 ui.visuals().strong_text_color(),
             );
@@ -433,12 +434,15 @@ impl Tab {
         options: &TabUiOptions<'_>,
         thumbnails: &mut ThumbnailCache,
     ) -> Option<TabAction> {
+        let lang = options.lang;
+        let s = lang.strings();
+
         if self.loading {
             ui.add_space((ui.available_height() * 0.30).max(24.0));
             ui.vertical_centered(|ui| {
                 ui.spinner();
                 ui.add_space(6.0);
-                ui.label(RichText::new("Leyendo carpeta…").weak());
+                ui.label(RichText::new(s.view_reading_folder).weak());
             });
             return None;
         }
@@ -448,15 +452,11 @@ impl Tab {
             let error_color = ui.visuals().error_fg_color;
             ui.add_space((ui.available_height() * 0.22).max(20.0));
             ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new("No se pudo abrir la carpeta")
-                        .size(16.0)
-                        .strong(),
-                );
+                ui.label(RichText::new(s.view_folder_open_error).size(16.0).strong());
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(error).color(error_color)).wrap());
                 ui.add_space(10.0);
-                if ui.button("Reintentar").clicked() {
+                if ui.button(s.retry).clicked() {
                     retry = true;
                 }
             });
@@ -468,7 +468,7 @@ impl Tab {
                 let error_color = ui.visuals().error_fg_color;
                 ui.add_space((ui.available_height() * 0.26).max(24.0));
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("No se pudo completar la búsqueda").strong());
+                    ui.label(RichText::new(s.view_search_error).strong());
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(RichText::new(error).color(error_color)).wrap());
                 });
@@ -478,15 +478,9 @@ impl Tab {
             if self.filter.trim().is_empty() {
                 ui.add_space((ui.available_height() * 0.28).max(24.0));
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Buscar en esta carpeta y sus subcarpetas").strong());
+                    ui.label(RichText::new(s.view_search_prompt_title).strong());
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "Escribe en el cuadro de búsqueda. Se respetan las reglas de \
-                             .gitignore y se omiten los archivos ocultos.",
-                        )
-                        .weak(),
-                    );
+                    ui.label(RichText::new(s.view_search_prompt_body).weak());
                 });
                 return None;
             }
@@ -497,27 +491,17 @@ impl Tab {
                     ui.spinner();
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!(
-                            "Buscando «{}»… {} encontrados",
-                            self.filter.trim(),
-                            self.search.found
-                        ))
-                        .weak(),
+                        RichText::new(lang.search_progress(self.filter.trim(), self.search.found))
+                            .weak(),
                     );
                 });
                 return None;
             }
 
             if self.search.results.is_empty() {
-                let mut message = format!(
-                    "No se encontraron coincidencias para «{}».",
-                    self.filter.trim()
-                );
+                let mut message = lang.search_no_matches(self.filter.trim());
                 if self.search.errors > 0 {
-                    message.push_str(&format!(
-                        " {} carpeta(s) no se pudieron leer.",
-                        self.search.errors
-                    ));
+                    message.push_str(&lang.search_unreadable_folders(self.search.errors));
                 }
                 ui.add_space((ui.available_height() * 0.30).max(24.0));
                 ui.vertical_centered(|ui| {
@@ -555,6 +539,7 @@ impl Tab {
                 has_clipboard: options.has_clipboard,
                 pinned: options.pinned.contains(&pinned_key(&current_dir)),
                 integrations: options.integrations,
+                lang: options.lang,
                 show_open: false,
                 show_pin: false,
                 show_refresh: true,
@@ -581,10 +566,12 @@ impl Tab {
         ui: &mut egui::Ui,
         options: &TabUiOptions<'_>,
     ) -> Option<TabAction> {
+        let lang = options.lang;
+        let s = lang.strings();
         let message = if self.filter.is_empty() {
-            "Esta carpeta está vacía.".to_owned()
+            s.view_empty_folder.to_owned()
         } else {
-            format!("No hay coincidencias para «{}».", self.filter)
+            lang.filter_no_matches(&self.filter)
         };
         let current_dir = self.current_dir.clone();
 
@@ -605,7 +592,7 @@ impl Tab {
             painter.text(
                 rect.center() + Vec2::new(0.0, 14.0),
                 Align2::CENTER_CENTER,
-                "Clic derecho para más opciones",
+                s.view_empty_right_click_hint,
                 FontId::proportional(11.0),
                 ui.visuals().weak_text_color(),
             );
@@ -617,6 +604,7 @@ impl Tab {
                 has_clipboard: options.has_clipboard,
                 pinned: options.pinned.contains(&pinned_key(&current_dir)),
                 integrations: options.integrations,
+                lang,
                 show_open: false,
                 show_pin: true,
                 show_refresh: true,
@@ -751,15 +739,17 @@ impl Tab {
         let current_dir = &self.current_dir;
         let row_height = if search_active { 36.0 } else { ROW_HEIGHT };
 
+        let s = options.lang.strings();
         table
             .header(HEADER_HEIGHT, |mut header| {
                 header.col(|ui| {
                     if sort_header(
                         ui,
-                        "Nombre",
+                        s.col_name,
                         name_sort,
                         false,
                         columns,
+                        options.lang,
                         &mut pending_columns,
                     ) {
                         sort_click = Some(SortColumn::Name);
@@ -767,8 +757,15 @@ impl Tab {
                 });
                 if columns.size {
                     header.col(|ui| {
-                        if sort_header(ui, "Tamaño", size_sort, true, columns, &mut pending_columns)
-                        {
+                        if sort_header(
+                            ui,
+                            s.col_size,
+                            size_sort,
+                            true,
+                            columns,
+                            options.lang,
+                            &mut pending_columns,
+                        ) {
                             sort_click = Some(SortColumn::Size);
                         }
                     });
@@ -778,13 +775,14 @@ impl Tab {
                         if sort_header(
                             ui,
                             if compact {
-                                "Modificado"
+                                s.col_modified_short
                             } else {
-                                "Fecha de modificación"
+                                s.col_modified_long
                             },
                             modified_sort,
                             true,
                             columns,
+                            options.lang,
                             &mut pending_columns,
                         ) {
                             sort_click = Some(SortColumn::Modified);
@@ -796,13 +794,14 @@ impl Tab {
                         if sort_header(
                             ui,
                             if compact {
-                                "Creado"
+                                s.col_created_short
                             } else {
-                                "Fecha de creación"
+                                s.col_created_long
                             },
                             created_sort,
                             true,
                             columns,
+                            options.lang,
                             &mut pending_columns,
                         ) {
                             sort_click = Some(SortColumn::Created);
@@ -811,8 +810,15 @@ impl Tab {
                 }
                 if columns.kind {
                     header.col(|ui| {
-                        if sort_header(ui, "Tipo", kind_sort, false, columns, &mut pending_columns)
-                        {
+                        if sort_header(
+                            ui,
+                            s.col_kind,
+                            kind_sort,
+                            false,
+                            columns,
+                            options.lang,
+                            &mut pending_columns,
+                        ) {
                             sort_click = Some(SortColumn::Kind);
                         }
                     });
@@ -933,7 +939,7 @@ impl Tab {
 
                     if columns.kind {
                         row.col(|ui| {
-                            ui.label(entry_kind_label(entry));
+                            ui.label(entry_kind_label(entry, options.lang));
                         });
                     }
 
@@ -1444,7 +1450,7 @@ impl Tab {
                                 color,
                             );
                             let size_text = if entry.is_dir {
-                                "Carpeta".to_owned()
+                                options.lang.strings().kind_folder.to_owned()
                             } else {
                                 format_size(entry.size)
                             };
@@ -1724,14 +1730,17 @@ fn is_known_extension(extension: &str) -> bool {
         .any(|known| extension.eq_ignore_ascii_case(known))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sort_header(
     ui: &mut egui::Ui,
     label: &str,
     sorted: Option<bool>,
     right_aligned: bool,
     columns: ColumnSettings,
+    lang: Lang,
     pending_columns: &mut Option<ColumnSettings>,
 ) -> bool {
+    let s = lang.strings();
     let response = if right_aligned {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -1766,22 +1775,22 @@ fn sort_header(
     };
 
     response.context_menu(|ui| {
-        ui.label(RichText::new("Columnas visibles").strong());
+        ui.label(RichText::new(s.col_visible_columns).strong());
         let mut next = columns;
         let mut changed = false;
-        changed |= ui.checkbox(&mut next.size, "Tamaño").changed();
+        changed |= ui.checkbox(&mut next.size, s.col_size).changed();
         changed |= ui
-            .checkbox(&mut next.modified, "Fecha de modificación")
+            .checkbox(&mut next.modified, s.col_modified_long)
             .changed();
         changed |= ui
-            .checkbox(&mut next.created, "Fecha de creación")
+            .checkbox(&mut next.created, s.col_created_long)
             .changed();
-        changed |= ui.checkbox(&mut next.kind, "Tipo").changed();
+        changed |= ui.checkbox(&mut next.kind, s.col_kind).changed();
         if changed {
             *pending_columns = Some(next);
         }
         ui.separator();
-        if ui.button("Restablecer columnas").clicked() {
+        if ui.button(s.col_reset_columns).clicked() {
             *pending_columns = Some(ColumnSettings::default());
             ui.close();
         }
@@ -1790,8 +1799,8 @@ fn sort_header(
     response.clicked()
 }
 
-fn entry_kind_label(entry: &EntryInfo) -> String {
-    path_kind_label(&entry.path, entry.is_dir)
+fn entry_kind_label(entry: &EntryInfo, lang: Lang) -> String {
+    lang.path_kind_label(&entry.path, entry.is_dir)
 }
 
 fn selected_context_paths(
@@ -1847,8 +1856,10 @@ fn entry_integration_menu(
     entry: &EntryInfo,
     current_dir: &Path,
     integrations: &AvailableIntegrations,
+    lang: Lang,
 ) -> Option<ContextAction> {
     let mut action: Option<IntegrationAction> = None;
+    let s = lang.strings();
     let archive = !entry.is_dir && integrations::is_archive(&entry.path);
 
     if archive && integrations.seven_zip_available()
@@ -1857,7 +1868,7 @@ fn entry_integration_menu(
         ui.menu_button("7-Zip", |ui| {
             if archive {
                 if let Some(exe) = &integrations.seven_zip_fm
-                    && ui.button("Abrir comprimido").clicked()
+                    && ui.button(s.ctx_7z_open).clicked()
                 {
                     action = Some(IntegrationAction::SevenZipOpen {
                         exe: exe.clone(),
@@ -1866,7 +1877,7 @@ fn entry_integration_menu(
                     ui.close();
                 }
                 if let Some(exe) = &integrations.seven_zip_g {
-                    if ui.button("Extraer aquí").clicked() {
+                    if ui.button(s.ctx_7z_extract_here).clicked() {
                         action = Some(IntegrationAction::SevenZipExtractHere {
                             exe: exe.clone(),
                             archive: entry.path.clone(),
@@ -1875,7 +1886,7 @@ fn entry_integration_menu(
                         ui.close();
                     }
                     let folder = integrations::archive_stem(&entry.path);
-                    if ui.button(format!("Extraer en «{folder}»")).clicked() {
+                    if ui.button(lang.seven_zip_extract_to(&folder)).clicked() {
                         action = Some(IntegrationAction::SevenZipExtractTo {
                             exe: exe.clone(),
                             archive: entry.path.clone(),
@@ -1886,7 +1897,7 @@ fn entry_integration_menu(
                 }
             } else if let Some(exe) = &integrations.seven_zip_g {
                 let archive_name = integrations::archive_name(&entry.path);
-                if ui.button(format!("Añadir a «{archive_name}»")).clicked() {
+                if ui.button(lang.seven_zip_add_to(&archive_name)).clicked() {
                     action = Some(IntegrationAction::SevenZipAdd {
                         exe: exe.clone(),
                         archive: current_dir.join(&archive_name),
@@ -1894,7 +1905,7 @@ fn entry_integration_menu(
                     });
                     ui.close();
                 }
-                if ui.button("Añadir al archivo…").clicked() {
+                if ui.button(s.ctx_7z_add_wizard).clicked() {
                     action = Some(IntegrationAction::SevenZipAddWizard {
                         exe: exe.clone(),
                         source: entry.path.clone(),
@@ -1907,7 +1918,7 @@ fn entry_integration_menu(
 
     if !entry.is_dir
         && let Some(exe) = &integrations.notepad_plus_plus
-        && ui.button("Editar con Notepad++").clicked()
+        && ui.button(s.ctx_edit_notepad).clicked()
     {
         action = Some(IntegrationAction::NotepadPlusPlus {
             exe: exe.clone(),
@@ -1919,14 +1930,14 @@ fn entry_integration_menu(
         && let Some(exe) = &integrations.vlc
     {
         ui.menu_button("VLC", |ui| {
-            if ui.button("Reproducir con VLC").clicked() {
+            if ui.button(s.ctx_vlc_play).clicked() {
                 action = Some(IntegrationAction::VlcPlay {
                     exe: exe.clone(),
                     target: entry.path.clone(),
                 });
                 ui.close();
             }
-            if ui.button("Añadir a la lista de VLC").clicked() {
+            if ui.button(s.ctx_vlc_enqueue).clicked() {
                 action = Some(IntegrationAction::VlcEnqueue {
                     exe: exe.clone(),
                     target: entry.path.clone(),
@@ -1937,7 +1948,7 @@ fn entry_integration_menu(
     }
 
     if let Some(exe) = &integrations.vscode
-        && ui.button("Abrir con VS Code").clicked()
+        && ui.button(s.ctx_open_with_vscode).clicked()
     {
         action = Some(IntegrationAction::VsCode {
             exe: exe.clone(),
@@ -1946,7 +1957,7 @@ fn entry_integration_menu(
     }
 
     if let Some(exe) = &integrations.windows_defender
-        && ui.button("Analizar con Windows Defender").clicked()
+        && ui.button(s.ctx_defender_scan).clicked()
     {
         action = Some(IntegrationAction::DefenderScan {
             exe: exe.clone(),
@@ -1955,12 +1966,12 @@ fn entry_integration_menu(
     }
 
     if entry.is_dir && integrations.terminal {
-        ui.menu_button("Abrir en Terminal", |ui| {
+        ui.menu_button(s.ctx_open_in_terminal, |ui| {
             for (label, shell) in [
                 ("CMD", TerminalShell::Cmd),
                 ("PowerShell", TerminalShell::PowerShell),
-                ("CMD (Administrador)", TerminalShell::CmdAdmin),
-                ("PowerShell (Administrador)", TerminalShell::PowerShellAdmin),
+                (s.ctx_cmd_admin, TerminalShell::CmdAdmin),
+                (s.ctx_powershell_admin, TerminalShell::PowerShellAdmin),
             ] {
                 if ui.button(label).clicked() {
                     action = Some(IntegrationAction::Terminal {
@@ -1990,22 +2001,23 @@ fn entry_context_menu(
     options: &TabUiOptions<'_>,
 ) -> Option<ContextAction> {
     let mut action = None;
+    let s = options.lang.strings();
 
-    if ui.button("Abrir").clicked() {
+    if ui.button(s.open).clicked() {
         action = Some(ContextAction::Open {
             path: entry.path.clone(),
             is_dir: entry.is_dir,
         });
     }
     ui.separator();
-    if ui.button("Copiar").clicked() {
+    if ui.button(s.ctx_copy).clicked() {
         action = Some(ContextAction::Copy(selected_context_paths(
             row_is_selected,
             selected,
             &entry.path,
         )));
     }
-    if ui.button("Cortar").clicked() {
+    if ui.button(s.ctx_cut).clicked() {
         action = Some(ContextAction::Cut(selected_context_paths(
             row_is_selected,
             selected,
@@ -2013,7 +2025,7 @@ fn entry_context_menu(
         )));
     }
     if ui
-        .add_enabled(options.has_clipboard, egui::Button::new("Pegar"))
+        .add_enabled(options.has_clipboard, egui::Button::new(s.ctx_paste))
         .clicked()
     {
         action = Some(ContextAction::Paste {
@@ -2021,12 +2033,12 @@ fn entry_context_menu(
         });
     }
     ui.separator();
-    if ui.button("Renombrar").clicked() {
+    if ui.button(s.ctx_rename).clicked() {
         action = Some(ContextAction::Rename {
             path: entry.path.clone(),
         });
     }
-    if ui.button("Copiar ruta al portapapeles").clicked() {
+    if ui.button(s.ctx_copy_path_clipboard).clicked() {
         action = Some(ContextAction::CopyPath(selected_context_paths(
             row_is_selected,
             selected,
@@ -2036,11 +2048,7 @@ fn entry_context_menu(
     if entry.is_dir {
         let is_pinned = options.pinned.contains(&pinned_key(&entry.path));
         if ui
-            .button(if is_pinned {
-                "Desfijar de accesos rápidos"
-            } else {
-                "Fijar en accesos rápidos"
-            })
+            .button(if is_pinned { s.ctx_unpin } else { s.ctx_pin })
             .clicked()
         {
             action = Some(ContextAction::TogglePin(entry.path.clone()));
@@ -2049,19 +2057,19 @@ fn entry_context_menu(
     if entry_integrations_visible(entry, options.integrations) {
         ui.separator();
         if let Some(integration) =
-            entry_integration_menu(ui, entry, current_dir, options.integrations)
+            entry_integration_menu(ui, entry, current_dir, options.integrations, options.lang)
         {
             action = Some(integration);
         }
     }
     ui.separator();
-    if ui.button("Propiedades").clicked() {
+    if ui.button(s.properties).clicked() {
         action = Some(ContextAction::Properties(entry.path.clone()));
     }
     let permanent = ui.input(|input| input.modifiers.shift);
     let delete = ui
-        .button("Eliminar")
-        .on_hover_text("Mover a la papelera (Supr). Shift+Supr borra permanentemente.");
+        .button(s.ctx_delete)
+        .on_hover_text(s.ctx_delete_tooltip);
     if delete.clicked() {
         action = Some(ContextAction::Delete {
             paths: selected_context_paths(row_is_selected, selected, &entry.path),

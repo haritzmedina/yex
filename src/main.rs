@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod file_icons;
 mod fs_ops;
+mod i18n;
 mod integrations;
 mod native_clipboard;
 mod network;
