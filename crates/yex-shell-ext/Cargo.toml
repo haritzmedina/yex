@@ -1,0 +1,23 @@
+[package]
+name = "yex-shell-ext"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Extensión COM IExplorerCommand de Windows 11 para abrir carpetas con yex"
+license = "MIT"
+repository = "https://github.com/haritzmedina/yex"
+
+[lib]
+name = "yex_shell_ext"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+windows-core = "0.62"

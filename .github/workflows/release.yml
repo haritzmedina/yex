@@ -22,10 +22,10 @@ jobs:
           toolchain: stable
 
       - name: Run tests
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets
 
       - name: Build release
-        run: cargo build --release
+        run: cargo build --workspace --release
 
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
@@ -44,6 +44,41 @@ jobs:
             -DestinationPath dist/yex-portable.zip `
             -Force
 
+      - name: Build MSIX package (if Windows SDK makeappx is available)
+        shell: pwsh
+        run: |
+          $makeAppx = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if ($makeAppx) {
+            $version = "${{ github.ref_name }}" -replace '^v', ''
+            & .\packaging\msix\build-msix.ps1 -SkipBuild -Version $version
+          } else {
+            Write-Host "makeappx.exe no disponible en el runner; se omite el empaquetado MSIX."
+          }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = @(
+            "target/release/yex.exe",
+            "dist/yex-setup.exe",
+            "dist/yex-portable.zip"
+          )
+          $msixFiles = Get-ChildItem -Path dist -Filter "*.msix" -ErrorAction SilentlyContinue
+          foreach ($msix in $msixFiles) {
+            $files += $msix.FullName
+          }
+
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Path $file -Leaf
+            "$hash  $name"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path dist) "SHA256SUMS.txt"), $lines, $utf8NoBom)
+          Get-Content dist/SHA256SUMS.txt
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -52,3 +87,5 @@ jobs:
             target/release/yex.exe
             dist/yex-setup.exe
             dist/yex-portable.zip
+            dist/*.msix
+            dist/SHA256SUMS.txt

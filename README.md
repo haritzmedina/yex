@@ -8,7 +8,22 @@ Repositorio: <https://github.com/haritzmedina/yex>
 Icono de aplicación multi-resolución (`assets/yex.ico`, de 16 a 256 px), con
 fuente vectorial en `assets/yex.svg`.
 
-## Estado actual: Fase 16 completada
+## Estado actual: v1.0.0 (Fase 18A completada)
+
+## Rendimiento (Auditoría Fase 17)
+
+Medidas reales sobre el binario `release` (`v1.0.0`) con `cargo test --release --test perf_audit -- --ignored --nocapture`:
+
+| Escenario | Resultado |
+| --- | --- |
+| Arranque en frío GUI (escritorio oculto, 10.500 elementos) | **396.1 ms** |
+| Memoria en reposo (WorkingSet / PrivateUsage) | **98.93 MB** / **109.48 MB** |
+| CPU en reposo / fugas GDI y USER (ventana 3 s) | **0.000% CPU** · GDI 55 (`+0`) · USER 61 (`+0`) |
+| Lectura + metadatos (10.500 elementos) | **14.93 ms** |
+| Ordenación (10.500 elementos: Nombre / Tamaño / Fecha) | **0.10 ms** / **0.10 ms** / **0.73 ms** |
+| Filtro `*test*` (10.500 elementos, 1.050 coincidencias) | **1.52 ms** |
+| CLI `yex ls --json` (10.500 elementos, 2.604 KB JSON) | **123.4 ms** |
+| CLI `yex search` (5.000 archivos / 5 niveles, 200 coincidencias) | **123.6 ms** (cancelación: **2.81 ms**) |
 
 ### Navegación
 
@@ -313,38 +328,86 @@ repositorio y el estado de la comprobación.
 
 ### Publicar una nueva versión
 
-1. Incrementa la versión en `Cargo.toml`, `build.rs` e
-   `installer\yex.iss`.
-2. Ejecuta las comprobaciones y haz commit de los cambios.
+1. Incrementa la versión en `Cargo.toml`, `crates\yex-shell-ext\Cargo.toml`,
+   `build.rs`, `installer\yex.iss` y `packaging\msix\AppxManifest.xml`.
+2. Ejecuta las comprobaciones (`cargo test --workspace --all-targets` y
+   `cargo clippy --workspace --all-targets -- -D warnings`) y haz commit.
 3. Crea y sube el tag:
 
 ```powershell
-git tag v0.9.0
-git push origin v0.9.0
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
 El workflow `.github/workflows/release.yml` se ejecuta en `windows-latest`,
-pasa `cargo test --all-targets`, compila en release, genera
-`dist\yex-setup.exe` con Inno Setup y `dist\yex-portable.zip`, y
-publica la release con el ejecutable, el instalador y el paquete portable. El
-asset `yex.exe` es imprescindible para las actualizaciones automáticas.
+pasa `cargo test --workspace --all-targets`, compila en release (`yex.exe` y
+`yex_shell_ext.dll`), genera `dist\yex-setup.exe` con Inno Setup,
+`dist\yex-portable.zip`, el paquete MSIX (si `makeappx.exe` está disponible) y
+`dist\SHA256SUMS.txt`, y publica la release en GitHub. El asset `yex.exe` es
+imprescindible para las actualizaciones automáticas.
 
 ## Compilar y verificar
 
 ```powershell
-cargo check
-cargo test
-cargo clippy --all-targets
-cargo build --release
+cargo check --workspace
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --workspace --release
 ```
 
-El ejecutable final queda en `target\release\yex.exe`.
+El ejecutable principal queda en `target\release\yex.exe` y la extensión COM de
+Windows 11 en `target\release\yex_shell_ext.dll`.
 
 `build.rs` incrusta el icono y los metadatos con `winresource`; para compilar
 necesitas el compilador de recursos `rc.exe` del Windows SDK (incluido con
 Visual Studio Build Tools).
 
 ## Distribución e instalación
+
+### Microsoft Store (MSIX)
+
+Instala **yex** directamente desde Microsoft Store (paquete `hmsoft.yex`). La
+versión MSIX registra de forma nativa:
+
+- **Menú contextual moderno de Windows 11** (*Abrir con yex* en carpetas y en el
+  fondo de carpeta) mediante la extensión COM `IExplorerCommand`
+  (`yex_shell_ext.dll`), sin modificar el registro de forma manual.
+- **Alias de ejecución** (`yex.exe`) disponible en cualquier terminal sin tocar
+  el `PATH`.
+
+Para generar el paquete MSIX localmente:
+
+```powershell
+.\packaging\msix\build-msix.ps1
+# Para probar el menú contextual en local con certificado autofirmado:
+.\packaging\msix\build-msix.ps1 -SelfSign
+```
+
+El resultado queda en `dist\yex-1.0.0-x64.msix`.
+
+### Winget
+
+```powershell
+winget install hmsoft.yex
+```
+
+Para generar o actualizar el Pull Request en `microsoft/winget-pkgs` tras
+publicar la release en GitHub (requiere `wingetcreate`):
+
+```powershell
+.\packaging\winget\publish-winget.ps1 -Mode new -Version 1.0.0
+.\packaging\winget\publish-winget.ps1 -Mode update -Version 1.0.0 -Submit -Token $env:GITHUB_TOKEN
+```
+
+### GitHub Releases
+
+Descarga desde [Releases](https://github.com/haritzmedina/yex/releases/latest):
+
+- `yex-setup.exe`: instalador Inno Setup por usuario (admite instalación
+  silenciosa con `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`).
+- `yex-portable.zip`: paquete portable con `yex.exe` y scripts PowerShell.
+- `yex.exe`: ejecutable único autocontenido.
+- `SHA256SUMS.txt`: sumas SHA-256 de verificación de todos los artefactos.
 
 `cargo build --release` genera un único `yex.exe` autocontenido. El archivo
 `.cargo/config.toml` enlaza el runtime de C de forma estática
@@ -450,6 +513,10 @@ carpeta si contiene archivos ajenos y conserva la configuración.
 - `assets/yex.ico`: icono multi-resolución de la aplicación, la ventana y el instalador.
 - `assets/drag-preview.png`: previsualización del arrastre nativo.
 - `installer/`: `install.ps1`, `uninstall.ps1` y `yex.iss` para Inno Setup.
+- `crates/yex-shell-ext/`: extensión COM ligera (`yex_shell_ext.dll`) con `IExplorerCommand` para el menú contextual moderno de Windows 11.
+- `packaging/msix/`: `AppxManifest.xml`, `build-msix.ps1` y `Assets/` PNG generados desde `assets/yex.svg`.
+- `packaging/winget/`: `publish-winget.ps1` para automatizar la publicación con `wingetcreate`.
+- `tests/perf_audit.rs`: suite de auditoría de rendimiento y estrés en escritorio oculto.
 - `src/search.rs`: búsqueda recursiva cancelable con `ignore`.
 - `src/preview.rs`: previsualizaciones asíncronas de texto e imágenes.
 - `src/thumbnails.rs`: miniaturas asíncronas con caché LRU acotada.

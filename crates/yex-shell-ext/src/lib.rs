@@ -1,0 +1,358 @@
+//! Extensión COM ligera (`IExplorerCommand`) para el menú contextual moderno
+//! de Windows 11 ("Abrir con yex").
+
+#![cfg(windows)]
+
+use std::ffi::{OsString, c_void};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use windows::Win32::Foundation::{
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY,
+    E_POINTER, HMODULE, S_FALSE, S_OK,
+};
+use windows::Win32::System::Com::{
+    CoTaskMemAlloc, CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl,
+};
+use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
+use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows::Win32::UI::Shell::{
+    ECF_DEFAULT, ECS_ENABLED, IEnumExplorerCommand, IExplorerCommand, IExplorerCommand_Impl,
+    IShellItemArray, SIGDN_FILESYSPATH,
+};
+use windows::core::{BOOL, Error, GUID, HRESULT, IUnknown, Interface, PWSTR, Ref, Result, implement};
+
+/// CLSID fijo (UUID v4) registrado en `AppxManifest.xml` para "Abrir con yex".
+/// `{9F4E2B61-7C3A-4D85-A1B2-6E8F0C4D9A31}`
+pub const CLSID_OPEN_WITH_YEX: GUID = GUID::from_u128(0x9f4e_2b61_7c3a_4d85_a1b2_6e8f_0c4d_9a31);
+
+const COMMAND_TITLE: &str = "Abrir con yex";
+const COMMAND_TOOLTIP: &str = "Abrir esta carpeta con yex";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static DLL_MODULE: AtomicUsize = AtomicUsize::new(0);
+static OBJECT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "system" fn DllMain(
+    hinst_dll: HMODULE,
+    fdw_reason: u32,
+    _lpv_reserved: *mut c_void,
+) -> BOOL {
+    if fdw_reason == DLL_PROCESS_ATTACH {
+        DLL_MODULE.store(hinst_dll.0 as usize, Ordering::Release);
+        unsafe {
+            let _ = DisableThreadLibraryCalls(hinst_dll);
+        }
+    }
+    BOOL(1)
+}
+
+#[unsafe(no_mangle)]
+/// Punto de entrada COM estándar para instanciar `IClassFactory`.
+///
+/// # Safety
+/// Los punteros `rclsid`, `riid` y `ppv` deben cumplir el contrato COM de `DllGetClassObject`.
+pub unsafe extern "system" fn DllGetClassObject(
+    rclsid: *const GUID,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *ppv = ptr::null_mut();
+    }
+    if rclsid.is_null() || riid.is_null() {
+        return E_INVALIDARG;
+    }
+
+    let clsid = unsafe { *rclsid };
+    if clsid != CLSID_OPEN_WITH_YEX {
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+
+    let factory: IClassFactory = ClassFactory::new().into();
+    unsafe { factory.query(riid, ppv) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn DllCanUnloadNow() -> HRESULT {
+    if OBJECT_COUNT.load(Ordering::Acquire) == 0 && LOCK_COUNT.load(Ordering::Acquire) == 0 {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+#[implement(IClassFactory)]
+struct ClassFactory;
+
+impl ClassFactory {
+    fn new() -> Self {
+        OBJECT_COUNT.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ClassFactory {
+    fn drop(&mut self) {
+        OBJECT_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl IClassFactory_Impl for ClassFactory_Impl {
+    fn CreateInstance(
+        &self,
+        punkouter: Ref<'_, IUnknown>,
+        riid: *const GUID,
+        ppvobject: *mut *mut c_void,
+    ) -> Result<()> {
+        if ppvobject.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        unsafe {
+            *ppvobject = ptr::null_mut();
+        }
+        if punkouter.is_some() {
+            return Err(Error::from(CLASS_E_NOAGGREGATION));
+        }
+        if riid.is_null() {
+            return Err(Error::from(E_INVALIDARG));
+        }
+
+        let command: IExplorerCommand = OpenWithYexCommand::new().into();
+        unsafe { command.query(riid, ppvobject).ok() }
+    }
+
+    fn LockServer(&self, flock: BOOL) -> Result<()> {
+        if flock.as_bool() {
+            LOCK_COUNT.fetch_add(1, Ordering::AcqRel);
+        } else {
+            LOCK_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+}
+
+#[implement(IExplorerCommand)]
+struct OpenWithYexCommand;
+
+impl OpenWithYexCommand {
+    fn new() -> Self {
+        OBJECT_COUNT.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for OpenWithYexCommand {
+    fn drop(&mut self) {
+        OBJECT_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl IExplorerCommand_Impl for OpenWithYexCommand_Impl {
+    fn GetTitle(&self, _psiitemarray: Ref<'_, IShellItemArray>) -> Result<PWSTR> {
+        alloc_co_task_mem_wide(COMMAND_TITLE)
+    }
+
+    fn GetIcon(&self, _psiitemarray: Ref<'_, IShellItemArray>) -> Result<PWSTR> {
+        let exe_path = resolve_yex_exe_path().ok_or_else(|| Error::from(E_NOTIMPL))?;
+        alloc_co_task_mem_wide(&format_icon_location(&exe_path))
+    }
+
+    fn GetToolTip(&self, _psiitemarray: Ref<'_, IShellItemArray>) -> Result<PWSTR> {
+        alloc_co_task_mem_wide(COMMAND_TOOLTIP)
+    }
+
+    fn GetCanonicalName(&self) -> Result<GUID> {
+        Ok(CLSID_OPEN_WITH_YEX)
+    }
+
+    fn GetState(
+        &self,
+        _psiitemarray: Ref<'_, IShellItemArray>,
+        _foktobeslow: BOOL,
+    ) -> Result<u32> {
+        Ok(ECS_ENABLED.0 as u32)
+    }
+
+    fn Invoke(
+        &self,
+        psiitemarray: Ref<'_, IShellItemArray>,
+        _pbc: Ref<'_, IBindCtx>,
+    ) -> Result<()> {
+        let exe_path = resolve_yex_exe_path().ok_or_else(Error::from_thread)?;
+        let target_dir = psiitemarray
+            .as_ref()
+            .and_then(|array| extract_first_filesystem_path(array).ok());
+
+        let mut cmd = Command::new(&exe_path);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Some(path) = target_dir {
+            cmd.arg(path);
+        }
+
+        cmd.spawn().map_err(|_| Error::from_thread())?;
+        Ok(())
+    }
+
+    fn GetFlags(&self) -> Result<u32> {
+        Ok(ECF_DEFAULT.0 as u32)
+    }
+
+    fn EnumSubCommands(&self) -> Result<IEnumExplorerCommand> {
+        Err(Error::from(E_NOTIMPL))
+    }
+}
+
+fn alloc_co_task_mem_wide(text: &str) -> Result<PWSTR> {
+    let wide: Vec<u16> = OsString::from(text)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    let mem = unsafe { CoTaskMemAlloc(byte_len) };
+    if mem.is_null() {
+        return Err(Error::from(E_OUTOFMEMORY));
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(wide.as_ptr(), mem.cast::<u16>(), wide.len());
+    }
+    Ok(PWSTR(mem.cast::<u16>()))
+}
+
+fn extract_first_filesystem_path(array: &IShellItemArray) -> Result<PathBuf> {
+    let count = unsafe { array.GetCount()? };
+    if count == 0 {
+        return Err(Error::from(E_INVALIDARG));
+    }
+    let item = unsafe { array.GetItemAt(0)? };
+    let raw_name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
+    let path = unsafe {
+        let mut len = 0usize;
+        while *raw_name.0.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(raw_name.0, len);
+        let path = PathBuf::from(OsString::from_wide(slice));
+        CoTaskMemFree(Some(raw_name.0.cast()));
+        path
+    };
+    Ok(path)
+}
+
+fn resolve_yex_exe_path() -> Option<PathBuf> {
+    let raw_handle = DLL_MODULE.load(Ordering::Acquire);
+    let module = if raw_handle == 0 {
+        None
+    } else {
+        Some(HMODULE(raw_handle as *mut c_void))
+    };
+
+    let mut buffer = vec![0u16; 32_768];
+    let len = unsafe { GetModuleFileNameW(module, &mut buffer) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return None;
+    }
+    let dll_path = PathBuf::from(OsString::from_wide(&buffer[..len]));
+    resolve_yex_exe_from_dll_path(&dll_path)
+}
+
+fn resolve_yex_exe_from_dll_path(dll_path: &Path) -> Option<PathBuf> {
+    Some(dll_path.parent()?.join("yex.exe"))
+}
+
+fn format_icon_location(exe_path: &Path) -> String {
+    format!("{},0", exe_path.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clsid_matches_manifest_guid() {
+        assert_eq!(
+            format!("{:?}", CLSID_OPEN_WITH_YEX).to_uppercase(),
+            "9F4E2B61-7C3A-4D85-A1B2-6E8F0C4D9A31"
+        );
+    }
+
+    #[test]
+    fn resolves_sibling_yex_exe_and_icon_location() {
+        let dll = Path::new(r"C:\Program Files\WindowsApps\hmsoft.yex_1.0.0.0_x64\yex_shell_ext.dll");
+        let exe = resolve_yex_exe_from_dll_path(dll).expect("debe resolver yex.exe");
+        assert_eq!(
+            exe,
+            Path::new(r"C:\Program Files\WindowsApps\hmsoft.yex_1.0.0.0_x64\yex.exe")
+        );
+        assert_eq!(
+            format_icon_location(&exe),
+            r"C:\Program Files\WindowsApps\hmsoft.yex_1.0.0.0_x64\yex.exe,0"
+        );
+    }
+
+    #[test]
+    fn alloc_co_task_mem_wide_roundtrip() {
+        let pwstr = alloc_co_task_mem_wide(COMMAND_TITLE).expect("debe asignar cadena COM");
+        unsafe {
+            let text = pwstr.to_string().expect("UTF-16 válido");
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            assert_eq!(text, COMMAND_TITLE);
+        }
+    }
+
+    #[test]
+    fn class_factory_creates_explorer_command_and_updates_unload_state() {
+        let mut factory_ptr: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            DllGetClassObject(
+                &CLSID_OPEN_WITH_YEX,
+                &IClassFactory::IID,
+                &mut factory_ptr,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert!(!factory_ptr.is_null());
+        assert_eq!(DllCanUnloadNow(), S_FALSE);
+
+        let factory = unsafe { IClassFactory::from_raw(factory_ptr) };
+        let command: IExplorerCommand = unsafe {
+            factory
+                .CreateInstance(None)
+                .expect("debe crear IExplorerCommand")
+        };
+
+        unsafe {
+            let title = command.GetTitle(None).expect("GetTitle");
+            let title_str = title.to_string().expect("UTF-16 válido");
+            CoTaskMemFree(Some(title.0.cast()));
+            assert_eq!(title_str, COMMAND_TITLE);
+
+            assert_eq!(command.GetCanonicalName().expect("GetCanonicalName"), CLSID_OPEN_WITH_YEX);
+            assert_eq!(command.GetState(None, false).expect("GetState"), ECS_ENABLED.0 as u32);
+            assert_eq!(command.GetFlags().expect("GetFlags"), ECF_DEFAULT.0 as u32);
+            assert!(command.EnumSubCommands().is_err());
+        }
+
+        drop(command);
+        drop(factory);
+        assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn rejects_unknown_clsid() {
+        let mut factory_ptr: *mut c_void = ptr::null_mut();
+        let other = GUID::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        let hr = unsafe { DllGetClassObject(&other, &IClassFactory::IID, &mut factory_ptr) };
+        assert_eq!(hr, CLASS_E_CLASSNOTAVAILABLE);
+        assert!(factory_ptr.is_null());
+    }
+}
