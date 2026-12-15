@@ -89,3 +89,21 @@ jobs:
             dist/yex-portable.zip
             dist/*.msix
             dist/SHA256SUMS.txt
+
+      - name: Update Winget manifest
+        if: success()
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) {
+            Write-Host "WINGET_TOKEN no configurado; se omite el envío automático a Winget"
+            exit 0
+          }
+
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          Invoke-WebRequest -Uri "https://aka.ms/wingetcreate/latest" -OutFile "wingetcreate.exe"
+          .\wingetcreate.exe update hmsoft.yex --version $version --urls "https://github.com/haritzmedina/yex/releases/download/v$version/yex-setup.exe" --submit --token $env:WINGET_TOKEN
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
