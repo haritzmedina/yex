@@ -43,6 +43,7 @@ use crate::undo::{self, UndoAction};
 use crate::updater::{self, UpdateInfo, UpdateMessage, UpdateStatus};
 use crate::util::{format_modified, format_size, path_is_within, same_path, user_home};
 use crate::watcher::FileWatcher;
+use crate::win_frame::{self, TitlebarHitTest};
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
@@ -102,6 +103,8 @@ pub struct YexApp {
     pub(crate) conflicts: VecDeque<ConflictState>,
     pub(crate) close_confirmation: Option<CloseConfirmationState>,
     pub(crate) window_hwnd: isize,
+    pub(crate) titlebar_hit_test: Option<Arc<TitlebarHitTest>>,
+    pub(crate) app_icon: Option<egui::TextureHandle>,
     pub(crate) background_close: bool,
     pub(crate) close_when_operation_ends: bool,
     pub(crate) transfer_active: Vec<OperationState>,
@@ -163,6 +166,10 @@ impl YexApp {
                 _ => None,
             });
 
+        let hwnd_raw = hwnd.unwrap_or(0);
+        let titlebar_hit_test = win_frame::install(hwnd_raw, dark_mode);
+        let app_icon = load_app_icon_texture(&ctx);
+
         let mut app = Self {
             ctx,
             config,
@@ -216,7 +223,9 @@ impl YexApp {
             smb_login: None,
             conflicts: VecDeque::new(),
             close_confirmation: None,
-            window_hwnd: hwnd.unwrap_or(0),
+            window_hwnd: hwnd_raw,
+            titlebar_hit_test,
+            app_icon,
             background_close: false,
             close_when_operation_ends: false,
             transfer_active: Vec::new(),
@@ -3300,6 +3309,18 @@ impl eframe::App for YexApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist_session();
     }
+}
+
+fn load_app_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let image = image::load_from_memory(include_bytes!("../assets/yex.ico")).ok()?;
+    let resized = image.resize_exact(40, 40, image::imageops::FilterType::Lanczos3);
+    let rgba = resized.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        rgba.as_raw(),
+    );
+    Some(ctx.load_texture("yex_titlebar_icon", color_image, egui::TextureOptions::LINEAR))
 }
 
 pub(crate) struct QueuedTransfer {

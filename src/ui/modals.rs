@@ -1482,6 +1482,7 @@ impl YexApp {
             }
             self.dark_mode = effective_dark(self.config.theme, self.system_dark);
             apply_theme(&self.ctx, self.dark_mode);
+            crate::win_frame::apply_dark_mode(self.window_hwnd, self.dark_mode);
             changed = true;
         }
 

@@ -4,7 +4,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, Align, Color32, CursorIcon, Key, Layout, Margin, RichText, Sense, Stroke, TextStyle, Vec2,
+    self, Align, Color32, CursorIcon, Key, Layout, Margin, Sense, Stroke, TextStyle, Vec2,
 };
 
 use crate::app::{YexApp, open_new_window};
@@ -13,15 +13,28 @@ use crate::i18n::Lang;
 use crate::network;
 use crate::state::tab::TabLocation;
 use crate::ui::icons::{
-    LinkIcon, PanelIcon, ToolbarIcon, icon_button, paint_breadcrumb_separator, paint_link_icon,
-    paint_panel_icon, settings_button,
+    LinkIcon, ToolbarIcon, icon_button, paint_breadcrumb_separator, paint_link_icon,
+    settings_button,
 };
 use crate::ui::theme::{border_color, surface_base, surface_raised, text_edit_bg};
 
 const FILTER_WIDTH: f32 = 240.0;
-const TAB_HEIGHT: f32 = 28.0;
+const TITLEBAR_HEIGHT: f32 = 38.0;
+const TITLEBAR_TOP_PAD: f32 = 6.0;
+const TAB_HEIGHT: f32 = TITLEBAR_HEIGHT - TITLEBAR_TOP_PAD;
+const LEFT_DRAG_WIDTH: f32 = 46.0;
+const APP_ICON_SIZE: f32 = 20.0;
+const WINDOW_BTN_WIDTH: f32 = 46.0;
+const RIGHT_CONTROLS_WIDTH: f32 = WINDOW_BTN_WIDTH * 3.0;
+const NEW_TAB_BTN_SIZE: f32 = 28.0;
+const TAB_GAP: f32 = 2.0;
+const TAB_MAX_WIDTH: f32 = 210.0;
+const TAB_MIN_WIDTH: f32 = 92.0;
+const TOP_RESIZE_BORDER: f32 = 5.0;
 const TOOLBAR_CONTROL_HEIGHT: f32 = 28.0;
 const INPUT_CORNER_RADIUS: u8 = 6;
+const CLOSE_BTN_HOVER_BG: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
+const CLOSE_BTN_ACTIVE_BG: Color32 = Color32::from_rgb(0xB2, 0x24, 0x17);
 
 #[derive(Debug)]
 pub(crate) enum ToolbarAction {
@@ -60,111 +73,254 @@ impl YexApp {
         let border = border_color(dark_mode);
         let preview_visible = self.preview.visible;
 
+        let mut window_minimize = false;
+        let mut window_toggle_max = false;
+        let mut window_close = false;
+        let maximized = crate::win_frame::is_maximized(self.window_hwnd);
+        let window_focused = ui
+            .ctx()
+            .input(|input| input.viewport().focused.unwrap_or(true));
+        let overlay_open = self.overlay_open() || egui::Popup::is_any_open(ui.ctx());
+
         egui::Panel::top("yex_top")
             .frame(egui::Frame::NONE.fill(base).inner_margin(Margin::ZERO))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
 
-                // --- Fila superior: barra de pestañas conectada ---
+                // --- Fila superior unificada: barra de título + pestañas + controles de ventana ---
+                let (strip_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), TITLEBAR_HEIGHT),
+                    Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(strip_rect, egui::CornerRadius::ZERO, base);
+
+                let left_rect = egui::Rect::from_min_size(
+                    strip_rect.min,
+                    Vec2::new(LEFT_DRAG_WIDTH.min(strip_rect.width()), TITLEBAR_HEIGHT),
+                );
+                let right_width = RIGHT_CONTROLS_WIDTH.min((strip_rect.width() - left_rect.width()).max(0.0));
+                let right_rect = egui::Rect::from_min_size(
+                    egui::pos2(strip_rect.right() - right_width, strip_rect.top()),
+                    Vec2::new(right_width, TITLEBAR_HEIGHT),
+                );
+                let center_rect = egui::Rect::from_min_max(
+                    egui::pos2(left_rect.right(), strip_rect.top()),
+                    egui::pos2(right_rect.left(), strip_rect.bottom()),
+                );
+
+                // 1. Zona izquierda fija de arrastre: solo icono de yex centrado, sin texto.
+                if let Some(icon) = &self.app_icon {
+                    let icon_rect = egui::Rect::from_center_size(
+                        left_rect.center(),
+                        Vec2::splat(APP_ICON_SIZE),
+                    );
+                    ui.painter().image(
+                        icon.id(),
+                        icon_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+
+                // 2. Zona central: pestañas con compresión proporcional + scroll + botón `+`.
                 let mut active_tab_rect: Option<egui::Rect> = None;
-                let tab_strip_response = egui::Frame::NONE
-                    .fill(base)
-                    .inner_margin(Margin {
-                        left: 8,
-                        right: 8,
-                        top: 6,
-                        bottom: 0,
-                    })
-                    .show(ui, |ui| {
-                        egui::ScrollArea::horizontal()
-                            .id_salt("yex_tabs")
-                            .max_height(TAB_HEIGHT)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(ui.available_width(), TAB_HEIGHT),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        for (index, tab) in self.tabs.iter().enumerate() {
-                                            let is_active = index == self.active_tab;
-                                            let is_secondary =
-                                                self.split_view && index == self.secondary_tab;
-                                            let title = tab.title(lang);
-                                            let tooltip = match &tab.location {
-                                                TabLocation::Path(path) => {
-                                                    if is_active {
-                                                        lang.tab_tooltip_active(path)
-                                                    } else if is_secondary {
-                                                        lang.tab_tooltip_secondary(path)
-                                                    } else {
-                                                        path.display().to_string()
-                                                    }
-                                                }
-                                                TabLocation::RecycleBin => {
-                                                    s.trash_title.to_owned()
-                                                }
-                                            };
+                let tab_count = self.tabs.len().max(1);
+                let new_tab_reserve = NEW_TAB_BTN_SIZE + 12.0;
+                let max_tabs_width = (center_rect.width() - new_tab_reserve).max(0.0);
+                let total_gaps = TAB_GAP * tab_count.saturating_sub(1) as f32;
+                let tab_width = ((max_tabs_width - total_gaps) / tab_count as f32)
+                    .clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH);
+                let total_tabs_content_width = tab_width * tab_count as f32 + total_gaps;
+                let tabs_viewport_width = total_tabs_content_width.min(max_tabs_width);
 
-                                            let (tab_rect, response, close_response) = tab_chip(
-                                                ui,
-                                                &title,
-                                                is_active,
-                                                is_secondary,
-                                                &tooltip,
-                                                lang,
-                                            );
-                                            if is_active {
-                                                active_tab_rect = Some(tab_rect);
-                                            }
-                                            let response =
-                                                response.interact(egui::Sense::click_and_drag());
+                let tabs_rect = egui::Rect::from_min_size(
+                    egui::pos2(center_rect.left(), center_rect.top() + TITLEBAR_TOP_PAD),
+                    Vec2::new(tabs_viewport_width, TAB_HEIGHT),
+                );
 
-                                            if response.clicked() {
-                                                activate_tab = Some(index);
-                                            }
-                                            if response.middle_clicked() {
-                                                close_tab = Some(index);
-                                            }
-                                            if close_response.clicked() {
-                                                close_tab = Some(index);
-                                            }
-                                            if response.drag_started() {
-                                                drag_started_tab = Some(index);
-                                            }
-                                            if response.dragged() {
-                                                dragged_tab = Some((index, response.drag_delta().y));
-                                            }
-                                            if response.drag_stopped() {
-                                                drag_stopped_tab = Some(index);
-                                            }
-                                            response.context_menu(|ui| {
-                                                if ui.button(s.tab_duplicate).clicked() {
-                                                    tab_menu_action =
-                                                        Some((TabMenuAction::Duplicate, index));
-                                                    ui.close();
-                                                }
-                                                if ui.button(s.tab_close_others).clicked() {
-                                                    tab_menu_action =
-                                                        Some((TabMenuAction::CloseOthers, index));
-                                                    ui.close();
-                                                }
-                                                if ui.button(s.tab_close_this).clicked() {
-                                                    tab_menu_action =
-                                                        Some((TabMenuAction::Close, index));
-                                                    ui.close();
-                                                }
-                                            });
+                if tabs_rect.width() > 4.0 {
+                    let mut tabs_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(tabs_rect)
+                            .layout(Layout::left_to_right(Align::BOTTOM)),
+                    );
+                    tabs_ui.set_clip_rect(tabs_rect);
+                    egui::ScrollArea::horizontal()
+                        .id_salt("yex_tabs")
+                        .max_width(tabs_rect.width())
+                        .max_height(TAB_HEIGHT)
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .auto_shrink([false, true])
+                        .show(&mut tabs_ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(TAB_GAP, 0.0);
+                            let total_tabs = self.tabs.len();
+                            for (index, tab) in self.tabs.iter().enumerate() {
+                                let is_active = index == self.active_tab;
+                                let is_secondary =
+                                    self.split_view && index == self.secondary_tab;
+                                let next_is_active = index + 1 == self.active_tab;
+                                let show_divider = !is_active
+                                    && !next_is_active
+                                    && index + 1 < total_tabs;
+                                let title = tab.title(lang);
+                                let tooltip = match &tab.location {
+                                    TabLocation::Path(path) => {
+                                        if is_active {
+                                            lang.tab_tooltip_active(path)
+                                        } else if is_secondary {
+                                            lang.tab_tooltip_secondary(path)
+                                        } else {
+                                            path.display().to_string()
                                         }
+                                    }
+                                    TabLocation::RecycleBin => s.trash_title.to_owned(),
+                                };
 
-                                        ui.add_space(2.0);
-                                        if new_tab_button(ui, lang).clicked() {
-                                            create_tab = true;
-                                        }
-                                    },
+                                let (tab_rect, response, close_response) = tab_chip(
+                                    ui,
+                                    tab.id,
+                                    &title,
+                                    tab_width,
+                                    is_active,
+                                    is_secondary,
+                                    show_divider,
+                                    &tooltip,
+                                    lang,
                                 );
-                            });
-                    });
+                                if is_active {
+                                    let clipped = tab_rect.intersect(tabs_rect);
+                                    if clipped.width() > 2.0 {
+                                        active_tab_rect = Some(clipped);
+                                    }
+                                }
+
+                                if close_response.clicked() {
+                                    close_tab = Some(index);
+                                } else {
+                                    if response.clicked() {
+                                        activate_tab = Some(index);
+                                    }
+                                    if response.middle_clicked() {
+                                        close_tab = Some(index);
+                                    }
+                                    if response.drag_started() {
+                                        drag_started_tab = Some(index);
+                                    }
+                                    if response.dragged() {
+                                        dragged_tab = Some((index, response.drag_delta().y));
+                                    }
+                                    if response.drag_stopped() {
+                                        drag_stopped_tab = Some(index);
+                                    }
+                                }
+                                response.context_menu(|ui| {
+                                    if ui.button(s.tab_duplicate).clicked() {
+                                        tab_menu_action =
+                                            Some((TabMenuAction::Duplicate, index));
+                                        ui.close();
+                                    }
+                                    if ui.button(s.tab_close_others).clicked() {
+                                        tab_menu_action =
+                                            Some((TabMenuAction::CloseOthers, index));
+                                        ui.close();
+                                    }
+                                    if ui.button(s.tab_close_this).clicked() {
+                                        tab_menu_action = Some((TabMenuAction::Close, index));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
+                }
+
+                // Botón `+` inmediatamente a la derecha de la última pestaña visible.
+                let plus_left = tabs_rect.right() + 4.0;
+                let mut interactive_tabs_end = tabs_rect.right();
+                if plus_left + NEW_TAB_BTN_SIZE <= center_rect.right() {
+                    let plus_rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            plus_left,
+                            center_rect.top()
+                                + TITLEBAR_TOP_PAD
+                                + (TAB_HEIGHT - NEW_TAB_BTN_SIZE) * 0.5,
+                        ),
+                        Vec2::splat(NEW_TAB_BTN_SIZE),
+                    );
+                    let mut plus_ui = ui.new_child(egui::UiBuilder::new().max_rect(plus_rect));
+                    if new_tab_button(&mut plus_ui, lang).clicked() {
+                        create_tab = true;
+                    }
+                    interactive_tabs_end = plus_rect.right();
+                }
+
+                // 3. Zona derecha: botones de ventana estilo Windows 11 (Minimizar, Maximizar/Restaurar, Cerrar).
+                if right_rect.width() >= WINDOW_BTN_WIDTH * 3.0 - 0.5 {
+                    let mut controls_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(right_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    controls_ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    if window_control_button(
+                        &mut controls_ui,
+                        WindowControlKind::Minimize,
+                        s.window_minimize,
+                        dark_mode,
+                        window_focused,
+                    )
+                    .clicked()
+                    {
+                        window_minimize = true;
+                    }
+                    let max_kind = if maximized {
+                        WindowControlKind::Restore
+                    } else {
+                        WindowControlKind::Maximize
+                    };
+                    let max_tooltip = if maximized {
+                        s.window_restore
+                    } else {
+                        s.window_maximize
+                    };
+                    if window_control_button(
+                        &mut controls_ui,
+                        max_kind,
+                        max_tooltip,
+                        dark_mode,
+                        window_focused,
+                    )
+                    .clicked()
+                    {
+                        window_toggle_max = true;
+                    }
+                    if window_control_button(
+                        &mut controls_ui,
+                        WindowControlKind::Close,
+                        s.window_close,
+                        dark_mode,
+                        window_focused,
+                    )
+                    .clicked()
+                    {
+                        window_close = true;
+                    }
+                }
+
+                // Actualiza las zonas de hit-test nativo Win32 (arrastre en zona izquierda y espacio libre).
+                if let Some(hit_test) = &self.titlebar_hit_test {
+                    hit_test.update(
+                        ui.ctx().pixels_per_point(),
+                        TITLEBAR_HEIGHT,
+                        left_rect.right() - strip_rect.left(),
+                        interactive_tabs_end - strip_rect.left(),
+                        right_rect.left() - strip_rect.left(),
+                        TOP_RESIZE_BORDER,
+                        overlay_open,
+                    );
+                }
 
                 // --- Fila inferior: barra de navegación nivelada (28 px) ---
                 let nav_response = egui::Frame::NONE
@@ -470,7 +626,6 @@ impl YexApp {
                 // Dibuja el separador de 1 px entre la barra de pestañas y la barra de navegación,
                 // interrumpido bajo la pestaña activa para fusionarla con la barra inferior.
                 let painter = ui.painter();
-                let strip_rect = tab_strip_response.response.rect;
                 let seam_y = strip_rect.bottom() - 0.5;
                 let seam_stroke = Stroke::new(1.0, border);
                 if let Some(active_rect) = active_tab_rect {
@@ -522,6 +677,15 @@ impl YexApp {
                 );
             });
 
+        if window_minimize {
+            crate::win_frame::minimize(self.window_hwnd);
+        }
+        if window_toggle_max {
+            crate::win_frame::toggle_maximize(self.window_hwnd);
+        }
+        if window_close {
+            crate::win_frame::request_close(self.window_hwnd);
+        }
         if let Some(index) = close_tab {
             self.close_tab(index);
         }
@@ -630,12 +794,12 @@ fn toolbar_text_field(
 fn new_tab_button(ui: &mut egui::Ui, lang: Lang) -> egui::Response {
     let s = lang.strings();
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(TAB_HEIGHT, TAB_HEIGHT), Sense::click());
+        ui.allocate_exact_size(Vec2::splat(NEW_TAB_BTN_SIZE), Sense::click());
     let hovered = response.hovered();
     let painter = ui.painter();
     if hovered {
         painter.rect_filled(
-            rect.shrink(2.0),
+            rect.shrink(1.0),
             egui::CornerRadius::same(5),
             ui.visuals().widgets.hovered.weak_bg_fill,
         );
@@ -645,23 +809,12 @@ fn new_tab_button(ui: &mut egui::Ui, lang: Lang) -> egui::Response {
     } else {
         ui.visuals().weak_text_color()
     };
-    let center = rect.center();
+    let cx = rect.center().x.floor() + 0.5;
+    let cy = rect.center().y.floor() + 0.5;
     let half = 4.5;
-    let stroke = Stroke::new(1.5, color);
-    painter.line_segment(
-        [
-            egui::pos2(center.x - half, center.y),
-            egui::pos2(center.x + half, center.y),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(center.x, center.y - half),
-            egui::pos2(center.x, center.y + half),
-        ],
-        stroke,
-    );
+    let stroke = Stroke::new(1.25, color);
+    painter.line_segment([egui::pos2(cx - half, cy), egui::pos2(cx + half, cy)], stroke);
+    painter.line_segment([egui::pos2(cx, cy - half), egui::pos2(cx, cy + half)], stroke);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, s.tab_new));
     response.on_hover_text(s.tab_new_tooltip)
 }
@@ -740,103 +893,68 @@ fn trash_breadcrumb_pill(ui: &mut egui::Ui, label: &str) -> egui::Response {
     response
 }
 
-fn tab_close_button(ui: &mut egui::Ui, tint: Color32, lang: Lang) -> egui::Response {
-    let s = lang.strings();
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-    let hovered = response.hovered();
-    let painter = ui.painter();
-    if hovered {
-        painter.rect_filled(
-            rect,
-            egui::CornerRadius::same(4),
-            ui.visuals().widgets.hovered.weak_bg_fill,
-        );
-    }
-    let color = if hovered {
-        ui.visuals().error_fg_color
-    } else {
-        tint
-    };
-    let icon_rect = rect.shrink(5.0);
-    paint_panel_icon(
-        PanelIcon::Close,
-        &painter.with_clip_rect(icon_rect),
-        icon_rect,
-        color,
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, s.tab_close));
-    response.on_hover_text(s.tab_close_tooltip)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn tab_chip(
     ui: &mut egui::Ui,
+    tab_id: u64,
     title: &str,
+    width: f32,
     active: bool,
     secondary: bool,
+    show_divider: bool,
     tooltip: &str,
     lang: Lang,
 ) -> (egui::Rect, egui::Response, egui::Response) {
+    let s = lang.strings();
     let dark_mode = ui.visuals().dark_mode;
     let strong_text = ui.visuals().strong_text_color();
     let weak_text = ui.visuals().weak_text_color();
     let raised = surface_raised(dark_mode);
     let border = border_color(dark_mode);
-    let (fill, stroke_color, text_color) = if active {
-        (raised, border, strong_text)
-    } else if secondary {
-        (
-            Color32::TRANSPARENT,
-            ui.visuals().hyperlink_color,
-            ui.visuals().text_color(),
-        )
+
+    let (rect, tab_response) =
+        ui.allocate_exact_size(Vec2::new(width, TAB_HEIGHT), Sense::click_and_drag());
+
+    let close_size = 18.0;
+    let close_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 15.0, rect.center().y),
+        Vec2::splat(close_size),
+    );
+    let close_response = ui.interact(
+        close_rect,
+        ui.scope_id().with(("yex_tab_close", tab_id)),
+        Sense::click(),
+    );
+
+    let close_hovered = close_response.hovered();
+    let tab_hovered = tab_response.hovered() || close_hovered;
+
+    let text_color = if active {
+        strong_text
+    } else if secondary || tab_hovered {
+        ui.visuals().text_color()
     } else {
-        (Color32::TRANSPARENT, Color32::TRANSPARENT, weak_text)
+        weak_text
     };
 
+    let painter = ui.painter();
     let corner_radius = egui::CornerRadius {
-        nw: 6,
-        ne: 6,
+        nw: 7,
+        ne: 7,
         sw: 0,
         se: 0,
     };
 
-    let frame = egui::Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0, stroke_color))
-        .corner_radius(corner_radius)
-        .inner_margin(Margin {
-            left: 12,
-            right: 6,
-            top: 0,
-            bottom: 0,
-        });
-
-    let frame_response = frame.show(ui, |ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(0.0, TAB_HEIGHT),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let mut text = RichText::new(title).size(13.0).color(text_color);
-                if active {
-                    text = text.strong();
-                }
-                let title_response = ui.add(
-                    egui::Button::new(text)
-                        .frame(false)
-                        .min_size(Vec2::new(0.0, TAB_HEIGHT - 2.0)),
-                );
-                let close_response = tab_close_button(ui, text_color, lang);
-                (title_response, close_response)
-            },
-        )
-        .inner
-    });
-
-    let rect = frame_response.response.rect;
     if active {
+        painter.rect_filled(rect, corner_radius, raised);
+        painter.rect_stroke(
+            rect,
+            corner_radius,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
         // Elimina el borde inferior de la pestaña activa para fusionarla con la barra de navegación.
-        ui.painter().rect_filled(
+        painter.rect_filled(
             egui::Rect::from_min_max(
                 egui::pos2(rect.left() + 1.0, rect.bottom() - 2.0),
                 egui::pos2(rect.right() - 1.0, rect.bottom() + 0.5),
@@ -844,16 +962,251 @@ fn tab_chip(
             egui::CornerRadius::ZERO,
             raised,
         );
-    } else if frame_response.response.hovered() || frame_response.inner.0.hovered() {
-        ui.painter().rect_filled(
-            rect.shrink2(Vec2::new(0.0, 2.0)),
-            egui::CornerRadius::same(6),
-            ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.55),
-        );
+    } else {
+        if tab_hovered {
+            let hover_fill = if dark_mode {
+                Color32::from_white_alpha(14)
+            } else {
+                Color32::from_black_alpha(12)
+            };
+            painter.rect_filled(
+                rect.shrink2(Vec2::new(0.0, 2.5)),
+                egui::CornerRadius::same(6),
+                hover_fill,
+            );
+        }
+        if secondary {
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 8.0, rect.top() + 2.0),
+                    Vec2::new((rect.width() - 16.0).max(4.0), 2.0),
+                ),
+                egui::CornerRadius::same(1),
+                ui.visuals().hyperlink_color,
+            );
+        }
+        if show_divider && !tab_hovered {
+            let sep_x = rect.right() + (TAB_GAP * 0.5);
+            painter.line_segment(
+                [
+                    egui::pos2(sep_x, rect.center().y - 7.0),
+                    egui::pos2(sep_x, rect.center().y + 7.0),
+                ],
+                Stroke::new(1.0, border.gamma_multiply(0.7)),
+            );
+        }
     }
 
-    let inner = frame_response.inner;
-    (rect, inner.0.on_hover_text(tooltip), inner.1)
+    // Título truncado con elipsis sin invadir nunca el botón `×`.
+    let label_left = rect.left() + 11.0;
+    let label_right = (close_rect.left() - 4.0).max(label_left + 8.0);
+    let label_width = (label_right - label_left).max(8.0);
+    let mut job = egui::text::LayoutJob::single_section(
+        title.to_owned(),
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(12.5),
+            color: text_color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: label_width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    let text_pos = egui::pos2(label_left, rect.center().y - galley.size().y * 0.5);
+    painter
+        .with_clip_rect(egui::Rect::from_min_max(
+            egui::pos2(label_left, rect.top()),
+            egui::pos2(label_right, rect.bottom()),
+        ))
+        .galley(text_pos, galley, text_color);
+
+    // Botón `×` discreto.
+    if close_hovered {
+        let close_bg = if dark_mode {
+            Color32::from_white_alpha(22)
+        } else {
+            Color32::from_black_alpha(18)
+        };
+        painter.rect_filled(close_rect, egui::CornerRadius::same(4), close_bg);
+    }
+    let close_tint = if close_hovered {
+        strong_text
+    } else if active || tab_hovered {
+        text_color.gamma_multiply(0.85)
+    } else {
+        weak_text.gamma_multiply(0.7)
+    };
+    let cx = close_rect.center().x;
+    let cy = close_rect.center().y;
+    let half = 3.5;
+    let close_stroke = Stroke::new(1.15, close_tint);
+    painter.line_segment(
+        [egui::pos2(cx - half, cy - half), egui::pos2(cx + half, cy + half)],
+        close_stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(cx - half, cy + half), egui::pos2(cx + half, cy - half)],
+        close_stroke,
+    );
+
+    close_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, s.tab_close));
+    let close_response = close_response.on_hover_text(s.tab_close_tooltip);
+    let tab_response = tab_response.on_hover_text(tooltip);
+
+    (rect, tab_response, close_response)
+}
+
+#[derive(Clone, Copy)]
+enum WindowControlKind {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn window_control_button(
+    ui: &mut egui::Ui,
+    kind: WindowControlKind,
+    tooltip: &str,
+    dark_mode: bool,
+    window_focused: bool,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(WINDOW_BTN_WIDTH, TITLEBAR_HEIGHT), Sense::click());
+    let hovered = response.hovered();
+    let active = response.is_pointer_button_down_on();
+    let painter = ui.painter();
+
+    let (bg, fg) = match kind {
+        WindowControlKind::Close => {
+            if active {
+                (Some(CLOSE_BTN_ACTIVE_BG), Color32::WHITE)
+            } else if hovered {
+                (Some(CLOSE_BTN_HOVER_BG), Color32::WHITE)
+            } else {
+                let base_fg = if window_focused {
+                    ui.visuals().text_color()
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                (None, base_fg)
+            }
+        }
+        WindowControlKind::Minimize | WindowControlKind::Maximize | WindowControlKind::Restore => {
+            let bg = if active {
+                Some(if dark_mode {
+                    Color32::from_white_alpha(12)
+                } else {
+                    Color32::from_black_alpha(24)
+                })
+            } else if hovered {
+                Some(if dark_mode {
+                    Color32::from_white_alpha(20)
+                } else {
+                    Color32::from_black_alpha(14)
+                })
+            } else {
+                None
+            };
+            let fg = if hovered || active {
+                ui.visuals().strong_text_color()
+            } else if window_focused {
+                ui.visuals().text_color()
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            (bg, fg)
+        }
+    };
+
+    if let Some(fill) = bg {
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+    }
+
+    let stroke = Stroke::new(1.0, fg);
+    let cx = rect.center().x.floor() + 0.5;
+    let cy = rect.center().y.floor() + 0.5;
+
+    match kind {
+        WindowControlKind::Minimize => {
+            painter.line_segment(
+                [egui::pos2(cx - 5.0, cy), egui::pos2(cx + 5.0, cy)],
+                stroke,
+            );
+        }
+        WindowControlKind::Maximize => {
+            let box_rect = egui::Rect::from_min_max(
+                egui::pos2(cx - 5.0, cy - 5.0),
+                egui::pos2(cx + 5.0, cy + 5.0),
+            );
+            painter.rect_stroke(
+                box_rect,
+                egui::CornerRadius::ZERO,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        }
+        WindowControlKind::Restore => {
+            // Cuadrado frontal (8x8) + aristas superior y derecha del cuadrado trasero (+2, -2).
+            let front = egui::Rect::from_min_max(
+                egui::pos2(cx - 5.0, cy - 3.0),
+                egui::pos2(cx + 3.0, cy + 5.0),
+            );
+            painter.rect_stroke(
+                front,
+                egui::CornerRadius::ZERO,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            let back_top_y = cy - 5.0;
+            let back_right_x = cx + 5.0;
+            painter.line_segment(
+                [
+                    egui::pos2(front.left() + 2.0, front.top()),
+                    egui::pos2(front.left() + 2.0, back_top_y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(front.left() + 2.0, back_top_y),
+                    egui::pos2(back_right_x, back_top_y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(back_right_x, back_top_y),
+                    egui::pos2(back_right_x, front.bottom() - 2.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(back_right_x, front.bottom() - 2.0),
+                    egui::pos2(front.right(), front.bottom() - 2.0),
+                ],
+                stroke,
+            );
+        }
+        WindowControlKind::Close => {
+            painter.line_segment(
+                [egui::pos2(cx - 5.0, cy - 5.0), egui::pos2(cx + 5.0, cy + 5.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(cx - 5.0, cy + 5.0), egui::pos2(cx + 5.0, cy - 5.0)],
+                stroke,
+            );
+        }
+    }
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
+    response.on_hover_text(tooltip)
 }
 
 fn breadcrumb_segments(path: &Path) -> Vec<(String, PathBuf)> {

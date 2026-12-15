@@ -21,6 +21,7 @@ mod undo;
 mod updater;
 mod util;
 mod watcher;
+mod win_frame;
 
 use std::path::PathBuf;
 
