@@ -109,6 +109,47 @@ pub fn path_is_within(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(&(root.clone() + "\\")) || path.starts_with(&(root + "/"))
 }
 
+/// Sugiere un nombre único en memoria (comparación sin distinguir mayúsculas)
+/// contra `existing_names_lower`:
+/// - Archivo: `notas.txt` -> `notas2.txt` -> `notas3.txt`
+/// - Carpeta: `Nueva carpeta` -> `Nueva carpeta 2` -> `Nueva carpeta 3`
+pub fn suggest_unique_name(
+    default_name: &str,
+    is_dir: bool,
+    existing_names_lower: &std::collections::HashSet<String>,
+) -> String {
+    if !existing_names_lower.contains(&default_name.to_lowercase()) {
+        return default_name.to_owned();
+    }
+
+    if is_dir {
+        for n in 2u32.. {
+            let candidate = format!("{default_name} {n}");
+            if !existing_names_lower.contains(&candidate.to_lowercase()) {
+                return candidate;
+            }
+        }
+    } else {
+        let (stem, ext) = match default_name.rfind('.') {
+            Some(dot) if dot > 0 && dot + 1 < default_name.len() => {
+                (&default_name[..dot], Some(&default_name[dot + 1..]))
+            }
+            _ => (default_name, None),
+        };
+        for n in 2u32.. {
+            let candidate = match ext {
+                Some(ext) => format!("{stem}{n}.{ext}"),
+                None => format!("{stem}{n}"),
+            };
+            if !existing_names_lower.contains(&candidate.to_lowercase()) {
+                return candidate;
+            }
+        }
+    }
+
+    default_name.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +183,29 @@ mod tests {
         ));
         assert!(!same_volume(Path::new(r"C:\a"), Path::new(r"D:\b")));
         assert!(!same_volume(Path::new(r"relativo\a"), Path::new(r"C:\b")));
+    }
+
+    #[test]
+    fn suggests_incremental_unique_names_case_insensitively() {
+        let mut existing: std::collections::HashSet<String> = std::collections::HashSet::new();
+        assert_eq!(suggest_unique_name("notas.txt", false, &existing), "notas.txt");
+
+        existing.insert("notas.txt".to_owned());
+        assert_eq!(suggest_unique_name("Notas.TXT", false, &existing), "Notas2.TXT");
+        assert_eq!(suggest_unique_name("notas.txt", false, &existing), "notas2.txt");
+
+        existing.insert("notas2.txt".to_owned());
+        assert_eq!(suggest_unique_name("notas.txt", false, &existing), "notas3.txt");
+
+        existing.insert("nueva carpeta".to_owned());
+        assert_eq!(
+            suggest_unique_name("Nueva carpeta", true, &existing),
+            "Nueva carpeta 2"
+        );
+        existing.insert("nueva carpeta 2".to_owned());
+        assert_eq!(
+            suggest_unique_name("Nueva carpeta", true, &existing),
+            "Nueva carpeta 3"
+        );
     }
 }

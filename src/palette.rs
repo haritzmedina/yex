@@ -3,6 +3,10 @@
 
 use std::path::PathBuf;
 
+use crate::config::ViewMode;
+use crate::state::tab::SortColumn;
+use crate::ui::modals::SettingsSection;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PaletteCategory {
     Tab,
@@ -10,6 +14,7 @@ pub(crate) enum PaletteCategory {
     QuickAccess,
     Recent,
     Action,
+    Option,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,14 +22,22 @@ pub(crate) enum PaletteAction {
     SwitchTab(usize),
     Navigate(PathBuf),
     OpenRecycleBin,
-    NewFolder,
-    ToggleSplit,
-    TogglePreview,
+    SetThemeDark(bool),
+    SetViewMode(ViewMode),
     ToggleHidden,
+    ToggleExtensions,
+    TogglePreview,
+    NewTab,
+    NewWindow,
     OpenTerminalHere,
     ConnectNetwork,
+    Reload,
+    NewTextFile,
+    NewFolder,
+    SortBy(SortColumn),
+    OpenSettings(Option<SettingsSection>),
+    CheckUpdates,
     EmptyTrash,
-    OpenSettings,
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +49,7 @@ pub(crate) struct PaletteEntry {
     pub(crate) action: PaletteAction,
     search_title: String,
     search_subtitle: String,
+    search_keywords: String,
 }
 
 impl PaletteEntry {
@@ -46,10 +60,22 @@ impl PaletteEntry {
         category: PaletteCategory,
         action: PaletteAction,
     ) -> Self {
+        Self::with_keywords(title, subtitle, "", shortcut, category, action)
+    }
+
+    pub(crate) fn with_keywords(
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        keywords: &str,
+        shortcut: &'static str,
+        category: PaletteCategory,
+        action: PaletteAction,
+    ) -> Self {
         let title = title.into();
         let subtitle = subtitle.into();
         let search_title = fold_diacritics_lower(&title);
         let search_subtitle = fold_diacritics_lower(&subtitle);
+        let search_keywords = fold_diacritics_lower(keywords);
         Self {
             title,
             subtitle,
@@ -58,6 +84,7 @@ impl PaletteEntry {
             action,
             search_title,
             search_subtitle,
+            search_keywords,
         }
     }
 }
@@ -78,12 +105,23 @@ pub(crate) fn filter_and_rank(entries: &[PaletteEntry], query: &str) -> Vec<usiz
 
         for token in &tokens {
             let title_score = match_token(&entry.search_title, token);
-            let sub_score = match_token(&entry.search_subtitle, token).map(|s| s - 35);
-            match (title_score, sub_score) {
-                (Some(a), Some(b)) => total_score += a.max(b),
-                (Some(a), None) => total_score += a,
-                (None, Some(b)) => total_score += b,
-                (None, None) => {
+            let kw_score = if entry.search_keywords.is_empty() {
+                None
+            } else {
+                match_token(&entry.search_keywords, token).map(|s| s - 15)
+            };
+            let sub_score = if entry.search_subtitle.is_empty() {
+                None
+            } else {
+                match_token(&entry.search_subtitle, token).map(|s| s - 35)
+            };
+            let best = [title_score, kw_score, sub_score]
+                .into_iter()
+                .flatten()
+                .max();
+            match best {
+                Some(score) => total_score += score,
+                None => {
                     matched_all = false;
                     break;
                 }
@@ -93,10 +131,11 @@ pub(crate) fn filter_and_rank(entries: &[PaletteEntry], query: &str) -> Vec<usiz
         if matched_all {
             let category_bonus = match entry.category {
                 PaletteCategory::Tab => 12,
+                PaletteCategory::Option => 11,
+                PaletteCategory::Action => 10,
                 PaletteCategory::QuickAccess => 8,
                 PaletteCategory::Drive => 6,
                 PaletteCategory::Recent => 4,
-                PaletteCategory::Action => 10,
             };
             scored.push((total_score + category_bonus, idx));
         }
@@ -193,19 +232,29 @@ mod tests {
                 PaletteCategory::QuickAccess,
                 PaletteAction::Navigate(PathBuf::from(r"C:\Users\Demo\Pictures")),
             ),
-            PaletteEntry::new(
-                "Nueva carpeta",
-                "Acción",
-                "Ctrl+Shift+N",
-                PaletteCategory::Action,
-                PaletteAction::NewFolder,
+            PaletteEntry::with_keywords(
+                "Cambiar a tema Oscuro",
+                "Apariencia",
+                "theme dark mode oscuro apariencia",
+                "",
+                PaletteCategory::Option,
+                PaletteAction::SetThemeDark(true),
             ),
-            PaletteEntry::new(
-                "Abrir en Terminal aquí",
-                "Acción",
+            PaletteEntry::with_keywords(
+                "Vista de iconos / cuadrícula",
+                "Vista",
+                "view grid icons cuadricula miniaturas",
+                "",
+                PaletteCategory::Option,
+                PaletteAction::SetViewMode(ViewMode::LargeIcons),
+            ),
+            PaletteEntry::with_keywords(
+                "Ordenar por Tamaño",
+                "Ordenación",
+                "sort size tamano",
                 "",
                 PaletteCategory::Action,
-                PaletteAction::OpenTerminalHere,
+                PaletteAction::SortBy(SortColumn::Size),
             ),
             PaletteEntry::new(
                 "Documentos (D:)",
@@ -223,17 +272,20 @@ mod tests {
         let hits = filter_and_rank(&entries, "imagenes");
         assert_eq!(hits.first().copied(), Some(0));
 
-        let hits = filter_and_rank(&entries, "TERMINAL");
-        assert_eq!(hits.first().copied(), Some(2));
+        let hits = filter_and_rank(&entries, "TAMANO");
+        assert_eq!(hits.first().copied(), Some(3));
     }
 
     #[test]
-    fn ranks_prefix_above_fuzzy_and_supports_fuzzy_subsequence() {
+    fn finds_app_options_by_title_and_keywords() {
         let entries = sample_entries();
-        let hits = filter_and_rank(&entries, "nvcrp");
+        let hits = filter_and_rank(&entries, "tema oscuro");
         assert_eq!(hits.first().copied(), Some(1));
 
-        let hits = filter_and_rank(&entries, "doc");
-        assert_eq!(hits.first().copied(), Some(3));
+        let hits = filter_and_rank(&entries, "cuadricula");
+        assert_eq!(hits.first().copied(), Some(2));
+
+        let hits = filter_and_rank(&entries, "vista");
+        assert_eq!(hits.first().copied(), Some(2));
     }
 }

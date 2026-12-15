@@ -1,5 +1,6 @@
-//! Motor de renombrado masivo con vista previa en tiempo real, detección de
-//! conflictos y ejecución segura de cadenas de renombrado en hilo worker.
+//! Motor de renombrado masivo con dos modos excluyentes (Renombrar todos /
+//! Buscar y reemplazar), vista previa en tiempo real, detección de conflictos
+//! y ejecución segura de cadenas de renombrado en hilo worker.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -13,32 +14,48 @@ use eframe::egui;
 use crate::fs_ops::{self, FsMessage};
 use crate::util::same_path;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BulkRenameMode {
+    #[default]
+    RenameAll,
+    FindReplace,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BulkNumberFormat {
+    /// `Nombre1` (`notas1.txt` / `notas01.txt`)
+    Attached,
+    /// `Nombre - 1` (`notas - 1.txt`)
+    Dash,
+    /// `Nombre (1)` (`notas (1).txt`)
+    #[default]
+    Parentheses,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BulkRenameOptions {
+    pub(crate) mode: BulkRenameMode,
     pub(crate) base_name: String,
-    pub(crate) include_extension: bool,
-    pub(crate) find: String,
-    pub(crate) replace: String,
-    pub(crate) case_sensitive: bool,
-    pub(crate) prefix: String,
-    pub(crate) suffix: String,
+    pub(crate) number_format: BulkNumberFormat,
     pub(crate) start_number: u32,
     /// `1` -> `1`, `2` -> `01`, `3` -> `001`
     pub(crate) zero_padding: u8,
+    pub(crate) find: String,
+    pub(crate) replace: String,
+    pub(crate) case_sensitive: bool,
 }
 
 impl Default for BulkRenameOptions {
     fn default() -> Self {
         Self {
+            mode: BulkRenameMode::RenameAll,
             base_name: String::new(),
-            include_extension: false,
+            number_format: BulkNumberFormat::Parentheses,
+            start_number: 1,
+            zero_padding: 1,
             find: String::new(),
             replace: String::new(),
             case_sensitive: false,
-            prefix: String::new(),
-            suffix: String::new(),
-            start_number: 1,
-            zero_padding: 1,
         }
     }
 }
@@ -148,37 +165,43 @@ fn compute_single_name(
     index: usize,
     options: &BulkRenameOptions,
 ) -> String {
-    let (orig_stem, orig_ext) = if is_dir || options.include_extension {
+    // Las extensiones de archivo se preservan siempre; en carpetas se renombra el nombre completo.
+    let (orig_stem, orig_ext) = if is_dir {
         (original_name, "")
     } else {
         split_stem_ext(original_name)
     };
 
-    let number = options.start_number.saturating_add(index as u32);
-    let formatted_num = match options.zero_padding {
-        2 => format!("{number:02}"),
-        3 => format!("{number:03}"),
-        _ => format!("{number}"),
+    let working = match options.mode {
+        BulkRenameMode::RenameAll => {
+            let base_trimmed = options.base_name.trim();
+            if base_trimmed.is_empty() {
+                return original_name.to_owned();
+            }
+            let number = options.start_number.saturating_add(index as u32);
+            let formatted_num = match options.zero_padding {
+                2 => format!("{number:02}"),
+                3 => format!("{number:03}"),
+                _ => format!("{number}"),
+            };
+            match options.number_format {
+                BulkNumberFormat::Attached => format!("{base_trimmed}{formatted_num}"),
+                BulkNumberFormat::Dash => format!("{base_trimmed} - {formatted_num}"),
+                BulkNumberFormat::Parentheses => format!("{base_trimmed} ({formatted_num})"),
+            }
+        }
+        BulkRenameMode::FindReplace => {
+            if options.find.is_empty() {
+                return original_name.to_owned();
+            }
+            replace_text(
+                orig_stem,
+                &options.find,
+                &options.replace,
+                options.case_sensitive,
+            )
+        }
     };
-
-    let base_trimmed = options.base_name.trim();
-    let mut working = if !base_trimmed.is_empty() {
-        // Modo simple estilo Windows Explorer: `Vacaciones (1).jpg`, `Vacaciones (2).jpg`...
-        format!("{base_trimmed} ({formatted_num})")
-    } else {
-        orig_stem.to_owned()
-    };
-
-    if !options.find.is_empty() {
-        working = replace_text(&working, &options.find, &options.replace, options.case_sensitive);
-    }
-
-    if !options.prefix.is_empty() {
-        working.insert_str(0, &options.prefix);
-    }
-    if !options.suffix.is_empty() {
-        working.push_str(&options.suffix);
-    }
 
     if !orig_ext.is_empty() {
         format!("{working}.{orig_ext}")
@@ -202,20 +225,17 @@ fn replace_text(input: &str, find: &str, replace: &str, case_sensitive: bool) ->
         return input.replace(find, replace);
     }
 
-    let input_lower = input.to_lowercase();
     let find_lower = find.to_lowercase();
     if find_lower.is_empty() {
         return input.to_owned();
     }
 
-    // Mapeo seguro por caracteres para evitar cortes UTF-8 cuando cambia la longitud al pasar a minúsculas.
     let orig_chars: Vec<char> = input.chars().collect();
     let find_chars: Vec<char> = find_lower.chars().collect();
     if find_chars.len() > orig_chars.len() {
         return input.to_owned();
     }
 
-    let _ = input_lower;
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < orig_chars.len() {
@@ -239,7 +259,6 @@ fn replace_text(input: &str, find: &str, replace: &str, case_sensitive: bool) ->
 
 /// Ejecuta un lote de renombrados `(origen, destino)` en dos fases cuando algún
 /// destino coincide con otro origen (renombrados encadenados o intercambiados).
-/// Devuelve los pares efectivamente renombrados `(origen, destino)`.
 pub(crate) fn execute_batch_rename(
     pairs: &[(PathBuf, PathBuf)],
 ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
@@ -258,7 +277,6 @@ pub(crate) fn execute_batch_rename(
         .unwrap_or(0);
     let pid = std::process::id();
 
-    // Fase 1: mover cada elemento a un nombre temporal único en su misma carpeta.
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(effective.len());
     for (idx, (from, to)) in effective.iter().enumerate() {
         let Some(parent) = from.parent() else {
@@ -276,11 +294,9 @@ pub(crate) fn execute_batch_rename(
         staged.push((from.clone(), temp_path, to.clone()));
     }
 
-    // Fase 2: mover desde los nombres temporales hacia los destinos finales.
     let mut completed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
     for (idx, (from, temp, to)) in staged.iter().enumerate() {
         if let Err(err) = fs::rename(temp, to) {
-            // Revertir lo ya movido a destino final y lo que sigue en temporal.
             for (done_from, done_to) in completed.iter().rev() {
                 let _ = fs::rename(done_to, done_from);
             }
@@ -353,38 +369,64 @@ mod tests {
     }
 
     #[test]
-    fn explorer_base_name_preserves_extensions_and_padding() {
+    fn rename_all_supports_three_numbering_formats_and_padding() {
         let dir = Path::new(r"C:\Fotos");
-        let sources = vec![src(dir, "IMG_001.jpg"), src(dir, "IMG_002.png")];
-        let existing: HashSet<String> = ["img_001.jpg", "img_002.png"]
+        let sources = vec![
+            src(dir, "IMG_001.jpg"),
+            src(dir, "IMG_002.png"),
+            BulkRenameSource {
+                path: dir.join("Carpeta.v1"),
+                is_dir: true,
+            },
+        ];
+        let existing: HashSet<String> = ["img_001.jpg", "img_002.png", "carpeta.v1"]
             .into_iter()
             .map(str::to_owned)
             .collect();
 
-        let opts = BulkRenameOptions {
-            base_name: "Vacaciones".to_owned(),
+        // Formato `Nombre1`
+        let attached = BulkRenameOptions {
+            mode: BulkRenameMode::RenameAll,
+            base_name: "notas".to_owned(),
+            number_format: BulkNumberFormat::Attached,
+            start_number: 1,
+            zero_padding: 2,
+            ..Default::default()
+        };
+        let rows = compute_preview(&sources, &attached, &existing);
+        assert_eq!(rows[0].new_name, "notas01.jpg");
+        assert_eq!(rows[1].new_name, "notas02.png");
+        assert_eq!(rows[2].new_name, "notas03");
+
+        // Formato `Nombre - 1`
+        let dash = BulkRenameOptions {
+            mode: BulkRenameMode::RenameAll,
+            base_name: "notas".to_owned(),
+            number_format: BulkNumberFormat::Dash,
             start_number: 1,
             zero_padding: 1,
             ..Default::default()
         };
-        let rows = compute_preview(&sources, &opts, &existing);
-        assert_eq!(rows[0].new_name, "Vacaciones (1).jpg");
-        assert_eq!(rows[1].new_name, "Vacaciones (2).png");
-        assert_eq!(rows[0].status, BulkRenameStatus::Changed);
+        let rows = compute_preview(&sources, &dash, &existing);
+        assert_eq!(rows[0].new_name, "notas - 1.jpg");
+        assert_eq!(rows[1].new_name, "notas - 2.png");
 
-        let padded = BulkRenameOptions {
+        // Formato `Nombre (1)`
+        let parens = BulkRenameOptions {
+            mode: BulkRenameMode::RenameAll,
             base_name: "Vacaciones".to_owned(),
+            number_format: BulkNumberFormat::Parentheses,
             start_number: 5,
             zero_padding: 3,
             ..Default::default()
         };
-        let rows = compute_preview(&sources, &padded, &existing);
+        let rows = compute_preview(&sources, &parens, &existing);
         assert_eq!(rows[0].new_name, "Vacaciones (005).jpg");
         assert_eq!(rows[1].new_name, "Vacaciones (006).png");
     }
 
     #[test]
-    fn find_replace_prefix_suffix_and_collision_detection() {
+    fn find_replace_mode_is_exclusive_and_detects_collisions() {
         let dir = Path::new(r"C:\Docs");
         let sources = vec![src(dir, "borrador_A.txt"), src(dir, "borrador_B.txt")];
         let existing: HashSet<String> = ["borrador_a.txt", "borrador_b.txt", "final_a.txt"]
@@ -392,7 +434,10 @@ mod tests {
             .map(str::to_owned)
             .collect();
 
+        // Aunque `base_name` tenga texto, en modo FindReplace se ignora por completo.
         let opts = BulkRenameOptions {
+            mode: BulkRenameMode::FindReplace,
+            base_name: "Ignorado".to_owned(),
             find: "BORRADOR_".to_owned(),
             replace: "final_".to_owned(),
             case_sensitive: false,
@@ -406,15 +451,6 @@ mod tests {
         );
         assert_eq!(rows[1].new_name, "final_B.txt");
         assert_eq!(rows[1].status, BulkRenameStatus::Changed);
-
-        let prefixed = BulkRenameOptions {
-            prefix: "2026_".to_owned(),
-            suffix: "_v2".to_owned(),
-            ..Default::default()
-        };
-        let rows = compute_preview(&sources, &prefixed, &existing);
-        assert_eq!(rows[0].new_name, "2026_borrador_A_v2.txt");
-        assert_eq!(rows[1].new_name, "2026_borrador_B_v2.txt");
     }
 
     #[test]
@@ -431,7 +467,6 @@ mod tests {
         fs::write(&a, b"A").expect("a");
         fs::write(&b, b"B").expect("b");
 
-        // Renombrado encadenado: a.txt -> b.txt, b.txt -> c.txt
         let pairs = vec![(a.clone(), b.clone()), (b.clone(), c.clone())];
         let done = execute_batch_rename(&pairs).expect("batch rename");
         assert_eq!(done.len(), 2);
@@ -439,7 +474,6 @@ mod tests {
         assert_eq!(fs::read(&b).expect("read b"), b"A");
         assert_eq!(fs::read(&c).expect("read c"), b"B");
 
-        // Un único Ctrl+Z restaura ambos en orden seguro
         let outcome = execute_for_test(UndoAction::BatchRename { pairs: done });
         assert!(outcome.error.is_none(), "{:?}", outcome.error);
         assert_eq!(fs::read(&a).expect("read a"), b"A");

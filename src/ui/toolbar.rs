@@ -160,8 +160,6 @@ impl YexApp {
                             let total_tabs = self.tabs.len();
                             for (index, tab) in self.tabs.iter().enumerate() {
                                 let is_active = index == self.active_tab;
-                                let is_secondary =
-                                    self.split_view && index == self.secondary_tab;
                                 let next_is_active = index + 1 == self.active_tab;
                                 let show_divider = !is_active
                                     && !next_is_active
@@ -171,8 +169,6 @@ impl YexApp {
                                     TabLocation::Path(path) => {
                                         if is_active {
                                             lang.tab_tooltip_active(path)
-                                        } else if is_secondary {
-                                            lang.tab_tooltip_secondary(path)
                                         } else {
                                             path.display().to_string()
                                         }
@@ -196,7 +192,6 @@ impl YexApp {
                                     &title,
                                     tab_width,
                                     is_active,
-                                    is_secondary,
                                     show_divider,
                                     &tooltip,
                                     lang,
@@ -821,11 +816,7 @@ impl YexApp {
         if let Some(index) = activate_tab
             && index < self.tabs.len()
         {
-            if self.split_view && index == self.secondary_tab {
-                std::mem::swap(&mut self.active_tab, &mut self.secondary_tab);
-            } else {
-                self.active_tab = index;
-            }
+            self.active_tab = index;
         }
         if create_tab {
             self.new_tab();
@@ -993,7 +984,6 @@ fn tab_chip(
     title: &str,
     width: f32,
     active: bool,
-    secondary: bool,
     show_divider: bool,
     tooltip: &str,
     lang: Lang,
@@ -1024,7 +1014,7 @@ fn tab_chip(
 
     let text_color = if active {
         strong_text
-    } else if secondary || tab_hovered {
+    } else if tab_hovered {
         ui.visuals().text_color()
     } else {
         weak_text
@@ -1066,16 +1056,6 @@ fn tab_chip(
                 rect.shrink2(Vec2::new(0.0, 2.5)),
                 egui::CornerRadius::same(6),
                 hover_fill,
-            );
-        }
-        if secondary {
-            painter.rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + 8.0, rect.top() + 2.0),
-                    Vec2::new((rect.width() - 16.0).max(4.0), 2.0),
-                ),
-                egui::CornerRadius::same(1),
-                ui.visuals().hyperlink_color,
             );
         }
         if show_divider && !tab_hovered {

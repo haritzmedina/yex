@@ -12,7 +12,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::archive::{self, ArchiveMessage};
 use crate::bulk_rename::BulkRenameSource;
-use crate::config::{Config, IntegrationEntry};
+use crate::config::{Config, IntegrationEntry, ThemeMode, ViewMode};
 use crate::fs_ops::{
     self, ConflictChoice, ConflictResponse, DriveInfo, FsMessage, OperationOutcome, TransferMode,
     TransferRequest, VisibilityOptions,
@@ -29,7 +29,7 @@ use crate::search::{self, SearchMessage, SearchTask};
 use crate::shell;
 use crate::state::clipboard::{ClipboardShortcut, FileClipboard, clipboard_shortcut_from_events};
 use crate::state::tab::{
-    ArchiveAction, ContextAction, SearchState, Tab, TabAction, TabLocation, TrashAction,
+    ArchiveAction, ContextAction, SearchState, SortColumn, Tab, TabAction, TabLocation, TrashAction,
 };
 use crate::taskbar::TransferTelemetry;
 use crate::thumbnails::ThumbnailCache;
@@ -59,9 +59,6 @@ pub struct YexApp {
     pub(crate) config: Config,
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active_tab: usize,
-    pub(crate) split_view: bool,
-    pub(crate) secondary_tab: usize,
-    pub(crate) focused_left: bool,
     pub(crate) next_tab_id: u64,
     pub(crate) next_request_id: u64,
     pub(crate) fs_tx: Sender<FsMessage>,
@@ -188,9 +185,6 @@ impl YexApp {
             config,
             tabs: Vec::new(),
             active_tab: 0,
-            split_view: false,
-            secondary_tab: 0,
-            focused_left: true,
             next_tab_id: 1,
             next_request_id: 1,
             fs_tx,
@@ -333,9 +327,7 @@ impl YexApp {
         }
 
         let closing_active = index == self.active_tab;
-        let closing_secondary = self.split_view && index == self.secondary_tab;
         let old_active = self.active_tab;
-        let old_secondary = self.secondary_tab;
 
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.cancel_search();
@@ -343,49 +335,10 @@ impl YexApp {
         }
         self.tabs.remove(index);
 
-        if !self.split_view {
-            if old_active > index {
-                self.active_tab = old_active - 1;
-            } else if closing_active {
-                self.active_tab = index.min(self.tabs.len() - 1);
-            }
-            return;
-        }
-
-        let adjust = |value: usize| if value > index { value - 1 } else { value };
-        let new_active = adjust(old_active);
-        let new_secondary = adjust(old_secondary);
-
-        if self.tabs.len() < 2 {
-            self.split_view = false;
-            self.focused_left = true;
-            self.active_tab = 0;
-            self.secondary_tab = 0;
-            return;
-        }
-
-        if closing_active {
-            self.active_tab = (0..self.tabs.len())
-                .find(|&candidate| candidate != new_secondary)
-                .unwrap_or(0);
-            self.secondary_tab = new_secondary;
-        } else if closing_secondary {
-            self.active_tab = new_active;
-            self.secondary_tab = (0..self.tabs.len())
-                .find(|&candidate| candidate != new_active)
-                .unwrap_or(0);
-        } else {
-            self.active_tab = new_active;
-            self.secondary_tab = new_secondary;
-        }
-
-        if self.active_tab == self.secondary_tab {
-            if let Some(candidate) = (0..self.tabs.len()).find(|&i| i != self.active_tab) {
-                self.secondary_tab = candidate;
-            } else {
-                self.split_view = false;
-                self.focused_left = true;
-            }
+        if old_active > index {
+            self.active_tab = old_active - 1;
+        } else if closing_active {
+            self.active_tab = index.min(self.tabs.len() - 1);
         }
     }
 
@@ -403,10 +356,7 @@ impl YexApp {
             }
         }
 
-        self.split_view = false;
-        self.focused_left = true;
         self.active_tab = 0;
-        self.secondary_tab = 0;
     }
 
     pub(crate) fn cycle_tab(&mut self, forward: bool) {
@@ -416,70 +366,7 @@ impl YexApp {
 
         let len = self.tabs.len();
         let delta = if forward { 1 } else { -1 };
-        let mut candidate = self.active_tab;
-
-        for _ in 0..len {
-            candidate = (candidate as isize + delta).rem_euclid(len as isize) as usize;
-            if candidate == self.active_tab {
-                break;
-            }
-            if !self.split_view || candidate != self.secondary_tab {
-                self.active_tab = candidate;
-                return;
-            }
-        }
-
-        if self.split_view {
-            self.focus_pane(!self.focused_left);
-        }
-    }
-
-    pub(crate) fn pane_tabs(&self) -> (usize, usize) {
-        if !self.split_view {
-            (self.active_tab, self.active_tab)
-        } else if self.focused_left {
-            (self.active_tab, self.secondary_tab)
-        } else {
-            (self.secondary_tab, self.active_tab)
-        }
-    }
-
-    pub(crate) fn focus_pane(&mut self, left: bool) {
-        if !self.split_view {
-            self.focused_left = true;
-            return;
-        }
-        if self.focused_left != left {
-            std::mem::swap(&mut self.active_tab, &mut self.secondary_tab);
-            self.focused_left = left;
-        }
-    }
-
-    pub(crate) fn toggle_split(&mut self) {
-        if self.split_view {
-            self.split_view = false;
-            self.focused_left = true;
-            self.secondary_tab = self.active_tab;
-            return;
-        }
-
-        if self.tabs.len() >= 2 {
-            self.secondary_tab = (self.active_tab + 1) % self.tabs.len();
-        } else {
-            let original = self.active_tab;
-            let path = self
-                .tabs
-                .get(original)
-                .and_then(|tab| tab.current_dir().map(Path::to_path_buf))
-                .unwrap_or_else(initial_directory);
-            self.open_new_tab(path);
-            let new_tab = self.active_tab;
-            self.active_tab = original;
-            self.secondary_tab = new_tab;
-        }
-
-        self.split_view = true;
-        self.focused_left = true;
+        self.active_tab = (self.active_tab as isize + delta).rem_euclid(len as isize) as usize;
     }
 
     pub(crate) fn reload_tab(&mut self, tab_index: usize) {
@@ -930,9 +817,6 @@ impl YexApp {
                     }
                     self.tabs.clear();
                     self.active_tab = 0;
-                    self.secondary_tab = 0;
-                    self.split_view = false;
-                    self.focused_left = true;
                     for path in paths {
                         self.open_new_tab(path);
                     }
@@ -1677,35 +1561,26 @@ impl YexApp {
             return;
         }
 
-        let (left, right) = self.pane_tabs();
-        let mut reloads = Vec::new();
-        for index in [left, right] {
-            if reloads.contains(&index) {
-                continue;
-            }
-            let tab = &self.tabs[index];
-            let Some(current_dir) = tab.current_dir() else {
-                continue;
-            };
-            if affected
-                .iter()
-                .any(|directory| same_path(directory, current_dir))
-            {
-                reloads.push(index);
-            }
-        }
+        let index = self.active_tab;
+        let should_reload = self
+            .tabs
+            .get(index)
+            .and_then(|tab| tab.current_dir())
+            .is_some_and(|current_dir| {
+                affected
+                    .iter()
+                    .any(|directory| same_path(directory, current_dir))
+            });
 
-        if reloads.is_empty() {
+        if !should_reload {
             return;
         }
 
         self.ctx.request_repaint();
-        for index in reloads {
-            if self.tabs[index].search.active {
-                self.restart_search_for_tab(index);
-            } else {
-                self.reload_tab(index);
-            }
+        if self.tabs[index].search.active {
+            self.restart_search_for_tab(index);
+        } else {
+            self.reload_tab(index);
         }
     }
 
@@ -1713,17 +1588,11 @@ impl YexApp {
         if self.file_watcher.is_none() {
             return;
         }
-        let (left, right) = self.pane_tabs();
         let mut paths = Vec::new();
-        for index in [left, right] {
-            if let Some(tab) = self.tabs.get(index)
-                && let Some(current_dir) = tab.current_dir()
-                && !paths
-                    .iter()
-                    .any(|existing: &PathBuf| same_path(existing, current_dir))
-            {
-                paths.push(current_dir.to_path_buf());
-            }
+        if let Some(tab) = self.tabs.get(self.active_tab)
+            && let Some(current_dir) = tab.current_dir()
+        {
+            paths.push(current_dir.to_path_buf());
         }
         if let Some(watcher) = &mut self.file_watcher {
             watcher.update_paths(&paths);
@@ -2235,21 +2104,46 @@ impl YexApp {
             return;
         }
 
+        let existing_names_lower = self.loaded_names_lower_for(&parent);
+        let suggested = crate::util::suggest_unique_name(
+            self.lang.strings().dlg_new_folder_default,
+            true,
+            &existing_names_lower,
+        );
         self.dialog = Some(Dialog::NewFolder {
             parent,
-            input: self.lang.strings().dlg_new_folder_default.to_owned(),
-            error: None,
+            input: suggested,
+            existing_names_lower,
             focus: true,
         });
     }
 
     pub(crate) fn open_new_notepad_file_dialog(&mut self, parent: PathBuf) {
+        let existing_names_lower = self.loaded_names_lower_for(&parent);
+        let suggested = crate::util::suggest_unique_name(
+            self.lang.strings().dlg_new_notepad_default,
+            false,
+            &existing_names_lower,
+        );
         self.dialog = Some(Dialog::NewNotepadFile {
             parent,
-            input: self.lang.strings().dlg_new_notepad_default.to_owned(),
-            error: None,
+            input: suggested,
+            existing_names_lower,
             focus: true,
         });
+    }
+
+    fn loaded_names_lower_for(&self, parent: &Path) -> HashSet<String> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.current_dir().is_some_and(|dir| same_path(dir, parent)))
+            .map(|tab| {
+                tab.entries
+                    .iter()
+                    .map(|entry| entry.name_lower.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub(crate) fn execute_create_folder(&mut self, parent: PathBuf, name: String) {
@@ -2324,6 +2218,11 @@ impl YexApp {
             ContextAction::NewFolder { parent } => self.open_new_folder_dialog(parent),
             ContextAction::NewNotepadFile { parent } => self.open_new_notepad_file_dialog(parent),
             ContextAction::OpenNewTab { path } => self.open_new_tab(path),
+            ContextAction::OpenNewWindow { path } => {
+                if let Err(error) = open_new_window(&path) {
+                    self.set_error(error);
+                }
+            }
             ContextAction::TogglePin(path) => self.toggle_pin(path),
             ContextAction::Properties(paths) => self.open_properties(paths),
             ContextAction::Refresh => self.reload_tab(tab_index),
@@ -2603,16 +2502,7 @@ impl YexApp {
         let toggle_search = ctx
             .input_mut(|input| input.consume_key(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::F));
         let toggle_preview = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::P));
-        let toggle_split = ctx
-            .input_mut(|input| input.consume_key(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::S));
-        let switch_pane = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F6));
 
-        if toggle_split {
-            self.toggle_split();
-        }
-        if switch_pane && self.split_view {
-            self.focus_pane(!self.focused_left);
-        }
         if toggle_preview {
             self.toggle_preview();
         }
@@ -2628,12 +2518,6 @@ impl YexApp {
                 && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Z));
             if undo {
                 self.undo_last();
-            }
-
-            let switch_pane_tab =
-                ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab));
-            if switch_pane_tab && self.split_view {
-                self.focus_pane(!self.focused_left);
             }
 
             let typed = ctx.input(|input| {
@@ -3098,20 +2982,6 @@ impl YexApp {
                                     );
                                 }
                             }
-                        }
-
-                        if self.split_view {
-                            status_divider(ui, border);
-                            ui.label(
-                                RichText::new(if self.focused_left {
-                                    s.status_left_pane
-                                } else {
-                                    s.status_right_pane
-                                })
-                                .weak()
-                                .size(12.0),
-                            )
-                            .on_hover_text(s.status_switch_pane_tooltip);
                         }
 
                         if let Some(notice) = &self.notice {
@@ -3660,62 +3530,198 @@ impl YexApp {
             ));
         }
 
-        // 5. Acciones integradas
-        entries.push(PaletteEntry::new(
-            s.palette_act_new_folder,
+        // 5. Opciones y comandos de la aplicación (con palabras clave para búsqueda directa)
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_theme_dark,
+            s.settings_tab_appearance,
+            "tema oscuro dark theme mode apariencia color",
             "",
-            "Ctrl+Shift+N",
-            PaletteCategory::Action,
-            PaletteAction::NewFolder,
+            PaletteCategory::Option,
+            PaletteAction::SetThemeDark(true),
         ));
-        entries.push(PaletteEntry::new(
-            s.palette_act_toggle_split,
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_theme_light,
+            s.settings_tab_appearance,
+            "tema claro light theme mode apariencia color",
             "",
-            "Ctrl+Shift+S",
-            PaletteCategory::Action,
-            PaletteAction::ToggleSplit,
+            PaletteCategory::Option,
+            PaletteAction::SetThemeDark(false),
         ));
-        entries.push(PaletteEntry::new(
-            s.palette_act_toggle_preview,
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_view_details,
+            s.toolbar_view_mode,
+            "vista detalles tabla lista details view table",
             "",
-            "Alt+P",
-            PaletteCategory::Action,
-            PaletteAction::TogglePreview,
+            PaletteCategory::Option,
+            PaletteAction::SetViewMode(ViewMode::Details),
         ));
-        entries.push(PaletteEntry::new(
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_view_grid,
+            s.toolbar_view_mode,
+            "vista iconos cuadricula miniaturas grid icons thumbnails",
+            "",
+            PaletteCategory::Option,
+            PaletteAction::SetViewMode(ViewMode::LargeIcons),
+        ));
+        entries.push(PaletteEntry::with_keywords(
             s.palette_act_toggle_hidden,
+            s.settings_tab_files,
+            "ocultos hidden archivos files vista mostrar ocultar",
             "",
-            "",
-            PaletteCategory::Action,
+            PaletteCategory::Option,
             PaletteAction::ToggleHidden,
         ));
-        entries.push(PaletteEntry::new(
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_toggle_extensions,
+            s.settings_tab_files,
+            "extensiones extensions archivos files vista mostrar ocultar",
+            "",
+            PaletteCategory::Option,
+            PaletteAction::ToggleExtensions,
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_toggle_preview,
+            s.toolbar_preview,
+            "vista previsualizacion preview panel lateral",
+            "Alt+P",
+            PaletteCategory::Option,
+            PaletteAction::TogglePreview,
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_new_tab,
+            "",
+            "nueva pestana tab",
+            "Ctrl+T",
+            PaletteCategory::Action,
+            PaletteAction::NewTab,
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_new_window,
+            "",
+            "nueva ventana window",
+            "Ctrl+N",
+            PaletteCategory::Action,
+            PaletteAction::NewWindow,
+        ));
+        entries.push(PaletteEntry::with_keywords(
             s.palette_act_open_terminal,
             "",
+            "terminal powershell cmd consola shell",
             "",
             PaletteCategory::Action,
             PaletteAction::OpenTerminalHere,
         ));
-        entries.push(PaletteEntry::new(
+        entries.push(PaletteEntry::with_keywords(
             s.palette_act_connect_network,
             "",
+            "red network smb unidad compartir",
             "",
             PaletteCategory::Action,
             PaletteAction::ConnectNetwork,
         ));
-        entries.push(PaletteEntry::new(
-            s.palette_act_empty_trash,
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_reload,
             "",
+            "actualizar recargar refrescar reload refresh",
+            "F5",
+            PaletteCategory::Action,
+            PaletteAction::Reload,
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_new_text_file,
+            "",
+            "nuevo archivo texto crear file txt notas",
+            "",
+            PaletteCategory::Action,
+            PaletteAction::NewTextFile,
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_new_folder,
+            "",
+            "nueva carpeta crear folder mkdir",
+            "Ctrl+Shift+N",
+            PaletteCategory::Action,
+            PaletteAction::NewFolder,
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_sort_name,
+            "",
+            "ordenar nombre sort name",
+            "",
+            PaletteCategory::Action,
+            PaletteAction::SortBy(SortColumn::Name),
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_sort_size,
+            "",
+            "ordenar tamano size",
+            "",
+            PaletteCategory::Action,
+            PaletteAction::SortBy(SortColumn::Size),
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_sort_modified,
+            "",
+            "ordenar fecha modificacion date modified",
+            "",
+            PaletteCategory::Action,
+            PaletteAction::SortBy(SortColumn::Modified),
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_sort_kind,
+            "",
+            "ordenar tipo extension kind type",
+            "",
+            PaletteCategory::Action,
+            PaletteAction::SortBy(SortColumn::Kind),
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_settings,
+            "",
+            "ajustes configuracion opciones preferencias settings",
+            "",
+            PaletteCategory::Option,
+            PaletteAction::OpenSettings(None),
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_settings_appearance,
+            s.toolbar_settings,
+            "ajustes apariencia tema vista settings appearance theme",
+            "",
+            PaletteCategory::Option,
+            PaletteAction::OpenSettings(Some(SettingsSection::Appearance)),
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_settings_language,
+            s.toolbar_settings,
+            "ajustes idioma lenguaje settings language",
+            "",
+            PaletteCategory::Option,
+            PaletteAction::OpenSettings(Some(SettingsSection::Appearance)),
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_settings_updates,
+            s.toolbar_settings,
+            "ajustes actualizaciones version settings updates",
+            "",
+            PaletteCategory::Option,
+            PaletteAction::OpenSettings(Some(SettingsSection::Updates)),
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_check_updates,
+            s.settings_tab_updates,
+            "comprobar buscar actualizaciones updates version",
+            "",
+            PaletteCategory::Action,
+            PaletteAction::CheckUpdates,
+        ));
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_empty_trash,
+            s.trash_title,
+            "vaciar papelera trash recycle bin",
             "",
             PaletteCategory::Action,
             PaletteAction::EmptyTrash,
-        ));
-        entries.push(PaletteEntry::new(
-            s.palette_act_settings,
-            "",
-            "",
-            PaletteCategory::Action,
-            PaletteAction::OpenSettings,
         ));
 
         self.palette = Some(PaletteState::new(entries));
@@ -3725,11 +3731,7 @@ impl YexApp {
         match action {
             PaletteAction::SwitchTab(idx) => {
                 if idx < self.tabs.len() {
-                    if self.split_view && idx == self.secondary_tab {
-                        std::mem::swap(&mut self.active_tab, &mut self.secondary_tab);
-                    } else {
-                        self.active_tab = idx;
-                    }
+                    self.active_tab = idx;
                 }
             }
             PaletteAction::Navigate(path) => self.navigate_active(path),
@@ -3737,18 +3739,44 @@ impl YexApp {
                 let index = self.active_tab;
                 self.load_tab_location(index, TabLocation::RecycleBin, true);
             }
-            PaletteAction::NewFolder => {
-                if let Some(parent) = self.active().current_dir().map(Path::to_path_buf) {
-                    self.open_new_folder_dialog(parent);
+            PaletteAction::SetThemeDark(dark) => {
+                self.config.theme = if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+                self.dark_mode = effective_dark(self.config.theme, self.system_dark);
+                apply_theme(&self.ctx, self.dark_mode);
+                crate::win_frame::apply_dark_mode(self.window_hwnd, self.dark_mode);
+                self.config.save_async();
+            }
+            PaletteAction::SetViewMode(mode) => {
+                if self.config.view_mode != mode {
+                    self.config.view_mode = mode;
+                    self.config.save_async();
                 }
             }
-            PaletteAction::ToggleSplit => self.toggle_split(),
-            PaletteAction::TogglePreview => self.toggle_preview(),
             PaletteAction::ToggleHidden => {
                 self.config.show_hidden = !self.config.show_hidden;
                 self.config.save_async();
                 for i in 0..self.tabs.len() {
                     self.reload_tab(i);
+                }
+            }
+            PaletteAction::ToggleExtensions => {
+                self.config.hide_known_extensions = !self.config.hide_known_extensions;
+                self.config.save_async();
+            }
+            PaletteAction::TogglePreview => self.toggle_preview(),
+            PaletteAction::NewTab => self.new_tab(),
+            PaletteAction::NewWindow => {
+                let path = self
+                    .active()
+                    .current_dir()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(initial_directory);
+                if let Err(error) = open_new_window(&path) {
+                    self.set_error(error);
                 }
             }
             PaletteAction::OpenTerminalHere => {
@@ -3768,10 +3796,39 @@ impl YexApp {
                 });
             }
             PaletteAction::ConnectNetwork => self.open_network_dialog(),
+            PaletteAction::Reload => self.reload_active(),
+            PaletteAction::NewTextFile => {
+                if let Some(parent) = self.active().current_dir().map(Path::to_path_buf) {
+                    self.open_new_notepad_file_dialog(parent);
+                }
+            }
+            PaletteAction::NewFolder => {
+                if let Some(parent) = self.active().current_dir().map(Path::to_path_buf) {
+                    self.open_new_folder_dialog(parent);
+                }
+            }
+            PaletteAction::SortBy(column) => {
+                let idx = self.active_tab;
+                if !self.tabs[idx].is_recycle_bin() && !self.tabs[idx].is_archive() {
+                    self.tabs[idx].set_sort(column);
+                }
+            }
+            PaletteAction::OpenSettings(section) => {
+                if let Some(sec) = section {
+                    self.settings_section = sec;
+                }
+                self.open_settings();
+            }
+            PaletteAction::CheckUpdates => {
+                self.settings_section = SettingsSection::Updates;
+                self.open_settings();
+                if !updater::is_packaged_msix() {
+                    self.start_update_check(false);
+                }
+            }
             PaletteAction::EmptyTrash => {
                 self.dialog = Some(Dialog::ConfirmTrashEmpty { count: 0 });
             }
-            PaletteAction::OpenSettings => self.open_settings(),
         }
     }
 

@@ -12,8 +12,8 @@ use zeroize::Zeroize;
 
 use crate::app::YexApp;
 use crate::bulk_rename::{
-    self, BulkRenameConflict, BulkRenameOptions, BulkRenamePreviewRow, BulkRenameSource,
-    BulkRenameStatus,
+    self, BulkNumberFormat, BulkRenameConflict, BulkRenameMode, BulkRenameOptions,
+    BulkRenamePreviewRow, BulkRenameSource, BulkRenameStatus,
 };
 use crate::config::{ThemeMode, ViewMode};
 use crate::fs_ops::{
@@ -141,13 +141,13 @@ pub(crate) enum Dialog {
     NewFolder {
         parent: PathBuf,
         input: String,
-        error: Option<String>,
+        existing_names_lower: HashSet<String>,
         focus: bool,
     },
     NewNotepadFile {
         parent: PathBuf,
         input: String,
-        error: Option<String>,
+        existing_names_lower: HashSet<String>,
         focus: bool,
     },
     ConnectNetwork {
@@ -175,6 +175,40 @@ pub(crate) enum DialogSubmit {
     ConfirmDelete { paths: Vec<PathBuf> },
     ConfirmTrashPurge { items: Vec<TrashItem> },
     ConfirmTrashEmpty,
+}
+
+fn select_name_range(ui: &egui::Ui, response: &egui::Response, text: &str, select_all: bool) {
+    let end_chars = if select_all {
+        text.chars().count()
+    } else {
+        match text.rfind('.') {
+            Some(dot) if dot > 0 && dot + 1 < text.len() => text[..dot].chars().count(),
+            _ => text.chars().count(),
+        }
+    };
+    let mut state = egui::text_edit::TextEditState::load(ui.ctx(), response.id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(end_chars),
+        )));
+    state.store(ui.ctx(), response.id);
+}
+
+fn validate_create_name(
+    input: &str,
+    existing_names_lower: &HashSet<String>,
+    exists_msg: &str,
+) -> Option<String> {
+    let trimmed = input.trim();
+    if let Err(err) = fs_ops::validate_entry_name(trimmed) {
+        return Some(err);
+    }
+    if existing_names_lower.contains(&trimmed.to_lowercase()) {
+        return Some(exists_msg.to_owned());
+    }
+    None
 }
 
 fn property_card_row(ui: &mut egui::Ui, label: &str, value: &str, divider: bool) {
@@ -279,7 +313,7 @@ impl YexApp {
                     Dialog::NewFolder {
                         parent,
                         input,
-                        error,
+                        existing_names_lower,
                         focus,
                     } => {
                         ui.heading(s.dlg_new_folder_title);
@@ -303,20 +337,33 @@ impl YexApp {
                         );
                         if *focus {
                             response.request_focus();
+                            select_name_range(ui, &response, input, true);
                             *focus = false;
                         }
                         modal_focus.set_first(&response);
-                        if let Some(error) = error {
+
+                        let validation_error = validate_create_name(
+                            input,
+                            existing_names_lower,
+                            s.bulk_rename_conflict_exists,
+                        );
+                        if let Some(err) = &validation_error {
                             ui.add_space(4.0);
                             let color = ui.visuals().error_fg_color;
-                            ui.label(RichText::new(error.as_str()).color(color));
+                            ui.label(RichText::new(err.as_str()).color(color));
                         }
 
                         let enter = ui.input(|input| input.key_pressed(Key::Enter));
                         let mut do_submit = false;
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button(s.dlg_create_folder).clicked() {
+                            if ui
+                                .add_enabled(
+                                    validation_error.is_none(),
+                                    egui::Button::new(s.dlg_create_folder),
+                                )
+                                .clicked()
+                            {
                                 do_submit = true;
                             }
                             if ui.button(s.cancel).clicked() {
@@ -325,24 +372,20 @@ impl YexApp {
                         });
 
                         if enter || do_submit {
-                            match fs_ops::validate_entry_name(input) {
-                                Ok(()) => {
-                                    submit = Some(DialogSubmit::NewFolder {
-                                        parent: parent.clone(),
-                                        name: input.clone(),
-                                    });
-                                }
-                                Err(message) => {
-                                    *error = Some(message);
-                                    response.request_focus();
-                                }
+                            if validation_error.is_none() {
+                                submit = Some(DialogSubmit::NewFolder {
+                                    parent: parent.clone(),
+                                    name: input.trim().to_owned(),
+                                });
+                            } else {
+                                response.request_focus();
                             }
                         }
                     }
                     Dialog::NewNotepadFile {
                         parent,
                         input,
-                        error,
+                        existing_names_lower,
                         focus,
                     } => {
                         ui.heading(s.dlg_new_notepad_title);
@@ -367,20 +410,33 @@ impl YexApp {
                         );
                         if *focus {
                             response.request_focus();
+                            select_name_range(ui, &response, input, false);
                             *focus = false;
                         }
                         modal_focus.set_first(&response);
-                        if let Some(error) = error {
+
+                        let validation_error = validate_create_name(
+                            input,
+                            existing_names_lower,
+                            s.bulk_rename_conflict_exists,
+                        );
+                        if let Some(err) = &validation_error {
                             ui.add_space(4.0);
                             let color = ui.visuals().error_fg_color;
-                            ui.label(RichText::new(error.as_str()).color(color));
+                            ui.label(RichText::new(err.as_str()).color(color));
                         }
 
                         let enter = ui.input(|input| input.key_pressed(Key::Enter));
                         let mut do_submit = false;
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button(s.dlg_create_and_edit).clicked() {
+                            if ui
+                                .add_enabled(
+                                    validation_error.is_none(),
+                                    egui::Button::new(s.dlg_create_and_edit),
+                                )
+                                .clicked()
+                            {
                                 do_submit = true;
                             }
                             if ui.button(s.cancel).clicked() {
@@ -389,17 +445,13 @@ impl YexApp {
                         });
 
                         if enter || do_submit {
-                            match fs_ops::validate_entry_name(input) {
-                                Ok(()) => {
-                                    submit = Some(DialogSubmit::NewNotepadFile {
-                                        parent: parent.clone(),
-                                        name: input.clone(),
-                                    });
-                                }
-                                Err(message) => {
-                                    *error = Some(message);
-                                    response.request_focus();
-                                }
+                            if validation_error.is_none() {
+                                submit = Some(DialogSubmit::NewNotepadFile {
+                                    parent: parent.clone(),
+                                    name: input.trim().to_owned(),
+                                });
+                            } else {
+                                response.request_focus();
                             }
                         }
                     }
@@ -2649,124 +2701,155 @@ impl YexApp {
                     });
                 });
                 ui.separator();
-                ui.add_space(4.0);
+                ui.add_space(6.0);
 
                 let mut options_changed = false;
 
-                // Modo simple (nombre base) + incluir extensión
-                egui::Grid::new("yex_bulk_rename_grid")
-                    .num_columns(2)
-                    .spacing(Vec2::new(10.0, 8.0))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(s.bulk_rename_base_name).size(12.5));
-                        ui.horizontal(|ui| {
-                            let base_edit = ui.add(
-                                egui::TextEdit::singleline(&mut state.options.base_name)
-                                    .hint_text(s.bulk_rename_base_hint)
-                                    .desired_width(290.0),
-                            );
-                            if state.focus_input {
-                                base_edit.request_focus();
-                                state.focus_input = false;
-                            }
-                            if base_edit.changed() {
-                                options_changed = true;
-                            }
-                            if ui
-                                .checkbox(
-                                    &mut state.options.include_extension,
-                                    s.bulk_rename_include_ext,
-                                )
-                                .changed()
-                            {
-                                options_changed = true;
-                            }
-                        });
-                        ui.end_row();
+                // Selector segmentado de dos modos excluyentes: Renombrar todos | Buscar y reemplazar
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (mode, label) in [
+                        (BulkRenameMode::RenameAll, s.bulk_rename_mode_all),
+                        (BulkRenameMode::FindReplace, s.bulk_rename_mode_find),
+                    ] {
+                        let selected = state.options.mode == mode;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.5)
+                                .strong(),
+                        )
+                        .selected(selected)
+                        .min_size(Vec2::new(150.0, 28.0));
+                        if ui.add(btn).clicked() && !selected {
+                            state.options.mode = mode;
+                            state.focus_input = true;
+                            options_changed = true;
+                        }
+                    }
+                });
 
-                        ui.label(RichText::new(s.bulk_rename_find).size(12.5));
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut state.options.find)
-                                        .desired_width(155.0),
-                                )
-                                .changed()
-                            {
-                                options_changed = true;
-                            }
-                            ui.label(RichText::new(s.bulk_rename_replace).size(12.5));
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut state.options.replace)
-                                        .desired_width(140.0),
-                                )
-                                .changed()
-                            {
-                                options_changed = true;
-                            }
-                            if ui
-                                .checkbox(
-                                    &mut state.options.case_sensitive,
-                                    s.bulk_rename_case_sensitive,
-                                )
-                                .changed()
-                            {
-                                options_changed = true;
-                            }
-                        });
-                        ui.end_row();
+                ui.add_space(8.0);
 
-                        ui.label(RichText::new(s.bulk_rename_prefix).size(12.5));
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut state.options.prefix)
-                                        .desired_width(155.0),
-                                )
-                                .changed()
-                            {
-                                options_changed = true;
-                            }
-                            ui.label(RichText::new(s.bulk_rename_suffix).size(12.5));
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut state.options.suffix)
-                                        .desired_width(155.0),
-                                )
-                                .changed()
-                            {
-                                options_changed = true;
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label(RichText::new(s.bulk_rename_start_number).size(12.5));
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut state.options.start_number)
-                                        .range(0..=99999)
-                                        .speed(0.2),
-                                )
-                                .changed()
-                            {
-                                options_changed = true;
-                            }
-                            ui.add_space(12.0);
-                            ui.label(RichText::new(s.bulk_rename_padding).size(12.5));
-                            for (pad, label) in [(1u8, "1"), (2u8, "01"), (3u8, "001")] {
-                                if ui
-                                    .selectable_label(state.options.zero_padding == pad, label)
-                                    .clicked()
-                                {
-                                    state.options.zero_padding = pad;
+                match state.options.mode {
+                    BulkRenameMode::RenameAll => {
+                        egui::Grid::new("yex_bulk_rename_all_grid")
+                            .num_columns(2)
+                            .spacing(Vec2::new(10.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(s.bulk_rename_base_name).size(12.5));
+                                let base_edit = ui.add(
+                                    egui::TextEdit::singleline(&mut state.options.base_name)
+                                        .id_salt("yex_bulk_base_input")
+                                        .hint_text(s.bulk_rename_base_hint)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if state.focus_input {
+                                    base_edit.request_focus();
+                                    state.focus_input = false;
+                                }
+                                if base_edit.changed() {
                                     options_changed = true;
                                 }
-                            }
-                        });
-                        ui.end_row();
-                    });
+                                ui.end_row();
+
+                                ui.label(RichText::new(s.bulk_rename_format).size(12.5));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for (fmt, label) in [
+                                        (BulkNumberFormat::Attached, s.bulk_rename_fmt_attached),
+                                        (BulkNumberFormat::Dash, s.bulk_rename_fmt_dash),
+                                        (BulkNumberFormat::Parentheses, s.bulk_rename_fmt_parens),
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                state.options.number_format == fmt,
+                                                RichText::new(label).size(12.5),
+                                            )
+                                            .clicked()
+                                        {
+                                            state.options.number_format = fmt;
+                                            options_changed = true;
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+
+                                ui.label(RichText::new(s.bulk_rename_start_number).size(12.5));
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut state.options.start_number)
+                                                .range(0..=99999)
+                                                .speed(0.2),
+                                        )
+                                        .changed()
+                                    {
+                                        options_changed = true;
+                                    }
+                                    ui.add_space(16.0);
+                                    ui.label(RichText::new(s.bulk_rename_padding).size(12.5));
+                                    for (pad, label) in [(1u8, "1"), (2u8, "01"), (3u8, "001")] {
+                                        if ui
+                                            .selectable_label(
+                                                state.options.zero_padding == pad,
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            state.options.zero_padding = pad;
+                                            options_changed = true;
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+                            });
+                    }
+                    BulkRenameMode::FindReplace => {
+                        egui::Grid::new("yex_bulk_find_replace_grid")
+                            .num_columns(2)
+                            .spacing(Vec2::new(10.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(s.bulk_rename_find).size(12.5));
+                                let find_edit = ui.add(
+                                    egui::TextEdit::singleline(&mut state.options.find)
+                                        .id_salt("yex_bulk_find_input")
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if state.focus_input {
+                                    find_edit.request_focus();
+                                    state.focus_input = false;
+                                }
+                                if find_edit.changed() {
+                                    options_changed = true;
+                                }
+                                ui.end_row();
+
+                                ui.label(RichText::new(s.bulk_rename_replace).size(12.5));
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut state.options.replace)
+                                                .id_salt("yex_bulk_replace_input")
+                                                .desired_width(290.0),
+                                        )
+                                        .changed()
+                                    {
+                                        options_changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut state.options.case_sensitive,
+                                            s.bulk_rename_case_sensitive,
+                                        )
+                                        .changed()
+                                    {
+                                        options_changed = true;
+                                    }
+                                });
+                                ui.end_row();
+                            });
+                    }
+                }
 
                 if options_changed {
                     state.recompute();
@@ -3145,6 +3228,12 @@ impl YexApp {
 
                         ui.add_space(6.0);
 
+                        let row_height = 42.0;
+                        let row_gap = 2.0;
+                        let list_max_height =
+                            ((screen.height() - 190.0).min(8.0 * (row_height + row_gap)))
+                                .max(5.0 * (row_height + row_gap));
+
                         if state.filtered.is_empty() {
                             ui.add_space(16.0);
                             ui.vertical_centered(|ui| {
@@ -3154,15 +3243,15 @@ impl YexApp {
                         } else {
                             egui::ScrollArea::vertical()
                                 .id_salt("yex_palette_results")
-                                .max_height(350.0)
+                                .max_height(list_max_height)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.spacing_mut().item_spacing.y = row_gap;
                                     for (pos, &entry_idx) in state.filtered.iter().enumerate() {
                                         let entry = &state.entries[entry_idx];
                                         let is_selected = pos == state.selected;
                                         let (row_rect, response) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), 36.0),
+                                            Vec2::new(ui.available_width(), row_height),
                                             Sense::click(),
                                         );
 
@@ -3263,7 +3352,7 @@ impl YexApp {
                                         };
                                         let title_galley = ui.painter().layout_job(title_job);
                                         ui.painter().with_clip_rect(text_clip).galley(
-                                            egui::pos2(text_left, row_rect.top() + 3.0),
+                                            egui::pos2(text_left, row_rect.top() + 5.0),
                                             title_galley,
                                             ui.visuals().strong_text_color(),
                                         );
@@ -3274,6 +3363,7 @@ impl YexApp {
                                             PaletteCategory::QuickAccess => s.palette_cat_quick,
                                             PaletteCategory::Recent => s.palette_cat_recent,
                                             PaletteCategory::Action => s.palette_cat_action,
+                                            PaletteCategory::Option => s.palette_cat_option,
                                         };
                                         let sub_text = if entry.subtitle.is_empty() {
                                             cat_label.to_owned()
@@ -3283,7 +3373,7 @@ impl YexApp {
                                         let mut sub_job = egui::text::LayoutJob::single_section(
                                             sub_text,
                                             egui::TextFormat {
-                                                font_id: egui::FontId::proportional(11.0),
+                                                font_id: egui::FontId::proportional(11.5),
                                                 color: ui.visuals().weak_text_color(),
                                                 ..Default::default()
                                             },
@@ -3296,7 +3386,7 @@ impl YexApp {
                                         };
                                         let sub_galley = ui.painter().layout_job(sub_job);
                                         ui.painter().with_clip_rect(text_clip).galley(
-                                            egui::pos2(text_left, row_rect.top() + 19.0),
+                                            egui::pos2(text_left, row_rect.top() + 23.0),
                                             sub_galley,
                                             ui.visuals().weak_text_color(),
                                         );
@@ -3411,6 +3501,12 @@ fn paint_palette_icon(
             painter.line_segment([egui::pos2(c.x - 4.0, c.y - 3.5), egui::pos2(c.x + 0.5, c.y)], stroke);
             painter.line_segment([egui::pos2(c.x + 0.5, c.y), egui::pos2(c.x - 4.0, c.y + 3.5)], stroke);
             painter.line_segment([egui::pos2(c.x + 1.5, c.y + 3.5), egui::pos2(c.x + 5.0, c.y + 3.5)], stroke);
+        }
+        PaletteCategory::Option => {
+            let c = rect.center();
+            let stroke = Stroke::new(1.3, color);
+            painter.circle_stroke(c, 4.0, stroke);
+            painter.circle_filled(c, 1.5, color);
         }
     }
 }

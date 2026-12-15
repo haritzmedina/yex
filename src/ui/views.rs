@@ -23,7 +23,7 @@ use crate::trash_bin::{TrashEntry, TrashSize};
 use crate::ui::icons::{
     ContextMenuIcon, paint_context_menu_icon, paint_entry_icon, paint_sort_indicator,
 };
-use crate::ui::theme::{border_color, content_bg, pane_frame, surface_raised};
+use crate::ui::theme::{border_color, content_bg, surface_raised};
 use crate::util::{format_optional_datetime, format_size, path_key, same_volume};
 
 const ROW_HEIGHT: f32 = 27.0;
@@ -168,6 +168,7 @@ enum QuickBarAction {
 pub(crate) enum EntryMenuItem {
     Open,
     OpenNewTab,
+    OpenNewWindow,
     TogglePin,
     CopyPath,
     SevenZip,
@@ -183,6 +184,7 @@ pub(crate) enum EntryMenuItem {
 pub(crate) enum FolderMenuItem {
     Open,
     OpenNewTab,
+    OpenNewWindow,
     NewFolder,
     NewNotepadFile,
     Refresh,
@@ -207,6 +209,7 @@ pub(crate) fn entry_menu_spec(
     let mut primary = vec![EntryMenuItem::Open];
     if entry.is_dir {
         primary.push(EntryMenuItem::OpenNewTab);
+        primary.push(EntryMenuItem::OpenNewWindow);
         primary.push(EntryMenuItem::TogglePin);
     }
     primary.push(EntryMenuItem::CopyPath);
@@ -247,6 +250,7 @@ pub(crate) fn folder_menu_spec(options: &FolderMenuOptions<'_>) -> MenuGroups<Fo
     if options.show_open {
         primary.push(FolderMenuItem::Open);
         primary.push(FolderMenuItem::OpenNewTab);
+        primary.push(FolderMenuItem::OpenNewWindow);
     }
     primary.push(FolderMenuItem::NewFolder);
     if options.integrations.notepad_plus_plus.is_some() {
@@ -591,6 +595,21 @@ pub(crate) fn folder_context_menu(
                     });
                 }
             }
+            FolderMenuItem::OpenNewWindow => {
+                if context_menu_row(
+                    ui,
+                    ContextMenuIcon::OpenNewTab,
+                    s.open_new_window,
+                    None,
+                    false,
+                )
+                .clicked()
+                {
+                    action = Some(ContextAction::OpenNewWindow {
+                        path: dir.to_path_buf(),
+                    });
+                }
+            }
             FolderMenuItem::NewFolder => {
                 if context_menu_row(
                     ui,
@@ -726,9 +745,6 @@ pub(crate) fn folder_context_menu(
 
 impl YexApp {
     pub(crate) fn show_central(&mut self, ui: &mut egui::Ui) {
-        let split_view = self.split_view;
-        let focused_left = self.focused_left;
-        let (left_tab, right_tab) = self.pane_tabs();
         let has_clipboard = self.has_file_clipboard();
         let hide_known_extensions = self.config.hide_known_extensions;
         let view_mode = self.config.view_mode;
@@ -748,10 +764,7 @@ impl YexApp {
         };
         let dark_mode = self.dark_mode;
         let content = content_bg(dark_mode);
-        let mut left_action: Option<TabAction> = None;
-        let mut right_action: Option<TabAction> = None;
-        let mut left_rect = None;
-        let mut right_rect = None;
+        let mut action: Option<TabAction> = None;
 
         egui::CentralPanel::default()
             .frame(
@@ -760,56 +773,10 @@ impl YexApp {
                     .inner_margin(Margin::symmetric(6, 6)),
             )
             .show(ui, |ui| {
-                if split_view {
-                    let available = ui.available_width().max(320.0);
-                    let max_left = (available - 180.0).max(240.0);
-                    let left = egui::Panel::left("yex_split_left")
-                        .default_size((available * 0.5).max(200.0))
-                        .min_size(160.0)
-                        .max_size(max_left)
-                        .resizable(true)
-                        .frame(pane_frame(focused_left, dark_mode))
-                        .show(ui, |ui| {
-                            left_action =
-                                self.show_pane(ui, left_tab, focused_left, true, &tab_options);
-                        });
-                    left_rect = Some(left.response.rect);
-
-                    let right = egui::CentralPanel::default()
-                        .frame(pane_frame(!focused_left, dark_mode))
-                        .show(ui, |ui| {
-                            right_action =
-                                self.show_pane(ui, right_tab, !focused_left, true, &tab_options);
-                        });
-                    right_rect = Some(right.response.rect);
-                } else {
-                    left_action = self.show_pane(ui, self.active_tab, true, false, &tab_options);
-                }
+                action = self.show_pane(ui, self.active_tab, &tab_options);
             });
 
-        if split_view {
-            let pointer_pos = self.ctx.input(|input| input.pointer.interact_pos());
-            let clicked = self.ctx.input(|input| input.pointer.any_click());
-            if clicked
-                && self.dialog.is_none()
-                && let Some(pos) = pointer_pos
-            {
-                if left_rect.is_some_and(|rect| rect.contains(pos)) {
-                    self.focus_pane(true);
-                } else if right_rect.is_some_and(|rect| rect.contains(pos)) {
-                    self.focus_pane(false);
-                }
-            }
-
-            if let Some(action) = left_action {
-                self.focus_pane(true);
-                self.handle_tab_action_for(left_tab, action);
-            }
-            if let Some(action) = right_action {
-                self.focus_pane(false);
-                self.handle_tab_action_for(right_tab, action);
-            }
-        } else if let Some(action) = left_action {
+        if let Some(action) = action {
             self.handle_tab_action_for(self.active_tab, action);
         }
     }
@@ -818,8 +785,6 @@ impl YexApp {
         &mut self,
         ui: &mut egui::Ui,
         tab_index: usize,
-        focused: bool,
-        show_header: bool,
         options: &TabUiOptions<'_>,
     ) -> Option<TabAction> {
         if tab_index >= self.tabs.len() {
@@ -827,35 +792,6 @@ impl YexApp {
         }
 
         let pane_rect = ui.available_rect_before_wrap();
-        if show_header {
-            let title = self.tabs[tab_index].title(options.lang);
-            let path = self.tabs[tab_index]
-                .current_dir()
-                .map(|dir| dir.display().to_string())
-                .unwrap_or_else(|| options.lang.strings().trash_title.to_owned());
-            let accent = if focused {
-                ui.visuals().hyperlink_color
-            } else {
-                ui.visuals().weak_text_color()
-            };
-
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(12.5).strong());
-                if focused {
-                    ui.label(
-                        RichText::new(options.lang.strings().pane_active_badge)
-                            .size(9.0)
-                            .strong()
-                            .color(accent),
-                    );
-                }
-            });
-            ui.add(egui::Label::new(RichText::new(&path).monospace().size(10.0).weak()).truncate())
-                .on_hover_text(path);
-            ui.add_space(2.0);
-            ui.separator();
-            ui.add_space(2.0);
-        }
 
         let action = {
             let tab = &mut self.tabs[tab_index];
@@ -3411,6 +3347,20 @@ fn entry_context_menu(
                     path: entry.path.clone(),
                 });
             }
+            EntryMenuItem::OpenNewWindow
+                if context_menu_row(
+                    ui,
+                    ContextMenuIcon::OpenNewTab,
+                    s.open_new_window,
+                    None,
+                    false,
+                )
+                .clicked() =>
+            {
+                action = Some(ContextAction::OpenNewWindow {
+                    path: entry.path.clone(),
+                });
+            }
             EntryMenuItem::TogglePin => {
                 let is_pinned = options.pinned.contains(&pinned_key(&entry.path));
                 let (icon, label) = if is_pinned {
@@ -3748,6 +3698,7 @@ mod tests {
             vec![
                 EntryMenuItem::Open,
                 EntryMenuItem::OpenNewTab,
+                EntryMenuItem::OpenNewWindow,
                 EntryMenuItem::TogglePin,
                 EntryMenuItem::CopyPath,
             ]

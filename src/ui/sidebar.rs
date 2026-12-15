@@ -268,7 +268,12 @@ impl YexApp {
             .frame(
                 egui::Frame::NONE
                     .fill(base)
-                    .inner_margin(Margin::symmetric(8, 8)),
+                    .inner_margin(Margin {
+                        left: 8,
+                        right: 8,
+                        top: 14,
+                        bottom: 8,
+                    }),
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()

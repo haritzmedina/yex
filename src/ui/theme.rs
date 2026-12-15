@@ -87,24 +87,6 @@ pub(crate) fn text_edit_bg(dark_mode: bool) -> Color32 {
     }
 }
 
-pub(crate) fn pane_frame(focused: bool, dark_mode: bool) -> egui::Frame {
-    let border = border_color(dark_mode);
-    let (fill, stroke) = if focused {
-        (
-            surface_raised(dark_mode),
-            Stroke::new(1.5, Color32::from_rgb(59, 130, 246)),
-        )
-    } else {
-        (surface_main(dark_mode), Stroke::new(1.0, border))
-    };
-
-    egui::Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(7)
-        .inner_margin(Margin::symmetric(8, 6))
-}
-
 pub(crate) fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
     ctx.set_theme(if dark_mode {
         egui::ThemePreference::Dark

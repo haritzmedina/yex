@@ -159,6 +159,9 @@ pub(crate) enum ContextAction {
     OpenNewTab {
         path: PathBuf,
     },
+    OpenNewWindow {
+        path: PathBuf,
+    },
     TogglePin(PathBuf),
     Properties(Vec<PathBuf>),
     Refresh,
