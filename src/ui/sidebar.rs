@@ -432,7 +432,7 @@ impl YexApp {
                                     }
                                     if ui.button(s.properties).clicked() {
                                         sidebar_action =
-                                            Some(ContextAction::Properties(drive.path.clone()));
+                                            Some(ContextAction::Properties(vec![drive.path.clone()]));
                                         ui.close();
                                     }
                                 });

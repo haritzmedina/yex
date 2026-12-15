@@ -117,7 +117,7 @@ pub(crate) enum ContextAction {
         path: PathBuf,
     },
     TogglePin(PathBuf),
-    Properties(PathBuf),
+    Properties(Vec<PathBuf>),
     Refresh,
 }
 

@@ -791,6 +791,18 @@ impl YexApp {
                         }
                     }
                 }
+                FsMessage::MultiPropertiesUpdated { request_id, data } => {
+                    let Some(properties) = &mut self.properties else {
+                        continue;
+                    };
+                    if properties.request_id != request_id {
+                        continue;
+                    }
+
+                    properties.loading = !data.finished;
+                    properties.error = None;
+                    properties.multi = Some(data);
+                }
                 FsMessage::DirectoryLoaded {
                     tab_id,
                     request_id,
@@ -2012,7 +2024,7 @@ impl YexApp {
             ContextAction::NewNotepadFile { parent } => self.open_new_notepad_file_dialog(parent),
             ContextAction::OpenNewTab { path } => self.open_new_tab(path),
             ContextAction::TogglePin(path) => self.toggle_pin(path),
-            ContextAction::Properties(path) => self.open_properties(path),
+            ContextAction::Properties(paths) => self.open_properties(paths),
             ContextAction::Refresh => self.reload_tab(tab_index),
         }
     }
@@ -2258,6 +2270,9 @@ impl YexApp {
             let new_folder = ctx.input_mut(|input| {
                 input.consume_key(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::N)
             });
+            let copy_path_shortcut = ctx.input_mut(|input| {
+                input.consume_key(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::C)
+            });
 
             if back {
                 self.go_back();
@@ -2318,6 +2333,18 @@ impl YexApp {
                 {
                     self.open_new_folder_dialog(parent);
                 }
+                if copy_path_shortcut {
+                    let mut selected: Vec<PathBuf> =
+                        self.tabs[active_tab].selected.iter().cloned().collect();
+                    selected.sort_by_key(|path| path.to_string_lossy().to_lowercase());
+                    if !selected.is_empty() {
+                        self.copy_paths_text(selected);
+                    } else if let Some(dir) =
+                        self.tabs[active_tab].current_dir().map(Path::to_path_buf)
+                    {
+                        self.copy_paths_text(vec![dir]);
+                    }
+                }
                 if properties {
                     let mut selected: Vec<PathBuf> =
                         self.tabs[active_tab].selected.iter().cloned().collect();
@@ -2325,7 +2352,7 @@ impl YexApp {
                     if selected.is_empty() {
                         if let Some(dir) = self.tabs[active_tab].current_dir().map(Path::to_path_buf)
                         {
-                            self.open_properties(dir);
+                            self.open_properties(vec![dir]);
                         }
                     } else {
                         self.open_native_properties(selected);
@@ -2959,7 +2986,10 @@ impl YexApp {
         }
     }
 
-    pub(crate) fn open_properties(&mut self, path: PathBuf) {
+    pub(crate) fn open_properties(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
         if let Some(previous) = self.properties.take() {
             previous.cancel.store(true, AtomicOrdering::Relaxed);
         }
@@ -2967,22 +2997,34 @@ impl YexApp {
         let request_id = self.next_properties_request_id;
         self.next_properties_request_id = self.next_properties_request_id.wrapping_add(1);
         let cancel = Arc::new(AtomicBool::new(false));
+        let is_multi = paths.len() >= 2;
 
         self.properties = Some(PropertiesState {
             request_id,
-            path: path.clone(),
+            paths: paths.clone(),
             loading: true,
             data: None,
+            multi: None,
             error: None,
             cancel: cancel.clone(),
         });
-        fs_ops::spawn_load_properties(
-            self.ctx.clone(),
-            self.fs_tx.clone(),
-            request_id,
-            path,
-            cancel,
-        );
+        if is_multi {
+            fs_ops::spawn_load_multi_properties(
+                self.ctx.clone(),
+                self.fs_tx.clone(),
+                request_id,
+                paths,
+                cancel,
+            );
+        } else {
+            fs_ops::spawn_load_properties(
+                self.ctx.clone(),
+                self.fs_tx.clone(),
+                request_id,
+                paths[0].clone(),
+                cancel,
+            );
+        }
     }
 
     pub(crate) fn close_properties(&mut self) {

@@ -116,7 +116,7 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(9.0, 5.0);
         style.spacing.interact_size.y = 26.0;
-        style.spacing.menu_margin = Margin::same(8);
+        style.spacing.menu_margin = Margin::same(6);
 
         style
             .text_styles

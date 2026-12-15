@@ -18,7 +18,9 @@ use crate::state::tab::{
 };
 use crate::thumbnails::{self, ThumbnailCache};
 use crate::trash_bin::{TrashEntry, TrashSize};
-use crate::ui::icons::{paint_entry_icon, paint_sort_indicator};
+use crate::ui::icons::{
+    ContextMenuIcon, paint_context_menu_icon, paint_entry_icon, paint_sort_indicator,
+};
 use crate::ui::theme::{border_color, content_bg, pane_frame, surface_raised};
 use crate::util::{format_optional_datetime, format_size, path_key, same_volume};
 
@@ -124,6 +126,387 @@ fn paint_drop_target(painter: &egui::Painter, rect: egui::Rect) {
     );
 }
 
+const CTX_MENU_WIDTH: f32 = 258.0;
+const CTX_ROW_HEIGHT: f32 = 27.0;
+const CTX_ICON_COL_WIDTH: f32 = 24.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickBarAction {
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Delete { permanent: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryMenuItem {
+    Open,
+    OpenNewTab,
+    TogglePin,
+    CopyPath,
+    SevenZip,
+    Terminal,
+    NotepadPlusPlus,
+    VsCode,
+    Vlc,
+    Defender,
+    Properties,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FolderMenuItem {
+    Open,
+    OpenNewTab,
+    NewFolder,
+    NewNotepadFile,
+    Refresh,
+    TogglePin,
+    CopyPath,
+    Terminal,
+    VsCode,
+    Properties,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MenuGroups<T> {
+    pub(crate) primary: Vec<T>,
+    pub(crate) tools: Vec<T>,
+    pub(crate) footer: Vec<T>,
+}
+
+pub(crate) fn entry_menu_spec(
+    entry: &EntryInfo,
+    integrations: &AvailableIntegrations,
+) -> MenuGroups<EntryMenuItem> {
+    let mut primary = vec![EntryMenuItem::Open];
+    if entry.is_dir {
+        primary.push(EntryMenuItem::OpenNewTab);
+        primary.push(EntryMenuItem::TogglePin);
+    }
+    primary.push(EntryMenuItem::CopyPath);
+
+    let archive = !entry.is_dir && integrations::is_archive(&entry.path);
+    let has_seven_zip = (archive && integrations.seven_zip_available())
+        || (!archive && integrations.seven_zip_g.is_some());
+
+    let mut tools = Vec::new();
+    if has_seven_zip {
+        tools.push(EntryMenuItem::SevenZip);
+    }
+    if entry.is_dir && integrations.terminal {
+        tools.push(EntryMenuItem::Terminal);
+    }
+    if !entry.is_dir && integrations.notepad_plus_plus.is_some() {
+        tools.push(EntryMenuItem::NotepadPlusPlus);
+    }
+    if integrations.vscode.is_some() {
+        tools.push(EntryMenuItem::VsCode);
+    }
+    if (entry.is_dir || integrations::is_media(&entry.path)) && integrations.vlc.is_some() {
+        tools.push(EntryMenuItem::Vlc);
+    }
+    if integrations.windows_defender.is_some() {
+        tools.push(EntryMenuItem::Defender);
+    }
+
+    MenuGroups {
+        primary,
+        tools,
+        footer: vec![EntryMenuItem::Properties],
+    }
+}
+
+pub(crate) fn folder_menu_spec(options: &FolderMenuOptions<'_>) -> MenuGroups<FolderMenuItem> {
+    let mut primary = Vec::new();
+    if options.show_open {
+        primary.push(FolderMenuItem::Open);
+        primary.push(FolderMenuItem::OpenNewTab);
+    }
+    primary.push(FolderMenuItem::NewFolder);
+    if options.integrations.notepad_plus_plus.is_some() {
+        primary.push(FolderMenuItem::NewNotepadFile);
+    }
+    if options.show_refresh {
+        primary.push(FolderMenuItem::Refresh);
+    }
+    if options.show_pin {
+        primary.push(FolderMenuItem::TogglePin);
+    }
+    primary.push(FolderMenuItem::CopyPath);
+
+    let mut tools = Vec::new();
+    if options.integrations.terminal {
+        tools.push(FolderMenuItem::Terminal);
+    }
+    if options.integrations.vscode.is_some() {
+        tools.push(FolderMenuItem::VsCode);
+    }
+
+    MenuGroups {
+        primary,
+        tools,
+        footer: vec![FolderMenuItem::Properties],
+    }
+}
+
+fn setup_context_menu_ui(ui: &mut egui::Ui) {
+    ui.set_min_width(CTX_MENU_WIDTH);
+    ui.set_max_width(CTX_MENU_WIDTH + 18.0);
+    ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+}
+
+fn context_separator(ui: &mut egui::Ui) {
+    let dark_mode = ui.visuals().dark_mode;
+    let width = ui.available_width().max(CTX_MENU_WIDTH);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 9.0), Sense::hover());
+    let y = rect.center().y.round() + 0.5;
+    let color = border_color(dark_mode).gamma_multiply(if dark_mode { 0.72 } else { 0.85 });
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left() + 6.0, y),
+            egui::pos2(rect.right() - 6.0, y),
+        ],
+        Stroke::new(1.0, color),
+    );
+}
+
+fn context_quick_button(
+    ui: &mut egui::Ui,
+    icon: ContextMenuIcon,
+    tooltip: &str,
+    enabled: bool,
+    danger_hover: bool,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(43.0, 32.0), sense);
+    let visuals = ui.visuals();
+    let dark_mode = visuals.dark_mode;
+    let hovered = enabled && response.hovered();
+
+    if hovered {
+        let fill = if danger_hover {
+            if dark_mode {
+                Color32::from_rgba_unmultiplied(239, 68, 68, 42)
+            } else {
+                Color32::from_rgba_unmultiplied(220, 38, 38, 28)
+            }
+        } else {
+            visuals.widgets.hovered.weak_bg_fill
+        };
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), fill);
+    }
+
+    let icon_color = if !enabled {
+        visuals.weak_text_color().gamma_multiply(0.48)
+    } else if hovered && danger_hover {
+        if dark_mode {
+            Color32::from_rgb(248, 113, 113)
+        } else {
+            Color32::from_rgb(200, 35, 35)
+        }
+    } else if hovered {
+        visuals.strong_text_color()
+    } else {
+        visuals.text_color()
+    };
+
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+    paint_context_menu_icon(ui.painter(), icon_rect, icon, icon_color);
+
+    response.on_hover_text(tooltip)
+}
+
+fn context_quick_bar(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    can_cut_copy: bool,
+    can_paste: bool,
+    can_rename: bool,
+    can_delete: bool,
+) -> Option<QuickBarAction> {
+    let s = lang.strings();
+    let dark_mode = ui.visuals().dark_mode;
+    let mut clicked = None;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let cut_tip = format!("{} (Ctrl+X)", s.ctx_cut);
+        let copy_tip = format!("{} (Ctrl+C)", s.ctx_copy);
+        let paste_tip = format!("{} (Ctrl+V)", s.ctx_paste);
+        let rename_tip = format!("{} (F2)", s.ctx_rename);
+        let delete_tip = format!("{} ({})\n{}", s.ctx_delete, s.key_delete, s.ctx_delete_tooltip);
+
+        if context_quick_button(ui, ContextMenuIcon::Cut, &cut_tip, can_cut_copy, false).clicked()
+        {
+            clicked = Some(QuickBarAction::Cut);
+            ui.close();
+        }
+        if context_quick_button(ui, ContextMenuIcon::Copy, &copy_tip, can_cut_copy, false).clicked()
+        {
+            clicked = Some(QuickBarAction::Copy);
+            ui.close();
+        }
+        if context_quick_button(ui, ContextMenuIcon::Paste, &paste_tip, can_paste, false).clicked()
+        {
+            clicked = Some(QuickBarAction::Paste);
+            ui.close();
+        }
+        if context_quick_button(ui, ContextMenuIcon::Rename, &rename_tip, can_rename, false)
+            .clicked()
+        {
+            clicked = Some(QuickBarAction::Rename);
+            ui.close();
+        }
+
+        // Separador vertical sutil antes de Eliminar.
+        let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(7.0, 32.0), Sense::hover());
+        let sep_x = sep_rect.center().x.round() + 0.5;
+        let sep_color = border_color(dark_mode).gamma_multiply(if dark_mode { 0.80 } else { 0.90 });
+        ui.painter().line_segment(
+            [
+                egui::pos2(sep_x, sep_rect.top() + 6.0),
+                egui::pos2(sep_x, sep_rect.bottom() - 6.0),
+            ],
+            Stroke::new(1.0, sep_color),
+        );
+
+        let permanent = ui.input(|input| input.modifiers.shift);
+        if context_quick_button(ui, ContextMenuIcon::Delete, &delete_tip, can_delete, true)
+            .clicked()
+        {
+            clicked = Some(QuickBarAction::Delete { permanent });
+            ui.close();
+        }
+    });
+
+    clicked
+}
+
+fn context_menu_row(
+    ui: &mut egui::Ui,
+    icon: ContextMenuIcon,
+    label: &str,
+    shortcut: Option<&str>,
+    bold: bool,
+) -> egui::Response {
+    let width = ui.available_width().max(CTX_MENU_WIDTH);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, CTX_ROW_HEIGHT), Sense::click());
+    let visuals = ui.visuals();
+
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(5),
+            visuals.widgets.hovered.weak_bg_fill,
+        );
+    }
+
+    let icon_color = if response.hovered() {
+        visuals.strong_text_color()
+    } else {
+        visuals.text_color().gamma_multiply(0.90)
+    };
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        Vec2::splat(15.0),
+    );
+    paint_context_menu_icon(ui.painter(), icon_rect, icon, icon_color);
+
+    let text_color = if bold || response.hovered() {
+        visuals.strong_text_color()
+    } else {
+        visuals.text_color()
+    };
+    let text_left = rect.left() + 8.0 + CTX_ICON_COL_WIDTH;
+    let shortcut_font = FontId::proportional(11.5);
+    let shortcut_width = shortcut.map_or(0.0, |text| {
+        ui.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(text.to_owned(), shortcut_font.clone(), visuals.weak_text_color())
+                .size()
+                .x
+                + 14.0
+        })
+    });
+
+    let label_max_x = (rect.right() - 8.0 - shortcut_width).max(text_left + 40.0);
+    let label_clip = egui::Rect::from_min_max(
+        egui::pos2(text_left, rect.top()),
+        egui::pos2(label_max_x, rect.bottom()),
+    );
+    let label_font = FontId::proportional(13.0);
+    let label_painter = ui.painter().with_clip_rect(label_clip);
+    label_painter.text(
+        egui::pos2(text_left, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        label_font.clone(),
+        text_color,
+    );
+    if bold {
+        // Seminegrita nítida sobre la fuente proporcional sin cambiar métricas.
+        label_painter.text(
+            egui::pos2(text_left + 0.45, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            label_font,
+            text_color,
+        );
+    }
+
+    if let Some(shortcut_text) = shortcut {
+        ui.painter().text(
+            egui::pos2(rect.right() - 8.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            shortcut_text,
+            shortcut_font,
+            visuals.weak_text_color(),
+        );
+    }
+
+    if response.clicked() {
+        ui.close();
+    }
+
+    response
+}
+
+fn context_menu_submenu(
+    ui: &mut egui::Ui,
+    icon: ContextMenuIcon,
+    label: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let inner = ui.scope(|ui| {
+        let style = ui.style_mut();
+        style.spacing.button_padding = Vec2::new(8.0 + CTX_ICON_COL_WIDTH, 4.0);
+        style.spacing.interact_size.y = CTX_ROW_HEIGHT;
+        style.visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        style.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+        style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+        style.visuals.widgets.open.bg_stroke = Stroke::NONE;
+        ui.menu_button(label, add_contents)
+    });
+    let rect = inner.inner.response.rect;
+    let visuals = ui.visuals();
+    let icon_color = if inner.inner.response.hovered() {
+        visuals.strong_text_color()
+    } else {
+        visuals.text_color().gamma_multiply(0.90)
+    };
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        Vec2::splat(15.0),
+    );
+    paint_context_menu_icon(ui.painter(), icon_rect, icon, icon_color);
+}
+
 pub(crate) struct FolderMenuOptions<'a> {
     pub(crate) has_clipboard: bool,
     pub(crate) pinned: bool,
@@ -139,96 +522,178 @@ pub(crate) fn folder_context_menu(
     dir: &Path,
     options: &FolderMenuOptions<'_>,
 ) -> Option<ContextAction> {
+    setup_context_menu_ui(ui);
     let mut action = None;
     let s = options.lang.strings();
+    let spec = folder_menu_spec(options);
 
-    if options.show_open && ui.button(s.open).clicked() {
-        action = Some(ContextAction::Open {
-            path: dir.to_path_buf(),
-            is_dir: true,
-        });
-        ui.close();
-    }
-    if ui.button(s.open_new_tab).clicked() {
-        action = Some(ContextAction::OpenNewTab {
-            path: dir.to_path_buf(),
-        });
-        ui.close();
-    }
-
-    ui.separator();
-    ui.menu_button(s.ctx_new, |ui| {
-        if ui.button(s.ctx_new_folder).clicked() {
-            action = Some(ContextAction::NewFolder {
-                parent: dir.to_path_buf(),
-            });
-            ui.close();
-        }
-        if options.integrations.notepad_plus_plus.is_some()
-            && ui.button(s.ctx_new_notepad_file).clicked()
-        {
-            action = Some(ContextAction::NewNotepadFile {
-                parent: dir.to_path_buf(),
-            });
-            ui.close();
-        }
-    });
-    if options.has_clipboard && ui.button(s.ctx_paste).clicked() {
+    // Barra superior compacta: en menú vacío / carpeta, Pegar habilitado si hay portapapeles.
+    if let Some(QuickBarAction::Paste) =
+        context_quick_bar(ui, options.lang, false, options.has_clipboard, false, false)
+    {
         action = Some(ContextAction::Paste {
             target_dir: dir.to_path_buf(),
         });
-        ui.close();
     }
 
-    ui.separator();
-    if ui.button(s.ctx_copy_path).clicked() {
-        action = Some(ContextAction::CopyPath(vec![dir.to_path_buf()]));
-        ui.close();
-    }
-    if options.integrations.terminal {
-        ui.menu_button(s.ctx_terminal, |ui| {
-            for (label, shell) in [
-                ("CMD", TerminalShell::Cmd),
-                ("PowerShell", TerminalShell::PowerShell),
-                (s.ctx_cmd_admin, TerminalShell::CmdAdmin),
-                (s.ctx_powershell_admin, TerminalShell::PowerShellAdmin),
-            ] {
-                if ui.button(label).clicked() {
-                    action = Some(ContextAction::Integration(IntegrationAction::Terminal {
-                        shell,
-                        dir: dir.to_path_buf(),
-                    }));
-                    ui.close();
+    context_separator(ui);
+
+    // Grupo 1: Apertura, creación y acceso rápido.
+    for item in &spec.primary {
+        match item {
+            FolderMenuItem::Open => {
+                if context_menu_row(ui, ContextMenuIcon::Open, s.open, Some("Enter"), true)
+                    .clicked()
+                {
+                    action = Some(ContextAction::Open {
+                        path: dir.to_path_buf(),
+                        is_dir: true,
+                    });
                 }
             }
-        });
-    }
-    if let Some(exe) = &options.integrations.vscode
-        && ui.button(s.ctx_open_in_vscode).clicked()
-    {
-        action = Some(ContextAction::Integration(IntegrationAction::VsCode {
-            exe: exe.clone(),
-            target: dir.to_path_buf(),
-        }));
-        ui.close();
+            FolderMenuItem::OpenNewTab => {
+                if context_menu_row(
+                    ui,
+                    ContextMenuIcon::OpenNewTab,
+                    s.open_new_tab,
+                    None,
+                    false,
+                )
+                .clicked()
+                {
+                    action = Some(ContextAction::OpenNewTab {
+                        path: dir.to_path_buf(),
+                    });
+                }
+            }
+            FolderMenuItem::NewFolder => {
+                if context_menu_row(
+                    ui,
+                    ContextMenuIcon::NewFolder,
+                    s.ctx_new_folder,
+                    Some("Ctrl+Shift+N"),
+                    false,
+                )
+                .clicked()
+                {
+                    action = Some(ContextAction::NewFolder {
+                        parent: dir.to_path_buf(),
+                    });
+                }
+            }
+            FolderMenuItem::NewNotepadFile => {
+                if context_menu_row(
+                    ui,
+                    ContextMenuIcon::NewFile,
+                    s.ctx_new_notepad_file,
+                    None,
+                    false,
+                )
+                .clicked()
+                {
+                    action = Some(ContextAction::NewNotepadFile {
+                        parent: dir.to_path_buf(),
+                    });
+                }
+            }
+            FolderMenuItem::Refresh => {
+                if context_menu_row(ui, ContextMenuIcon::Refresh, s.refresh, Some("F5"), false)
+                    .clicked()
+                {
+                    action = Some(ContextAction::Refresh);
+                }
+            }
+            FolderMenuItem::TogglePin => {
+                let (icon, label) = if options.pinned {
+                    (ContextMenuIcon::Unpin, s.ctx_unpin)
+                } else {
+                    (ContextMenuIcon::Pin, s.ctx_pin)
+                };
+                if context_menu_row(ui, icon, label, None, false).clicked() {
+                    action = Some(ContextAction::TogglePin(dir.to_path_buf()));
+                }
+            }
+            FolderMenuItem::CopyPath => {
+                if context_menu_row(
+                    ui,
+                    ContextMenuIcon::CopyPath,
+                    s.ctx_copy_path,
+                    Some("Ctrl+Shift+C"),
+                    false,
+                )
+                .clicked()
+                {
+                    action = Some(ContextAction::CopyPath(vec![dir.to_path_buf()]));
+                }
+            }
+            FolderMenuItem::Terminal | FolderMenuItem::VsCode | FolderMenuItem::Properties => {}
+        }
     }
 
-    ui.separator();
-    if options.show_pin
-        && ui
-            .button(if options.pinned { s.ctx_unpin } else { s.ctx_pin })
-            .clicked()
+    // Grupo 2: Herramientas externas detectadas.
+    if !spec.tools.is_empty() {
+        context_separator(ui);
+        for item in &spec.tools {
+            match item {
+                FolderMenuItem::Terminal => {
+                    context_menu_submenu(
+                        ui,
+                        ContextMenuIcon::Terminal,
+                        s.ctx_open_in_terminal,
+                        |ui| {
+                            for (label, shell) in [
+                                ("CMD", TerminalShell::Cmd),
+                                ("PowerShell", TerminalShell::PowerShell),
+                                (s.ctx_cmd_admin, TerminalShell::CmdAdmin),
+                                (s.ctx_powershell_admin, TerminalShell::PowerShellAdmin),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    action = Some(ContextAction::Integration(
+                                        IntegrationAction::Terminal {
+                                            shell,
+                                            dir: dir.to_path_buf(),
+                                        },
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                }
+                FolderMenuItem::VsCode => {
+                    if let Some(exe) = &options.integrations.vscode
+                        && context_menu_row(
+                            ui,
+                            ContextMenuIcon::VsCode,
+                            s.ctx_open_with_vscode,
+                            None,
+                            false,
+                        )
+                        .clicked()
+                    {
+                        action = Some(ContextAction::Integration(IntegrationAction::VsCode {
+                            exe: exe.clone(),
+                            target: dir.to_path_buf(),
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Grupo 3: Cierre anclado (siempre el último elemento).
+    context_separator(ui);
+    if context_menu_row(
+        ui,
+        ContextMenuIcon::Properties,
+        s.properties,
+        Some("Alt+Enter"),
+        false,
+    )
+    .clicked()
     {
-        action = Some(ContextAction::TogglePin(dir.to_path_buf()));
-        ui.close();
-    }
-    if ui.button(s.properties).clicked() {
-        action = Some(ContextAction::Properties(dir.to_path_buf()));
-        ui.close();
-    }
-    if options.show_refresh && ui.button(s.refresh).clicked() {
-        action = Some(ContextAction::Refresh);
-        ui.close();
+        action = Some(ContextAction::Properties(vec![dir.to_path_buf()]));
     }
 
     action
@@ -2422,162 +2887,12 @@ pub(crate) fn marquee_selection(
     selection
 }
 
+#[cfg(test)]
 pub(crate) fn entry_integrations_visible(
     entry: &EntryInfo,
     integrations: &AvailableIntegrations,
 ) -> bool {
-    let archive = !entry.is_dir && integrations::is_archive(&entry.path);
-    let seven_zip = if archive {
-        integrations.seven_zip_fm.is_some() || integrations.seven_zip_g.is_some()
-    } else {
-        integrations.seven_zip_g.is_some()
-    };
-    let notepad = !entry.is_dir && integrations.notepad_plus_plus.is_some();
-    let vlc = (entry.is_dir || integrations::is_media(&entry.path)) && integrations.vlc.is_some();
-    let terminal = entry.is_dir && integrations.terminal;
-
-    seven_zip
-        || notepad
-        || vlc
-        || integrations.vscode.is_some()
-        || integrations.windows_defender.is_some()
-        || terminal
-}
-
-fn entry_integration_menu(
-    ui: &mut egui::Ui,
-    entry: &EntryInfo,
-    current_dir: &Path,
-    integrations: &AvailableIntegrations,
-    lang: Lang,
-) -> Option<ContextAction> {
-    let mut action: Option<IntegrationAction> = None;
-    let s = lang.strings();
-    let archive = !entry.is_dir && integrations::is_archive(&entry.path);
-
-    if archive && integrations.seven_zip_available()
-        || !archive && integrations.seven_zip_g.is_some()
-    {
-        ui.menu_button("7-Zip", |ui| {
-            if archive {
-                if let Some(exe) = &integrations.seven_zip_fm
-                    && ui.button(s.ctx_7z_open).clicked()
-                {
-                    action = Some(IntegrationAction::SevenZipOpen {
-                        exe: exe.clone(),
-                        archive: entry.path.clone(),
-                    });
-                    ui.close();
-                }
-                if let Some(exe) = &integrations.seven_zip_g {
-                    if ui.button(s.ctx_7z_extract_here).clicked() {
-                        action = Some(IntegrationAction::SevenZipExtractHere {
-                            exe: exe.clone(),
-                            archive: entry.path.clone(),
-                            destination: current_dir.to_path_buf(),
-                        });
-                        ui.close();
-                    }
-                    let folder = integrations::archive_stem(&entry.path);
-                    if ui.button(lang.seven_zip_extract_to(&folder)).clicked() {
-                        action = Some(IntegrationAction::SevenZipExtractTo {
-                            exe: exe.clone(),
-                            archive: entry.path.clone(),
-                            destination: current_dir.join(folder),
-                        });
-                        ui.close();
-                    }
-                }
-            } else if let Some(exe) = &integrations.seven_zip_g {
-                let archive_name = integrations::archive_name(&entry.path);
-                if ui.button(lang.seven_zip_add_to(&archive_name)).clicked() {
-                    action = Some(IntegrationAction::SevenZipAdd {
-                        exe: exe.clone(),
-                        archive: current_dir.join(&archive_name),
-                        source: entry.path.clone(),
-                    });
-                    ui.close();
-                }
-                if ui.button(s.ctx_7z_add_wizard).clicked() {
-                    action = Some(IntegrationAction::SevenZipAddWizard {
-                        exe: exe.clone(),
-                        source: entry.path.clone(),
-                    });
-                    ui.close();
-                }
-            }
-        });
-    }
-
-    if !entry.is_dir
-        && let Some(exe) = &integrations.notepad_plus_plus
-        && ui.button(s.ctx_edit_notepad).clicked()
-    {
-        action = Some(IntegrationAction::NotepadPlusPlus {
-            exe: exe.clone(),
-            file: entry.path.clone(),
-        });
-    }
-
-    if (entry.is_dir || integrations::is_media(&entry.path))
-        && let Some(exe) = &integrations.vlc
-    {
-        ui.menu_button("VLC", |ui| {
-            if ui.button(s.ctx_vlc_play).clicked() {
-                action = Some(IntegrationAction::VlcPlay {
-                    exe: exe.clone(),
-                    target: entry.path.clone(),
-                });
-                ui.close();
-            }
-            if ui.button(s.ctx_vlc_enqueue).clicked() {
-                action = Some(IntegrationAction::VlcEnqueue {
-                    exe: exe.clone(),
-                    target: entry.path.clone(),
-                });
-                ui.close();
-            }
-        });
-    }
-
-    if let Some(exe) = &integrations.vscode
-        && ui.button(s.ctx_open_with_vscode).clicked()
-    {
-        action = Some(IntegrationAction::VsCode {
-            exe: exe.clone(),
-            target: entry.path.clone(),
-        });
-    }
-
-    if let Some(exe) = &integrations.windows_defender
-        && ui.button(s.ctx_defender_scan).clicked()
-    {
-        action = Some(IntegrationAction::DefenderScan {
-            exe: exe.clone(),
-            path: entry.path.clone(),
-        });
-    }
-
-    if entry.is_dir && integrations.terminal {
-        ui.menu_button(s.ctx_open_in_terminal, |ui| {
-            for (label, shell) in [
-                ("CMD", TerminalShell::Cmd),
-                ("PowerShell", TerminalShell::PowerShell),
-                (s.ctx_cmd_admin, TerminalShell::CmdAdmin),
-                (s.ctx_powershell_admin, TerminalShell::PowerShellAdmin),
-            ] {
-                if ui.button(label).clicked() {
-                    action = Some(IntegrationAction::Terminal {
-                        shell,
-                        dir: entry.path.clone(),
-                    });
-                    ui.close();
-                }
-            }
-        });
-    }
-
-    action.map(ContextAction::Integration)
+    !entry_menu_spec(entry, integrations).tools.is_empty()
 }
 
 #[cfg(test)]
@@ -2593,81 +2908,285 @@ fn entry_context_menu(
     current_dir: &Path,
     options: &TabUiOptions<'_>,
 ) -> Option<ContextAction> {
+    setup_context_menu_ui(ui);
     let mut action = None;
     let s = options.lang.strings();
+    let spec = entry_menu_spec(entry, options.integrations);
+    let context_paths = || selected_context_paths(row_is_selected, selected, &entry.path);
+    let paste_target = if entry.is_dir {
+        entry.path.clone()
+    } else {
+        current_dir.to_path_buf()
+    };
 
-    if ui.button(s.open).clicked() {
-        action = Some(ContextAction::Open {
-            path: entry.path.clone(),
-            is_dir: entry.is_dir,
-        });
-    }
-    ui.separator();
-    if ui.button(s.ctx_copy).clicked() {
-        action = Some(ContextAction::Copy(selected_context_paths(
-            row_is_selected,
-            selected,
-            &entry.path,
-        )));
-    }
-    if ui.button(s.ctx_cut).clicked() {
-        action = Some(ContextAction::Cut(selected_context_paths(
-            row_is_selected,
-            selected,
-            &entry.path,
-        )));
-    }
-    if ui
-        .add_enabled(options.has_clipboard, egui::Button::new(s.ctx_paste))
-        .clicked()
+    // Barra superior compacta de acciones rápidas.
+    if let Some(quick) = context_quick_bar(ui, options.lang, true, options.has_clipboard, true, true)
     {
-        action = Some(ContextAction::Paste {
-            target_dir: current_dir.to_path_buf(),
+        action = Some(match quick {
+            QuickBarAction::Cut => ContextAction::Cut(context_paths()),
+            QuickBarAction::Copy => ContextAction::Copy(context_paths()),
+            QuickBarAction::Paste => ContextAction::Paste {
+                target_dir: paste_target,
+            },
+            QuickBarAction::Rename => ContextAction::Rename {
+                path: entry.path.clone(),
+            },
+            QuickBarAction::Delete { permanent } => ContextAction::Delete {
+                paths: context_paths(),
+                permanent,
+            },
         });
     }
-    ui.separator();
-    if ui.button(s.ctx_rename).clicked() {
-        action = Some(ContextAction::Rename {
-            path: entry.path.clone(),
-        });
-    }
-    if ui.button(s.ctx_copy_path_clipboard).clicked() {
-        action = Some(ContextAction::CopyPath(selected_context_paths(
-            row_is_selected,
-            selected,
-            &entry.path,
-        )));
-    }
-    if entry.is_dir {
-        let is_pinned = options.pinned.contains(&pinned_key(&entry.path));
-        if ui
-            .button(if is_pinned { s.ctx_unpin } else { s.ctx_pin })
-            .clicked()
-        {
-            action = Some(ContextAction::TogglePin(entry.path.clone()));
+
+    context_separator(ui);
+
+    // Grupo 1: Apertura y acceso rápido.
+    for item in &spec.primary {
+        match item {
+            EntryMenuItem::Open
+                if context_menu_row(ui, ContextMenuIcon::Open, s.open, Some("Enter"), true)
+                    .clicked() =>
+            {
+                action = Some(ContextAction::Open {
+                    path: entry.path.clone(),
+                    is_dir: entry.is_dir,
+                });
+            }
+            EntryMenuItem::OpenNewTab
+                if context_menu_row(
+                    ui,
+                    ContextMenuIcon::OpenNewTab,
+                    s.open_new_tab,
+                    None,
+                    false,
+                )
+                .clicked() =>
+            {
+                action = Some(ContextAction::OpenNewTab {
+                    path: entry.path.clone(),
+                });
+            }
+            EntryMenuItem::TogglePin => {
+                let is_pinned = options.pinned.contains(&pinned_key(&entry.path));
+                let (icon, label) = if is_pinned {
+                    (ContextMenuIcon::Unpin, s.ctx_unpin)
+                } else {
+                    (ContextMenuIcon::Pin, s.ctx_pin)
+                };
+                if context_menu_row(ui, icon, label, None, false).clicked() {
+                    action = Some(ContextAction::TogglePin(entry.path.clone()));
+                }
+            }
+            EntryMenuItem::CopyPath
+                if context_menu_row(
+                    ui,
+                    ContextMenuIcon::CopyPath,
+                    s.ctx_copy_path,
+                    Some("Ctrl+Shift+C"),
+                    false,
+                )
+                .clicked() =>
+            {
+                action = Some(ContextAction::CopyPath(context_paths()));
+            }
+            _ => {}
         }
     }
-    if entry_integrations_visible(entry, options.integrations) {
-        ui.separator();
-        if let Some(integration) =
-            entry_integration_menu(ui, entry, current_dir, options.integrations, options.lang)
-        {
-            action = Some(integration);
+
+    // Grupo 2: Herramientas externas detectadas.
+    if !spec.tools.is_empty() {
+        context_separator(ui);
+        let archive = !entry.is_dir && integrations::is_archive(&entry.path);
+        for item in &spec.tools {
+            match item {
+                EntryMenuItem::SevenZip => {
+                    context_menu_submenu(ui, ContextMenuIcon::Archive, "7-Zip", |ui| {
+                        if archive {
+                            if let Some(exe) = &options.integrations.seven_zip_fm
+                                && ui.button(s.ctx_7z_open).clicked()
+                            {
+                                action = Some(ContextAction::Integration(
+                                    IntegrationAction::SevenZipOpen {
+                                        exe: exe.clone(),
+                                        archive: entry.path.clone(),
+                                    },
+                                ));
+                                ui.close();
+                            }
+                            if let Some(exe) = &options.integrations.seven_zip_g {
+                                if ui.button(s.ctx_7z_extract_here).clicked() {
+                                    action = Some(ContextAction::Integration(
+                                        IntegrationAction::SevenZipExtractHere {
+                                            exe: exe.clone(),
+                                            archive: entry.path.clone(),
+                                            destination: current_dir.to_path_buf(),
+                                        },
+                                    ));
+                                    ui.close();
+                                }
+                                let folder = integrations::archive_stem(&entry.path);
+                                if ui
+                                    .button(options.lang.seven_zip_extract_to(&folder))
+                                    .clicked()
+                                {
+                                    action = Some(ContextAction::Integration(
+                                        IntegrationAction::SevenZipExtractTo {
+                                            exe: exe.clone(),
+                                            archive: entry.path.clone(),
+                                            destination: current_dir.join(folder),
+                                        },
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                        } else if let Some(exe) = &options.integrations.seven_zip_g {
+                            let archive_name = integrations::archive_name(&entry.path);
+                            if ui
+                                .button(options.lang.seven_zip_add_to(&archive_name))
+                                .clicked()
+                            {
+                                action = Some(ContextAction::Integration(
+                                    IntegrationAction::SevenZipAdd {
+                                        exe: exe.clone(),
+                                        archive: current_dir.join(&archive_name),
+                                        source: entry.path.clone(),
+                                    },
+                                ));
+                                ui.close();
+                            }
+                            if ui.button(s.ctx_7z_add_wizard).clicked() {
+                                action = Some(ContextAction::Integration(
+                                    IntegrationAction::SevenZipAddWizard {
+                                        exe: exe.clone(),
+                                        source: entry.path.clone(),
+                                    },
+                                ));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                EntryMenuItem::Terminal => {
+                    context_menu_submenu(
+                        ui,
+                        ContextMenuIcon::Terminal,
+                        s.ctx_open_in_terminal,
+                        |ui| {
+                            for (label, shell) in [
+                                ("CMD", TerminalShell::Cmd),
+                                ("PowerShell", TerminalShell::PowerShell),
+                                (s.ctx_cmd_admin, TerminalShell::CmdAdmin),
+                                (s.ctx_powershell_admin, TerminalShell::PowerShellAdmin),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    action = Some(ContextAction::Integration(
+                                        IntegrationAction::Terminal {
+                                            shell,
+                                            dir: entry.path.clone(),
+                                        },
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                }
+                EntryMenuItem::NotepadPlusPlus => {
+                    if let Some(exe) = &options.integrations.notepad_plus_plus
+                        && context_menu_row(
+                            ui,
+                            ContextMenuIcon::Notepad,
+                            s.ctx_edit_notepad,
+                            None,
+                            false,
+                        )
+                        .clicked()
+                    {
+                        action = Some(ContextAction::Integration(
+                            IntegrationAction::NotepadPlusPlus {
+                                exe: exe.clone(),
+                                file: entry.path.clone(),
+                            },
+                        ));
+                    }
+                }
+                EntryMenuItem::VsCode => {
+                    if let Some(exe) = &options.integrations.vscode
+                        && context_menu_row(
+                            ui,
+                            ContextMenuIcon::VsCode,
+                            s.ctx_open_with_vscode,
+                            None,
+                            false,
+                        )
+                        .clicked()
+                    {
+                        action = Some(ContextAction::Integration(IntegrationAction::VsCode {
+                            exe: exe.clone(),
+                            target: entry.path.clone(),
+                        }));
+                    }
+                }
+                EntryMenuItem::Vlc => {
+                    if let Some(exe) = &options.integrations.vlc {
+                        context_menu_submenu(ui, ContextMenuIcon::Media, "VLC", |ui| {
+                            if ui.button(s.ctx_vlc_play).clicked() {
+                                action = Some(ContextAction::Integration(
+                                    IntegrationAction::VlcPlay {
+                                        exe: exe.clone(),
+                                        target: entry.path.clone(),
+                                    },
+                                ));
+                                ui.close();
+                            }
+                            if ui.button(s.ctx_vlc_enqueue).clicked() {
+                                action = Some(ContextAction::Integration(
+                                    IntegrationAction::VlcEnqueue {
+                                        exe: exe.clone(),
+                                        target: entry.path.clone(),
+                                    },
+                                ));
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+                EntryMenuItem::Defender => {
+                    if let Some(exe) = &options.integrations.windows_defender
+                        && context_menu_row(
+                            ui,
+                            ContextMenuIcon::Shield,
+                            s.ctx_defender_scan,
+                            None,
+                            false,
+                        )
+                        .clicked()
+                    {
+                        action = Some(ContextAction::Integration(
+                            IntegrationAction::DefenderScan {
+                                exe: exe.clone(),
+                                path: entry.path.clone(),
+                            },
+                        ));
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    ui.separator();
-    if ui.button(s.properties).clicked() {
-        action = Some(ContextAction::Properties(entry.path.clone()));
-    }
-    let permanent = ui.input(|input| input.modifiers.shift);
-    let delete = ui
-        .button(s.ctx_delete)
-        .on_hover_text(s.ctx_delete_tooltip);
-    if delete.clicked() {
-        action = Some(ContextAction::Delete {
-            paths: selected_context_paths(row_is_selected, selected, &entry.path),
-            permanent,
-        });
+
+    // Grupo 3: Cierre anclado (siempre el último elemento).
+    context_separator(ui);
+    if context_menu_row(
+        ui,
+        ContextMenuIcon::Properties,
+        s.properties,
+        Some("Alt+Enter"),
+        false,
+    )
+    .clicked()
+    {
+        action = Some(ContextAction::Properties(context_paths()));
     }
 
     action
@@ -2728,5 +3247,113 @@ mod tests {
             assert!(external_pointer_over(ctx, rect));
         });
         output.textures_delta.clear();
+    }
+
+    fn fake_entry(path: &str, is_dir: bool) -> EntryInfo {
+        let path = PathBuf::from(path);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        EntryInfo {
+            name_lower: name.to_lowercase(),
+            name,
+            path,
+            is_dir,
+            size: 0,
+            created: None,
+            modified: None,
+            relative_location: None,
+        }
+    }
+
+    #[test]
+    fn entry_menu_orders_groups_and_anchors_properties_last() {
+        let all_tools = AvailableIntegrations {
+            seven_zip_fm: Some(PathBuf::from(r"C:\7z\7zFM.exe")),
+            seven_zip_g: Some(PathBuf::from(r"C:\7z\7zG.exe")),
+            notepad_plus_plus: Some(PathBuf::from(r"C:\npp\notepad++.exe")),
+            vlc: Some(PathBuf::from(r"C:\vlc\vlc.exe")),
+            vscode: Some(PathBuf::from(r"C:\code\Code.exe")),
+            windows_defender: Some(PathBuf::from(r"C:\defender\MpCmdRun.exe")),
+            terminal: true,
+        };
+
+        let file = fake_entry(r"C:\demo\foto.png", false);
+        let file_spec = entry_menu_spec(&file, &all_tools);
+        assert_eq!(
+            file_spec.primary,
+            vec![EntryMenuItem::Open, EntryMenuItem::CopyPath]
+        );
+        assert_eq!(
+            file_spec.tools,
+            vec![
+                EntryMenuItem::SevenZip,
+                EntryMenuItem::NotepadPlusPlus,
+                EntryMenuItem::VsCode,
+                EntryMenuItem::Defender,
+            ]
+        );
+        assert_eq!(file_spec.footer, vec![EntryMenuItem::Properties]);
+
+        let folder = fake_entry(r"C:\demo\proyecto", true);
+        let folder_spec = entry_menu_spec(&folder, &all_tools);
+        assert_eq!(
+            folder_spec.primary,
+            vec![
+                EntryMenuItem::Open,
+                EntryMenuItem::OpenNewTab,
+                EntryMenuItem::TogglePin,
+                EntryMenuItem::CopyPath,
+            ]
+        );
+        assert_eq!(
+            folder_spec.tools,
+            vec![
+                EntryMenuItem::SevenZip,
+                EntryMenuItem::Terminal,
+                EntryMenuItem::VsCode,
+                EntryMenuItem::Vlc,
+                EntryMenuItem::Defender,
+            ]
+        );
+        assert_eq!(folder_spec.footer, vec![EntryMenuItem::Properties]);
+
+        let empty_tools = AvailableIntegrations::default();
+        let minimal_spec = entry_menu_spec(&file, &empty_tools);
+        assert!(minimal_spec.tools.is_empty());
+        assert_eq!(minimal_spec.footer, vec![EntryMenuItem::Properties]);
+    }
+
+    #[test]
+    fn folder_menu_adapts_for_empty_space_and_keeps_properties_last() {
+        let integrations = AvailableIntegrations {
+            terminal: true,
+            vscode: Some(PathBuf::from(r"C:\code\Code.exe")),
+            ..AvailableIntegrations::default()
+        };
+        let options = FolderMenuOptions {
+            has_clipboard: true,
+            pinned: false,
+            integrations: &integrations,
+            lang: Lang::Es,
+            show_open: false,
+            show_pin: false,
+            show_refresh: true,
+        };
+        let spec = folder_menu_spec(&options);
+        assert_eq!(
+            spec.primary,
+            vec![
+                FolderMenuItem::NewFolder,
+                FolderMenuItem::Refresh,
+                FolderMenuItem::CopyPath,
+            ]
+        );
+        assert_eq!(
+            spec.tools,
+            vec![FolderMenuItem::Terminal, FolderMenuItem::VsCode]
+        );
+        assert_eq!(spec.footer, vec![FolderMenuItem::Properties]);
     }
 }

@@ -11,7 +11,10 @@ use zeroize::Zeroize;
 
 use crate::app::YexApp;
 use crate::config::{ThemeMode, ViewMode};
-use crate::fs_ops::{self, ConflictChoice, ConflictInfo, ConflictResponse, PropertiesData};
+use crate::fs_ops::{
+    self, ConflictChoice, ConflictInfo, ConflictResponse, MultiKind, MultiPropertiesData,
+    PropertiesData,
+};
 use crate::i18n::{Lang, LanguagePreference};
 use crate::network;
 use crate::ui::icons::{
@@ -26,9 +29,10 @@ use crate::util::{format_full_datetime, format_size, same_path};
 
 pub(crate) struct PropertiesState {
     pub(crate) request_id: u64,
-    pub(crate) path: PathBuf,
+    pub(crate) paths: Vec<PathBuf>,
     pub(crate) loading: bool,
     pub(crate) data: Option<PropertiesData>,
+    pub(crate) multi: Option<MultiPropertiesData>,
     pub(crate) error: Option<String>,
     pub(crate) cancel: Arc<AtomicBool>,
 }
@@ -1830,7 +1834,9 @@ impl YexApp {
         let dark_mode = self.dark_mode;
         let lang = self.lang;
         let s = lang.strings();
-        let properties_path = properties.path.clone();
+        let all_paths = properties.paths.clone();
+        let is_multi = all_paths.len() >= 2;
+        let properties_path = all_paths.first().cloned().unwrap_or_default();
         let full_path = properties_path.display().to_string();
         let name = properties_path
             .file_name()
@@ -1849,159 +1855,287 @@ impl YexApp {
             ui.heading(s.properties);
             ui.add_space(8.0);
 
-            // Cabecera con icono vectorial, nombre y ruta seleccionable.
-            card_frame(dark_mode).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let (icon_box, _) =
-                        ui.allocate_exact_size(Vec2::splat(44.0), egui::Sense::hover());
-                    ui.painter().rect_filled(
-                        icon_box,
-                        egui::CornerRadius::same(8),
-                        surface_base(dark_mode),
-                    );
-                    ui.painter().rect_stroke(
-                        icon_box,
-                        egui::CornerRadius::same(8),
-                        egui::Stroke::new(1.0, border_color(dark_mode)),
-                        egui::StrokeKind::Inside,
-                    );
-                    paint_entry_icon(
-                        ui.painter(),
-                        icon_box.shrink(7.0),
-                        is_dir_hint,
-                        &name,
-                        dark_mode,
-                    );
+            if is_multi {
+                let header_title = properties
+                    .multi
+                    .as_ref()
+                    .map(|m| lang.count_files_and_folders(m.selected_files, m.selected_folders))
+                    .unwrap_or_else(|| lang.count_elements(all_paths.len()));
+                let header_subtitle = properties
+                    .multi
+                    .as_ref()
+                    .and_then(|m| m.common_location.as_ref())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| s.props_multiple_locations.to_owned());
+                let icon_is_dir = properties
+                    .multi
+                    .as_ref()
+                    .is_some_and(|m| matches!(m.kind, MultiKind::FoldersOnly));
 
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(RichText::new(&name).size(15.5).strong());
-                        ui.add(
-                            egui::Label::new(RichText::new(&full_path).size(11.5).weak())
-                                .selectable(true)
-                                .wrap(),
-                        );
-                    });
-                });
-            });
-
-            ui.add_space(10.0);
-
-            if properties.loading {
                 card_frame(dark_mode).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new(s.props_calculating).size(13.0).weak());
-                    });
-                });
-            } else if let Some(error) = &properties.error {
-                card_frame(dark_mode).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(error)
-                            .color(ui.visuals().error_fg_color)
-                            .strong(),
-                    );
-                });
-            } else if let Some(data) = &properties.data {
-                // Tarjeta 1: Metadatos generales (Tipo, Tamaño, Contenido / Unidad).
-                card_frame(dark_mode).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let kind = if data.disk.is_some() {
-                        s.kind_disk_drive.to_owned()
-                    } else {
-                        lang.path_kind_label(&data.path, data.is_dir)
-                    };
-                    property_card_row(ui, s.col_kind, &kind, true);
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let (icon_box, _) =
+                            ui.allocate_exact_size(Vec2::splat(44.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            icon_box,
+                            egui::CornerRadius::same(8),
+                            surface_base(dark_mode),
+                        );
+                        ui.painter().rect_stroke(
+                            icon_box,
+                            egui::CornerRadius::same(8),
+                            egui::Stroke::new(1.0, border_color(dark_mode)),
+                            egui::StrokeKind::Inside,
+                        );
+                        paint_entry_icon(
+                            ui.painter(),
+                            icon_box.shrink(7.0),
+                            icon_is_dir,
+                            &header_title,
+                            dark_mode,
+                        );
 
-                    if let Some(disk) = &data.disk {
-                        property_card_row(
-                            ui,
-                            s.props_total_capacity,
-                            &format_size(disk.total),
-                            true,
-                        );
-                        property_card_row(
-                            ui,
-                            s.props_used_space,
-                            &format!(
-                                "{} ({:.1} %)",
-                                format_size(disk.used()),
-                                disk.used_fraction() * 100.0
-                            ),
-                            true,
-                        );
-                        property_card_row(
-                            ui,
-                            s.props_free_space,
-                            &format_size(disk.available),
-                            true,
-                        );
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(135.0, 20.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.set_min_width(135.0);
-                                    ui.label(RichText::new(s.props_drive_usage).size(12.5).weak());
-                                },
-                            );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(&header_title).size(15.5).strong());
                             ui.add(
-                                egui::ProgressBar::new(disk.used_fraction())
-                                    .desired_width(ui.available_width())
-                                    .desired_height(18.0)
-                                    .text(format!("{:.1} %", disk.used_fraction() * 100.0)),
+                                egui::Label::new(
+                                    RichText::new(&header_subtitle).size(11.5).weak(),
+                                )
+                                .selectable(true)
+                                .wrap(),
                             );
                         });
-                    } else {
-                        let has_contents = data.is_dir;
-                        property_card_row(
-                            ui,
-                            s.props_exact_size,
-                            &lang.format_exact_size(data.size),
-                            has_contents,
-                        );
-                        if has_contents {
-                            property_card_row(
-                                ui,
-                                s.props_contents,
-                                &lang.count_files_and_folders(data.files, data.folders),
-                                false,
-                            );
-                        }
-                    }
+                    });
                 });
 
                 ui.add_space(10.0);
 
-                // Tarjeta 2: Fechas y atributos.
+                if let Some(multi) = &properties.multi {
+                    let kind_label = match &multi.kind {
+                        MultiKind::FoldersOnly => s.kind_folder.to_owned(),
+                        MultiKind::CommonExtension(ext) => {
+                            lang.path_kind_label(&PathBuf::from(format!("item.{ext}")), false)
+                        }
+                        MultiKind::FilesWithoutExtension => s.kind_file.to_owned(),
+                        MultiKind::Mixed => s.props_multiple_types.to_owned(),
+                    };
+                    let location_label = multi
+                        .common_location
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| s.props_multiple_locations.to_owned());
+                    let show_contents = multi.selected_folders > 0
+                        || multi.total_files > multi.selected_files
+                        || multi.total_folders > multi.selected_folders;
+
+                    card_frame(dark_mode).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        property_card_row(ui, s.col_kind, &kind_label, true);
+                        property_card_row(ui, s.props_location, &location_label, true);
+                        property_card_row(
+                            ui,
+                            s.props_exact_size,
+                            &lang.format_exact_size(multi.total_size),
+                            true,
+                        );
+                        property_card_row(
+                            ui,
+                            s.props_size_on_disk,
+                            &lang.format_exact_size(multi.size_on_disk),
+                            show_contents || !multi.finished,
+                        );
+                        if show_contents {
+                            property_card_row(
+                                ui,
+                                s.props_contents,
+                                &lang.count_files_and_folders(
+                                    multi.total_files,
+                                    multi.total_folders,
+                                ),
+                                !multi.finished,
+                            );
+                        }
+                        if !multi.finished {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new(s.props_calculating).size(12.0).weak());
+                            });
+                        }
+                    });
+                } else {
+                    card_frame(dark_mode).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(s.props_calculating).size(13.0).weak());
+                        });
+                    });
+                }
+            } else {
+                // Cabecera con icono vectorial, nombre y ruta seleccionable.
                 card_frame(dark_mode).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    property_card_row(
-                        ui,
-                        s.col_created_short,
-                        &format_full_datetime(data.created),
-                        true,
-                    );
-                    property_card_row(
-                        ui,
-                        s.col_modified_short,
-                        &format_full_datetime(data.modified),
-                        true,
-                    );
-                    property_card_row(
-                        ui,
-                        s.props_accessed,
-                        &format_full_datetime(data.accessed),
-                        true,
-                    );
-                    property_card_row(ui, s.props_readonly, lang.yes_no(data.readonly), true);
-                    property_card_row(ui, s.props_hidden, lang.yes_no(data.hidden), true);
-                    property_card_row(ui, s.props_system, lang.yes_no(data.system), false);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let (icon_box, _) =
+                            ui.allocate_exact_size(Vec2::splat(44.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            icon_box,
+                            egui::CornerRadius::same(8),
+                            surface_base(dark_mode),
+                        );
+                        ui.painter().rect_stroke(
+                            icon_box,
+                            egui::CornerRadius::same(8),
+                            egui::Stroke::new(1.0, border_color(dark_mode)),
+                            egui::StrokeKind::Inside,
+                        );
+                        paint_entry_icon(
+                            ui.painter(),
+                            icon_box.shrink(7.0),
+                            is_dir_hint,
+                            &name,
+                            dark_mode,
+                        );
+
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(&name).size(15.5).strong());
+                            ui.add(
+                                egui::Label::new(RichText::new(&full_path).size(11.5).weak())
+                                    .selectable(true)
+                                    .wrap(),
+                            );
+                        });
+                    });
                 });
+
+                ui.add_space(10.0);
+
+                if properties.loading {
+                    card_frame(dark_mode).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(s.props_calculating).size(13.0).weak());
+                        });
+                    });
+                } else if let Some(error) = &properties.error {
+                    card_frame(dark_mode).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(error)
+                                .color(ui.visuals().error_fg_color)
+                                .strong(),
+                        );
+                    });
+                } else if let Some(data) = &properties.data {
+                    // Tarjeta 1: Metadatos generales (Tipo, Tamaño, Contenido / Unidad).
+                    card_frame(dark_mode).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let kind = if data.disk.is_some() {
+                            s.kind_disk_drive.to_owned()
+                        } else {
+                            lang.path_kind_label(&data.path, data.is_dir)
+                        };
+                        property_card_row(ui, s.col_kind, &kind, true);
+
+                        if let Some(disk) = &data.disk {
+                            property_card_row(
+                                ui,
+                                s.props_total_capacity,
+                                &format_size(disk.total),
+                                true,
+                            );
+                            property_card_row(
+                                ui,
+                                s.props_used_space,
+                                &format!(
+                                    "{} ({:.1} %)",
+                                    format_size(disk.used()),
+                                    disk.used_fraction() * 100.0
+                                ),
+                                true,
+                            );
+                            property_card_row(
+                                ui,
+                                s.props_free_space,
+                                &format_size(disk.available),
+                                true,
+                            );
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(135.0, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(135.0);
+                                        ui.label(
+                                            RichText::new(s.props_drive_usage).size(12.5).weak(),
+                                        );
+                                    },
+                                );
+                                ui.add(
+                                    egui::ProgressBar::new(disk.used_fraction())
+                                        .desired_width(ui.available_width())
+                                        .desired_height(18.0)
+                                        .text(format!("{:.1} %", disk.used_fraction() * 100.0)),
+                                );
+                            });
+                        } else {
+                            let has_contents = data.is_dir;
+                            property_card_row(
+                                ui,
+                                s.props_exact_size,
+                                &lang.format_exact_size(data.size),
+                                has_contents,
+                            );
+                            if has_contents {
+                                property_card_row(
+                                    ui,
+                                    s.props_contents,
+                                    &lang.count_files_and_folders(data.files, data.folders),
+                                    false,
+                                );
+                            }
+                        }
+                    });
+
+                    ui.add_space(10.0);
+
+                    // Tarjeta 2: Fechas y atributos.
+                    card_frame(dark_mode).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        property_card_row(
+                            ui,
+                            s.col_created_short,
+                            &format_full_datetime(data.created),
+                            true,
+                        );
+                        property_card_row(
+                            ui,
+                            s.col_modified_short,
+                            &format_full_datetime(data.modified),
+                            true,
+                        );
+                        property_card_row(
+                            ui,
+                            s.props_accessed,
+                            &format_full_datetime(data.accessed),
+                            true,
+                        );
+                        property_card_row(
+                            ui,
+                            s.props_readonly,
+                            lang.yes_no(data.readonly),
+                            true,
+                        );
+                        property_card_row(ui, s.props_hidden, lang.yes_no(data.hidden), true);
+                        property_card_row(ui, s.props_system, lang.yes_no(data.system), false);
+                    });
+                }
             }
 
             ui.add_space(12.0);
@@ -2027,10 +2161,10 @@ impl YexApp {
             close = true;
         }
         if copy_path {
-            self.copy_paths_text(vec![properties_path.clone()]);
+            self.copy_paths_text(all_paths.clone());
         }
         if windows_properties {
-            self.open_native_properties(vec![properties_path.clone()]);
+            self.open_native_properties(all_paths);
         }
         if close {
             self.close_properties();

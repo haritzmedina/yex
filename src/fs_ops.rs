@@ -149,6 +149,29 @@ pub struct PropertiesData {
     pub disk: Option<DiskUsage>,
 }
 
+/// Clasificación del tipo combinado en una selección múltiple.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MultiKind {
+    FoldersOnly,
+    CommonExtension(String),
+    FilesWithoutExtension,
+    Mixed,
+}
+
+/// Propiedades agregadas para una selección de 2 o más elementos.
+#[derive(Clone, Debug)]
+pub struct MultiPropertiesData {
+    pub selected_files: usize,
+    pub selected_folders: usize,
+    pub total_files: usize,
+    pub total_folders: usize,
+    pub kind: MultiKind,
+    pub common_location: Option<PathBuf>,
+    pub total_size: u64,
+    pub size_on_disk: u64,
+    pub finished: bool,
+}
+
 /// Error al leer un directorio. Incluye la petición de credenciales SMB cuando
 /// Windows devuelve un código de acceso o inicio de sesión.
 #[derive(Clone, Debug)]
@@ -174,6 +197,10 @@ pub enum FsMessage {
     PropertiesLoaded {
         request_id: u64,
         result: Result<PropertiesData, String>,
+    },
+    MultiPropertiesUpdated {
+        request_id: u64,
+        data: MultiPropertiesData,
     },
     SessionTabsLoaded {
         paths: Vec<PathBuf>,
@@ -532,6 +559,275 @@ pub fn spawn_load_properties(
     });
 }
 
+/// Calcula propiedades agregadas de varios elementos de forma progresiva y
+/// cancelable en segundo plano.
+pub fn spawn_load_multi_properties(
+    ctx: egui::Context,
+    tx: Sender<FsMessage>,
+    request_id: u64,
+    paths: Vec<PathBuf>,
+    cancel: Arc<AtomicBool>,
+) {
+    thread::spawn(move || {
+        load_multi_properties_streaming(&paths, &cancel, |snapshot| {
+            let _ = tx.send(FsMessage::MultiPropertiesUpdated {
+                request_id,
+                data: snapshot,
+            });
+            ctx.request_repaint();
+        });
+    });
+}
+
+/// Calcula la carpeta padre común de una lista de rutas, o `None` si provienen
+/// de ubicaciones distintas.
+pub fn common_parent_dir(paths: &[PathBuf]) -> Option<PathBuf> {
+    let first = paths.first()?.parent()?;
+    if first.as_os_str().is_empty() {
+        return None;
+    }
+    if paths
+        .iter()
+        .all(|path| path.parent().is_some_and(|parent| same_path(parent, first)))
+    {
+        Some(first.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Determina si una selección múltiple comparte un único tipo o mezcla varios.
+pub fn classify_multi_kind(items: &[(PathBuf, bool)]) -> MultiKind {
+    if items.is_empty() {
+        return MultiKind::Mixed;
+    }
+    let all_dirs = items.iter().all(|(_, is_dir)| *is_dir);
+    if all_dirs {
+        return MultiKind::FoldersOnly;
+    }
+    let any_dir = items.iter().any(|(_, is_dir)| *is_dir);
+    if any_dir {
+        return MultiKind::Mixed;
+    }
+
+    let mut first_ext: Option<Option<String>> = None;
+    for (path, _) in items {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .filter(|e| !e.is_empty());
+        match &first_ext {
+            None => first_ext = Some(ext),
+            Some(prev) if prev == &ext => {}
+            Some(_) => return MultiKind::Mixed,
+        }
+    }
+
+    match first_ext.flatten() {
+        Some(ext) => MultiKind::CommonExtension(ext),
+        None => MultiKind::FilesWithoutExtension,
+    }
+}
+
+pub fn round_up_to_cluster(bytes: u64, cluster_size: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    let cluster = cluster_size.max(1);
+    bytes.div_ceil(cluster).saturating_mul(cluster)
+}
+
+#[cfg(windows)]
+fn volume_cluster_size(path: &Path) -> u64 {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
+
+    let root = path
+        .components()
+        .next()
+        .map(|comp| {
+            let mut s = comp.as_os_str().to_string_lossy().into_owned();
+            if !s.ends_with('\\') {
+                s.push('\\');
+            }
+            s
+        });
+    let Some(root) = root else {
+        return 4096;
+    };
+    let wide: Vec<u16> = std::ffi::OsStr::new(&root)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut sectors_per_cluster: u32 = 0;
+    let mut bytes_per_sector: u32 = 0;
+    let mut free_clusters: u32 = 0;
+    let mut total_clusters: u32 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceW(
+            wide.as_ptr(),
+            &mut sectors_per_cluster,
+            &mut bytes_per_sector,
+            &mut free_clusters,
+            &mut total_clusters,
+        )
+    };
+    if ok != 0 && sectors_per_cluster > 0 && bytes_per_sector > 0 {
+        (sectors_per_cluster as u64).saturating_mul(bytes_per_sector as u64)
+    } else {
+        4096
+    }
+}
+
+#[cfg(not(windows))]
+fn volume_cluster_size(_path: &Path) -> u64 {
+    4096
+}
+
+#[cfg(windows)]
+fn file_size_on_disk(path: &Path, logical_size: u64, cluster_size: u64) -> u64 {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+
+    if logical_size == 0 {
+        return 0;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut high: u32 = 0;
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    const INVALID_FILE_SIZE: u32 = u32::MAX;
+    let allocated = if low != INVALID_FILE_SIZE || unsafe { GetLastError() } == 0 {
+        ((high as u64) << 32) | (low as u64)
+    } else {
+        logical_size
+    };
+    round_up_to_cluster(allocated, cluster_size)
+}
+
+#[cfg(not(windows))]
+fn file_size_on_disk(_path: &Path, logical_size: u64, cluster_size: u64) -> u64 {
+    round_up_to_cluster(logical_size, cluster_size)
+}
+
+fn load_multi_properties_streaming(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    mut on_update: impl FnMut(MultiPropertiesData),
+) -> Option<MultiPropertiesData> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let common_location = common_parent_dir(paths);
+    let cluster_size = paths
+        .first()
+        .map(|p| volume_cluster_size(p))
+        .unwrap_or(4096);
+
+    let mut items: Vec<(PathBuf, bool)> = Vec::with_capacity(paths.len());
+    let mut selected_files = 0usize;
+    let mut selected_folders = 0usize;
+    let mut total_files = 0usize;
+    let mut total_folders = 0usize;
+    let mut total_size = 0u64;
+    let mut size_on_disk = 0u64;
+    let mut dirs_to_walk: Vec<PathBuf> = Vec::new();
+
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => {
+                selected_folders = selected_folders.saturating_add(1);
+                total_folders = total_folders.saturating_add(1);
+                items.push((path.clone(), true));
+                dirs_to_walk.push(path.clone());
+            }
+            Ok(meta) => {
+                selected_files = selected_files.saturating_add(1);
+                total_files = total_files.saturating_add(1);
+                let len = meta.len();
+                total_size = total_size.saturating_add(len);
+                size_on_disk =
+                    size_on_disk.saturating_add(file_size_on_disk(path, len, cluster_size));
+                items.push((path.clone(), false));
+            }
+            Err(_) => {
+                selected_files = selected_files.saturating_add(1);
+                items.push((path.clone(), false));
+            }
+        }
+    }
+
+    let kind = classify_multi_kind(&items);
+    let mut data = MultiPropertiesData {
+        selected_files,
+        selected_folders,
+        total_files,
+        total_folders,
+        kind,
+        common_location,
+        total_size,
+        size_on_disk,
+        finished: dirs_to_walk.is_empty(),
+    };
+
+    on_update(data.clone());
+    if data.finished {
+        return Some(data);
+    }
+
+    let mut last_emit = Instant::now();
+    for dir in dirs_to_walk {
+        for entry in WalkDir::new(&dir).follow_links(false) {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if entry.depth() == 0 {
+                continue;
+            }
+            if entry.file_type().is_dir() {
+                data.total_folders = data.total_folders.saturating_add(1);
+            } else if entry.file_type().is_file() {
+                data.total_files = data.total_files.saturating_add(1);
+                if let Ok(meta) = entry.metadata() {
+                    let len = meta.len();
+                    data.total_size = data.total_size.saturating_add(len);
+                    data.size_on_disk = data.size_on_disk.saturating_add(file_size_on_disk(
+                        entry.path(),
+                        len,
+                        cluster_size,
+                    ));
+                }
+            }
+
+            if last_emit.elapsed() >= Duration::from_millis(120) {
+                on_update(data.clone());
+                last_emit = Instant::now();
+            }
+        }
+    }
+
+    data.finished = true;
+    on_update(data.clone());
+    Some(data)
+}
+
+#[cfg(test)]
+pub fn aggregate_multi_properties_blocking(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Option<MultiPropertiesData> {
+    load_multi_properties_streaming(paths, cancel, |_| {})
+}
+
 /// Calcula las propiedades desde el hilo que llama, sin pasar por la UI.
 pub fn load_properties_blocking(path: &Path) -> Result<PropertiesData, String> {
     let cancel = AtomicBool::new(false);
@@ -622,13 +918,7 @@ fn load_properties(path: &Path, cancel: &AtomicBool) -> Option<Result<Properties
 /// Abre un archivo con la aplicación predeterminada de Windows sin bloquear la UI.
 pub fn spawn_open_path(ctx: egui::Context, tx: Sender<FsMessage>, path: PathBuf) {
     thread::spawn(move || {
-        let error = open::that(&path).err().map(|err| {
-            format!(
-                "No se pudo abrir «{}»: {}",
-                path.display(),
-                friendly_reason(&err)
-            )
-        });
+        let error = crate::shell::open_path_native(&path).err();
         let _ = tx.send(FsMessage::OpenFinished { error });
         ctx.request_repaint();
     });
@@ -2920,6 +3210,88 @@ mod tests {
         assert!(errors.is_empty());
         assert!(!destination.exists());
         assert_eq!(fs::read(&source).expect("origen restaurado"), b"datos");
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn multi_properties_classifies_types_and_common_parent() {
+        assert_eq!(
+            classify_multi_kind(&[
+                (PathBuf::from(r"C:\a\uno.PNG"), false),
+                (PathBuf::from(r"C:\a\dos.png"), false),
+            ]),
+            MultiKind::CommonExtension("png".to_owned())
+        );
+        assert_eq!(
+            classify_multi_kind(&[
+                (PathBuf::from(r"C:\a\uno.png"), false),
+                (PathBuf::from(r"C:\a\dos.txt"), false),
+            ]),
+            MultiKind::Mixed
+        );
+        assert_eq!(
+            classify_multi_kind(&[
+                (PathBuf::from(r"C:\a\carpeta1"), true),
+                (PathBuf::from(r"C:\a\carpeta2"), true),
+            ]),
+            MultiKind::FoldersOnly
+        );
+        assert_eq!(
+            classify_multi_kind(&[
+                (PathBuf::from(r"C:\a\carpeta1"), true),
+                (PathBuf::from(r"C:\a\archivo.txt"), false),
+            ]),
+            MultiKind::Mixed
+        );
+
+        assert_eq!(
+            common_parent_dir(&[
+                PathBuf::from(r"C:\Users\Demo\a.txt"),
+                PathBuf::from(r"c:\users\demo\b.txt"),
+            ]),
+            Some(PathBuf::from(r"C:\Users\Demo"))
+        );
+        assert_eq!(
+            common_parent_dir(&[
+                PathBuf::from(r"C:\Users\A\a.txt"),
+                PathBuf::from(r"C:\Users\B\b.txt"),
+            ]),
+            None
+        );
+
+        assert_eq!(round_up_to_cluster(0, 4096), 0);
+        assert_eq!(round_up_to_cluster(1, 4096), 4096);
+        assert_eq!(round_up_to_cluster(4096, 4096), 4096);
+        assert_eq!(round_up_to_cluster(4097, 4096), 8192);
+    }
+
+    #[test]
+    fn multi_properties_aggregates_files_folders_and_supports_cancellation() {
+        let dir = temp_dir("multi_props");
+        let file_a = dir.join("a.txt");
+        let sub = dir.join("sub");
+        let nested = sub.join("nested.bin");
+        fs::create_dir_all(&sub).expect("crear subcarpeta");
+        fs::write(&file_a, vec![1u8; 100]).expect("escribir a.txt");
+        fs::write(&nested, vec![2u8; 5000]).expect("escribir nested.bin");
+
+        let cancel = AtomicBool::new(false);
+        let result = aggregate_multi_properties_blocking(&[file_a.clone(), sub.clone()], &cancel)
+            .expect("debe calcular propiedades");
+
+        assert_eq!(result.selected_files, 1);
+        assert_eq!(result.selected_folders, 1);
+        assert_eq!(result.total_files, 2);
+        assert_eq!(result.total_folders, 1);
+        assert_eq!(result.kind, MultiKind::Mixed);
+        assert!(result.common_location.as_deref().is_some_and(|p| same_path(p, &dir)));
+        assert_eq!(result.total_size, 5100);
+        assert!(result.size_on_disk >= 5100);
+        assert!(result.finished);
+
+        let cancelled = AtomicBool::new(true);
+        assert!(aggregate_multi_properties_blocking(&[file_a, sub], &cancelled).is_none());
 
         fs::remove_dir_all(dir).ok();
     }

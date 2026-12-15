@@ -1059,6 +1059,513 @@ pub(crate) fn muted_file_color(dark_mode: bool) -> Color32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContextMenuIcon {
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Delete,
+    Open,
+    OpenNewTab,
+    Pin,
+    Unpin,
+    CopyPath,
+    NewFolder,
+    NewFile,
+    Refresh,
+    Archive,
+    Terminal,
+    Notepad,
+    VsCode,
+    Media,
+    Shield,
+    Properties,
+}
+
+pub(crate) fn paint_context_menu_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    icon: ContextMenuIcon,
+    color: Color32,
+) {
+    let r = rect.shrink(1.0);
+    let c = r.center();
+    let w = r.width();
+    let h = r.height();
+    let stroke = Stroke::new(1.35, color);
+    let thin = Stroke::new(1.15, color);
+
+    match icon {
+        ContextMenuIcon::Cut => {
+            // Tijeras: dos aros abajo + dos hojas cruzadas arriba.
+            let ring_r = (w.min(h) * 0.16).max(2.0);
+            let left_ring = egui::pos2(r.left() + w * 0.27, r.bottom() - h * 0.22);
+            let right_ring = egui::pos2(r.right() - w * 0.27, r.bottom() - h * 0.22);
+            painter.circle_stroke(left_ring, ring_r, thin);
+            painter.circle_stroke(right_ring, ring_r, thin);
+            painter.line_segment(
+                [
+                    left_ring + Vec2::new(ring_r * 0.6, -ring_r * 0.7),
+                    egui::pos2(r.right() - w * 0.22, r.top() + h * 0.14),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    right_ring + Vec2::new(-ring_r * 0.6, -ring_r * 0.7),
+                    egui::pos2(r.left() + w * 0.22, r.top() + h * 0.14),
+                ],
+                stroke,
+            );
+        }
+        ContextMenuIcon::Copy => {
+            // Dos hojas superpuestas.
+            let back = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.30, r.top() + h * 0.08),
+                egui::pos2(r.right() - w * 0.08, r.bottom() - h * 0.28),
+            );
+            let front = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.10, r.top() + h * 0.28),
+                egui::pos2(r.right() - w * 0.28, r.bottom() - h * 0.08),
+            );
+            painter.rect_stroke(
+                back,
+                egui::CornerRadius::same(2),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                front,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        ContextMenuIcon::Paste => {
+            // Portapapeles con pinza superior.
+            let board = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.16, r.top() + h * 0.20),
+                egui::pos2(r.right() - w * 0.16, r.bottom() - h * 0.08),
+            );
+            let clip = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.34, r.top() + h * 0.08),
+                egui::pos2(r.right() - w * 0.34, r.top() + h * 0.28),
+            );
+            painter.rect_stroke(
+                board,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                clip,
+                egui::CornerRadius::same(1),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(board.left() + 2.5, c.y + h * 0.04),
+                    egui::pos2(board.right() - 2.5, c.y + h * 0.04),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(board.left() + 2.5, c.y + h * 0.22),
+                    egui::pos2(board.right() - 4.0, c.y + h * 0.22),
+                ],
+                thin,
+            );
+        }
+        ContextMenuIcon::Rename => {
+            // Caja de texto con cursor I-beam estilo Windows 11.
+            let box_rect = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.08, r.top() + h * 0.26),
+                egui::pos2(r.right() - w * 0.08, r.bottom() - h * 0.26),
+            );
+            painter.rect_stroke(
+                box_rect,
+                egui::CornerRadius::same(2),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            let cursor_x = r.left() + w * 0.62;
+            painter.line_segment(
+                [
+                    egui::pos2(cursor_x, r.top() + h * 0.12),
+                    egui::pos2(cursor_x, r.bottom() - h * 0.12),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(cursor_x - 2.2, r.top() + h * 0.12),
+                    egui::pos2(cursor_x + 2.2, r.top() + h * 0.12),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(cursor_x - 2.2, r.bottom() - h * 0.12),
+                    egui::pos2(cursor_x + 2.2, r.bottom() - h * 0.12),
+                ],
+                thin,
+            );
+        }
+        ContextMenuIcon::Delete => {
+            // Papelera limpia con tapa y dos líneas interiores.
+            let lid_y = r.top() + h * 0.24;
+            painter.line_segment(
+                [
+                    egui::pos2(r.left() + w * 0.14, lid_y),
+                    egui::pos2(r.right() - w * 0.14, lid_y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(r.left() + w * 0.36, r.top() + h * 0.10),
+                    egui::pos2(r.right() - w * 0.36, r.top() + h * 0.10),
+                ],
+                thin,
+            );
+            let bin = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.22, lid_y),
+                egui::pos2(r.right() - w * 0.22, r.bottom() - h * 0.08),
+            );
+            painter.rect_stroke(
+                bin,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - w * 0.10, bin.top() + 2.5),
+                    egui::pos2(c.x - w * 0.10, bin.bottom() - 2.5),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + w * 0.10, bin.top() + 2.5),
+                    egui::pos2(c.x + w * 0.10, bin.bottom() - 2.5),
+                ],
+                thin,
+            );
+        }
+        ContextMenuIcon::Open => {
+            // Flecha saliendo de una caja (abrir).
+            let box_rect = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.12, r.top() + h * 0.24),
+                egui::pos2(r.right() - w * 0.24, r.bottom() - h * 0.12),
+            );
+            painter.rect_stroke(
+                box_rect,
+                egui::CornerRadius::same(2),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            let tip = egui::pos2(r.right() - w * 0.10, r.top() + h * 0.12);
+            painter.line_segment([egui::pos2(c.x - 1.0, c.y + 1.0), tip], stroke);
+            painter.line_segment([tip, tip + Vec2::new(-4.0, 0.0)], stroke);
+            painter.line_segment([tip, tip + Vec2::new(0.0, 4.0)], stroke);
+        }
+        ContextMenuIcon::OpenNewTab => {
+            // Pestaña con símbolo '+'.
+            let tab = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.10, r.top() + h * 0.18),
+                egui::pos2(r.right() - w * 0.10, r.bottom() - h * 0.14),
+            );
+            painter.rect_stroke(
+                tab,
+                egui::CornerRadius::same(2),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(tab.left(), tab.top() + h * 0.22),
+                    egui::pos2(tab.right(), tab.top() + h * 0.22),
+                ],
+                thin,
+            );
+            let plus_c = egui::pos2(c.x, tab.center().y + h * 0.10);
+            painter.line_segment(
+                [plus_c + Vec2::new(-2.8, 0.0), plus_c + Vec2::new(2.8, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [plus_c + Vec2::new(0.0, -2.8), plus_c + Vec2::new(0.0, 2.8)],
+                stroke,
+            );
+        }
+        ContextMenuIcon::Pin | ContextMenuIcon::Unpin => {
+            // Chincheta minimalista.
+            let head_top = r.top() + h * 0.14;
+            let bar_y = c.y + h * 0.06;
+            painter.line_segment(
+                [
+                    egui::pos2(r.left() + w * 0.30, head_top),
+                    egui::pos2(r.right() - w * 0.30, head_top),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(r.left() + w * 0.36, head_top),
+                    egui::pos2(r.left() + w * 0.24, bar_y),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(r.right() - w * 0.36, head_top),
+                    egui::pos2(r.right() - w * 0.24, bar_y),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(r.left() + w * 0.20, bar_y),
+                    egui::pos2(r.right() - w * 0.20, bar_y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x, bar_y),
+                    egui::pos2(c.x, r.bottom() - h * 0.10),
+                ],
+                stroke,
+            );
+            if matches!(icon, ContextMenuIcon::Unpin) {
+                painter.line_segment(
+                    [
+                        egui::pos2(r.left() + w * 0.12, r.top() + h * 0.12),
+                        egui::pos2(r.right() - w * 0.12, r.bottom() - h * 0.12),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        ContextMenuIcon::CopyPath => {
+            // Dos eslabones / ruta entre comillas.
+            let left_link = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.10, c.y - h * 0.20),
+                egui::pos2(c.x + w * 0.10, c.y + h * 0.20),
+            );
+            let right_link = egui::Rect::from_min_max(
+                egui::pos2(c.x - w * 0.10, c.y - h * 0.20),
+                egui::pos2(r.right() - w * 0.10, c.y + h * 0.20),
+            );
+            painter.rect_stroke(
+                left_link,
+                egui::CornerRadius::same(4),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                right_link,
+                egui::CornerRadius::same(4),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+        }
+        ContextMenuIcon::NewFolder => {
+            let folder = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.10, r.top() + h * 0.24),
+                egui::pos2(r.right() - w * 0.10, r.bottom() - h * 0.12),
+            );
+            painter.rect_stroke(
+                folder,
+                egui::CornerRadius::same(2),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(folder.left() + 1.0, folder.top()),
+                    egui::pos2(folder.left() + w * 0.34, r.top() + h * 0.14),
+                ],
+                thin,
+            );
+            let plus = folder.center();
+            painter.line_segment(
+                [plus + Vec2::new(-2.6, 0.0), plus + Vec2::new(2.6, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [plus + Vec2::new(0.0, -2.6), plus + Vec2::new(0.0, 2.6)],
+                stroke,
+            );
+        }
+        ContextMenuIcon::NewFile => {
+            let page = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.20, r.top() + h * 0.10),
+                egui::pos2(r.right() - w * 0.20, r.bottom() - h * 0.10),
+            );
+            painter.rect_stroke(
+                page,
+                egui::CornerRadius::same(2),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            let plus = page.center();
+            painter.line_segment(
+                [plus + Vec2::new(-2.4, 0.0), plus + Vec2::new(2.4, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [plus + Vec2::new(0.0, -2.4), plus + Vec2::new(0.0, 2.4)],
+                stroke,
+            );
+        }
+        ContextMenuIcon::Refresh => {
+            let radius = w.min(h) * 0.34;
+            let start = -std::f32::consts::FRAC_PI_2;
+            let sweep = std::f32::consts::TAU * 0.78;
+            let mut points = Vec::with_capacity(20);
+            for step in 0..=18 {
+                let angle = start + sweep * step as f32 / 18.0;
+                points.push(c + Vec2::new(angle.cos(), angle.sin()) * radius);
+            }
+            painter.add(egui::Shape::line(points, stroke));
+            let tip = c + Vec2::new(start.cos(), start.sin()) * radius;
+            painter.line_segment([tip, tip + Vec2::new(-3.2, 2.4)], stroke);
+            painter.line_segment([tip, tip + Vec2::new(-3.2, -2.2)], stroke);
+        }
+        ContextMenuIcon::Archive => {
+            let box_rect = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.14, r.top() + h * 0.14),
+                egui::pos2(r.right() - w * 0.14, r.bottom() - h * 0.14),
+            );
+            painter.rect_stroke(
+                box_rect,
+                egui::CornerRadius::same(2),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x, box_rect.top()),
+                    egui::pos2(c.x, box_rect.bottom()),
+                ],
+                thin,
+            );
+            for step in 0..3 {
+                let y = box_rect.top() + 2.5 + step as f32 * 3.0;
+                painter.line_segment([egui::pos2(c.x - 1.8, y), egui::pos2(c.x + 1.8, y)], thin);
+            }
+        }
+        ContextMenuIcon::Terminal => {
+            let frame = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.10, r.top() + h * 0.16),
+                egui::pos2(r.right() - w * 0.10, r.bottom() - h * 0.16),
+            );
+            painter.rect_stroke(
+                frame,
+                egui::CornerRadius::same(2),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            let p1 = egui::pos2(frame.left() + 3.0, frame.top() + 3.0);
+            let mid = egui::pos2(frame.left() + 5.8, c.y);
+            let p2 = egui::pos2(frame.left() + 3.0, frame.bottom() - 3.0);
+            painter.line_segment([p1, mid], stroke);
+            painter.line_segment([mid, p2], stroke);
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 0.5, frame.bottom() - 3.2),
+                    egui::pos2(frame.right() - 2.8, frame.bottom() - 3.2),
+                ],
+                stroke,
+            );
+        }
+        ContextMenuIcon::Notepad => {
+            let page = egui::Rect::from_min_max(
+                egui::pos2(r.left() + w * 0.18, r.top() + h * 0.10),
+                egui::pos2(r.right() - w * 0.18, r.bottom() - h * 0.10),
+            );
+            painter.rect_stroke(
+                page,
+                egui::CornerRadius::same(2),
+                thin,
+                egui::StrokeKind::Inside,
+            );
+            for offset in [-2.6_f32, 0.0, 2.6] {
+                painter.line_segment(
+                    [
+                        egui::pos2(page.left() + 2.2, c.y + offset),
+                        egui::pos2(page.right() - 2.2, c.y + offset),
+                    ],
+                    thin,
+                );
+            }
+        }
+        ContextMenuIcon::VsCode => {
+            // Símbolo de código `</>` minimalista.
+            let lx = r.left() + w * 0.14;
+            let rx = r.right() - w * 0.14;
+            painter.line_segment(
+                [egui::pos2(lx + 3.2, c.y - 3.2), egui::pos2(lx, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(lx, c.y), egui::pos2(lx + 3.2, c.y + 3.2)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(rx - 3.2, c.y - 3.2), egui::pos2(rx, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(rx, c.y), egui::pos2(rx - 3.2, c.y + 3.2)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 1.2, r.top() + h * 0.22),
+                    egui::pos2(c.x - 1.2, r.bottom() - h * 0.22),
+                ],
+                thin,
+            );
+        }
+        ContextMenuIcon::Media => {
+            let p1 = egui::pos2(r.left() + w * 0.28, r.top() + h * 0.18);
+            let p2 = egui::pos2(r.right() - w * 0.20, c.y);
+            let p3 = egui::pos2(r.left() + w * 0.28, r.bottom() - h * 0.18);
+            painter.add(egui::Shape::closed_line(vec![p1, p2, p3], stroke));
+        }
+        ContextMenuIcon::Shield => {
+            let pts = vec![
+                egui::pos2(c.x, r.top() + h * 0.10),
+                egui::pos2(r.right() - w * 0.16, r.top() + h * 0.24),
+                egui::pos2(r.right() - w * 0.20, c.y + h * 0.14),
+                egui::pos2(c.x, r.bottom() - h * 0.10),
+                egui::pos2(r.left() + w * 0.20, c.y + h * 0.14),
+                egui::pos2(r.left() + w * 0.16, r.top() + h * 0.24),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        ContextMenuIcon::Properties => {
+            // Círculo con 'i' de información / propiedades.
+            let radius = w.min(h) * 0.40;
+            painter.circle_stroke(c, radius, thin);
+            painter.circle_filled(egui::pos2(c.x, c.y - radius * 0.42), 1.0, color);
+            painter.line_segment(
+                [
+                    egui::pos2(c.x, c.y - radius * 0.08),
+                    egui::pos2(c.x, c.y + radius * 0.48),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
 fn extension_in(extension: &str, candidates: &[&str]) -> bool {
     candidates
         .iter()
