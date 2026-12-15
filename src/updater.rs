@@ -190,6 +190,150 @@ pub fn parse_release_version(tag: &str) -> Result<Version, String> {
     Version::parse(trimmed).map_err(|err| format!("Versión de release no válida «{tag}»: {err}"))
 }
 
+/// Limpia el Markdown básico de las notas de una release de GitHub para
+/// mostrarlas como texto legible en el modal de actualización.
+pub fn clean_release_notes(markdown: &str) -> String {
+    let normalized = markdown.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+
+    for raw_line in normalized.lines() {
+        let line = raw_line.trim_end();
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if lines.last().is_some_and(|last| !last.is_empty()) {
+                lines.push(String::new());
+            }
+            continue;
+        }
+
+        if is_markdown_rule(trimmed) {
+            continue;
+        }
+
+        let mut rest = trimmed;
+        if let Some(stripped) = strip_heading(rest) {
+            rest = stripped;
+        } else {
+            while let Some(stripped) = rest.strip_prefix('>') {
+                rest = stripped.trim_start();
+            }
+        }
+
+        let indent_len = line.len() - line.trim_start().len();
+        let indent = &line[..indent_len];
+        let body = if let Some(bullet) = strip_bullet(rest) {
+            format!("{indent}• {}", clean_inline_markdown(bullet))
+        } else {
+            format!("{indent}{}", clean_inline_markdown(rest))
+        };
+
+        let body = body.trim_end().to_owned();
+        if !body.is_empty() {
+            lines.push(body);
+        }
+    }
+
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn is_markdown_rule(line: &str) -> bool {
+    let compact: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
+    compact.len() >= 3
+        && (compact.chars().all(|ch| ch == '-')
+            || compact.chars().all(|ch| ch == '*')
+            || compact.chars().all(|ch| ch == '_'))
+}
+
+fn strip_heading(line: &str) -> Option<&str> {
+    let hashes = line.chars().take_while(|ch| *ch == '#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &line[hashes..];
+    if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn strip_bullet(line: &str) -> Option<&str> {
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn clean_inline_markdown(text: &str) -> String {
+    let text = strip_autolink_brackets(&replace_markdown_links(text));
+    let text = text.replace("**", "").replace("__", "").replace('`', "");
+    text.trim().to_owned()
+}
+
+fn strip_autolink_brackets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let candidate = &rest[open + 1..];
+        if (candidate.starts_with("http://") || candidate.starts_with("https://"))
+            && let Some(close) = candidate.find('>')
+        {
+            let url = &candidate[..close];
+            if !url.chars().any(char::is_whitespace) {
+                out.push_str(&rest[..open]);
+                out.push_str(url);
+                rest = &candidate[close + 1..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..=open]);
+        rest = &rest[open + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn replace_markdown_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close_label) = after_open.find("](") {
+            let label = &after_open[..close_label];
+            let after_label = &after_open[close_label + 2..];
+            if let Some(close_url) = after_label.find(')') {
+                let url = &after_label[..close_url];
+                let valid = !label.is_empty()
+                    && !url.is_empty()
+                    && !label.contains('\n')
+                    && !url.contains('\n')
+                    && !url.contains(' ')
+                    && !url.contains(')');
+                if valid {
+                    out.push_str(label);
+                    if url != label {
+                        out.push_str(" (");
+                        out.push_str(url);
+                        out.push(')');
+                    }
+                    rest = &after_label[close_url + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('[');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
     let install_kind = detect_install_kind();
     let Some(asset_name) = update_asset_name(install_kind) else {
@@ -238,7 +382,7 @@ fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
     Ok(Some(UpdateInfo {
         tag: release.tag_name,
         version: remote,
-        notes: release.body.unwrap_or_default(),
+        notes: clean_release_notes(release.body.as_deref().unwrap_or_default()),
         download_url: asset.browser_download_url.clone(),
         asset_size: asset.size,
         checksum_url,
@@ -561,8 +705,7 @@ mod tests {
 
     #[test]
     fn sha256_checksum_rejects_mismatch_with_clear_error() {
-        let sums =
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  yex.exe\n";
+        let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  yex.exe\n";
         let error = verify_sha256_checksum("yex.exe", b"otro", sums).unwrap_err();
         assert!(error.contains("SHA-256"), "error inesperado: {error}");
         assert!(error.contains("yex.exe"), "error inesperado: {error}");
@@ -580,6 +723,46 @@ mod tests {
         assert!(
             parse_sha256sums("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn release_notes_clean_basic_markdown() {
+        let raw = concat!(
+            "## What's Changed\r\n",
+            "\r\n",
+            "* feat: add **new** thing by @dev in https://example.com\r\n",
+            "- fix `code` and [docs](https://example.com/docs)\r\n",
+            "### Título\r\n",
+            "\r\n",
+            "---\r\n",
+            "**Full Changelog**: https://github.com/haritzmedina/yex/compare/v1.0.0...v1.1.0\r\n",
+        );
+        let cleaned = clean_release_notes(raw);
+        assert_eq!(
+            cleaned,
+            concat!(
+                "What's Changed\n",
+                "\n",
+                "• feat: add new thing by @dev in https://example.com\n",
+                "• fix code and docs (https://example.com/docs)\n",
+                "Título\n",
+                "\n",
+                "Full Changelog: https://github.com/haritzmedina/yex/compare/v1.0.0...v1.1.0",
+            )
+        );
+        assert!(!cleaned.contains("**"));
+        assert!(!cleaned.contains("###"));
+        assert!(!cleaned.contains("- fix"));
+    }
+
+    #[test]
+    fn release_notes_clean_nested_bullets_and_autolinks() {
+        let raw = "> Quote\n  - nested item\n* item with <https://example.com>\n\n\n\nEnd";
+        let cleaned = clean_release_notes(raw);
+        assert_eq!(
+            cleaned,
+            "Quote\n  • nested item\n• item with https://example.com\n\nEnd"
         );
     }
 
