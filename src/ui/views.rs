@@ -202,15 +202,26 @@ pub(crate) struct MenuGroups<T> {
     pub(crate) footer: Vec<T>,
 }
 
+/// La opción «Abrir con VS Code» solo se ofrece en el menú del fondo de la
+/// carpeta (0 seleccionados) o cuando hay exactamente 1 elemento seleccionado.
+pub(crate) fn vscode_menu_visible(selection_count: usize) -> bool {
+    selection_count <= 1
+}
+
 pub(crate) fn entry_menu_spec(
     entry: &EntryInfo,
     integrations: &AvailableIntegrations,
+    selection_count: usize,
 ) -> MenuGroups<EntryMenuItem> {
-    let mut primary = vec![EntryMenuItem::Open];
-    if entry.is_dir {
-        primary.push(EntryMenuItem::OpenNewTab);
-        primary.push(EntryMenuItem::OpenNewWindow);
-        primary.push(EntryMenuItem::TogglePin);
+    let single_selection = selection_count <= 1;
+    let mut primary = Vec::new();
+    if single_selection {
+        primary.push(EntryMenuItem::Open);
+        if entry.is_dir {
+            primary.push(EntryMenuItem::OpenNewTab);
+            primary.push(EntryMenuItem::OpenNewWindow);
+            primary.push(EntryMenuItem::TogglePin);
+        }
     }
     primary.push(EntryMenuItem::CopyPath);
 
@@ -222,16 +233,19 @@ pub(crate) fn entry_menu_spec(
     if has_seven_zip {
         tools.push(EntryMenuItem::SevenZip);
     }
-    if entry.is_dir && integrations.terminal {
+    if single_selection && entry.is_dir && integrations.terminal {
         tools.push(EntryMenuItem::Terminal);
     }
-    if !entry.is_dir && integrations.notepad_plus_plus.is_some() {
+    if single_selection && !entry.is_dir && integrations.notepad_plus_plus.is_some() {
         tools.push(EntryMenuItem::NotepadPlusPlus);
     }
-    if integrations.vscode.is_some() {
+    if vscode_menu_visible(selection_count) && integrations.vscode.is_some() {
         tools.push(EntryMenuItem::VsCode);
     }
-    if (entry.is_dir || integrations::is_media(&entry.path)) && integrations.vlc.is_some() {
+    if single_selection
+        && (entry.is_dir || integrations::is_media(&entry.path))
+        && integrations.vlc.is_some()
+    {
         tools.push(EntryMenuItem::Vlc);
     }
     if integrations.windows_defender.is_some() {
@@ -268,7 +282,7 @@ pub(crate) fn folder_menu_spec(options: &FolderMenuOptions<'_>) -> MenuGroups<Fo
     if options.integrations.terminal {
         tools.push(FolderMenuItem::Terminal);
     }
-    if options.integrations.vscode.is_some() {
+    if vscode_menu_visible(0) && options.integrations.vscode.is_some() {
         tools.push(FolderMenuItem::VsCode);
     }
 
@@ -3273,7 +3287,7 @@ pub(crate) fn entry_integrations_visible(
     entry: &EntryInfo,
     integrations: &AvailableIntegrations,
 ) -> bool {
-    !entry_menu_spec(entry, integrations).tools.is_empty()
+    !entry_menu_spec(entry, integrations, 1).tools.is_empty()
 }
 
 #[cfg(test)]
@@ -3292,7 +3306,12 @@ fn entry_context_menu(
     setup_context_menu_ui(ui);
     let mut action = None;
     let s = options.lang.strings();
-    let spec = entry_menu_spec(entry, options.integrations);
+    let selection_count = if row_is_selected {
+        selected.len().max(1)
+    } else {
+        1
+    };
+    let spec = entry_menu_spec(entry, options.integrations, selection_count);
     let context_paths = || selected_context_paths(row_is_selected, selected, &entry.path);
     let paste_target = if entry.is_dir {
         entry.path.clone()
@@ -3675,7 +3694,7 @@ mod tests {
         };
 
         let file = fake_entry(r"C:\demo\foto.png", false);
-        let file_spec = entry_menu_spec(&file, &all_tools);
+        let file_spec = entry_menu_spec(&file, &all_tools, 1);
         assert_eq!(
             file_spec.primary,
             vec![EntryMenuItem::Open, EntryMenuItem::CopyPath]
@@ -3692,7 +3711,7 @@ mod tests {
         assert_eq!(file_spec.footer, vec![EntryMenuItem::Properties]);
 
         let folder = fake_entry(r"C:\demo\proyecto", true);
-        let folder_spec = entry_menu_spec(&folder, &all_tools);
+        let folder_spec = entry_menu_spec(&folder, &all_tools, 1);
         assert_eq!(
             folder_spec.primary,
             vec![
@@ -3716,7 +3735,7 @@ mod tests {
         assert_eq!(folder_spec.footer, vec![EntryMenuItem::Properties]);
 
         let empty_tools = AvailableIntegrations::default();
-        let minimal_spec = entry_menu_spec(&file, &empty_tools);
+        let minimal_spec = entry_menu_spec(&file, &empty_tools, 1);
         assert!(minimal_spec.tools.is_empty());
         assert_eq!(minimal_spec.footer, vec![EntryMenuItem::Properties]);
     }
@@ -3751,5 +3770,89 @@ mod tests {
             vec![FolderMenuItem::Terminal, FolderMenuItem::VsCode]
         );
         assert_eq!(spec.footer, vec![FolderMenuItem::Properties]);
+    }
+
+    #[test]
+    fn vscode_menu_is_visible_only_for_background_or_single_selection() {
+        assert!(vscode_menu_visible(0));
+        assert!(vscode_menu_visible(1));
+        assert!(!vscode_menu_visible(2));
+        assert!(!vscode_menu_visible(5));
+
+        let integrations = AvailableIntegrations {
+            seven_zip_g: Some(PathBuf::from(r"C:\7z\7zG.exe")),
+            notepad_plus_plus: Some(PathBuf::from(r"C:\npp\notepad++.exe")),
+            vlc: Some(PathBuf::from(r"C:\vlc\vlc.exe")),
+            vscode: Some(PathBuf::from(r"C:\code\Code.exe")),
+            windows_defender: Some(PathBuf::from(r"C:\defender\MpCmdRun.exe")),
+            terminal: true,
+            ..AvailableIntegrations::default()
+        };
+
+        let file = fake_entry(r"C:\demo\video.mp4", false);
+        let single_file = entry_menu_spec(&file, &integrations, 1);
+        assert!(single_file.primary.contains(&EntryMenuItem::Open));
+        assert!(single_file.tools.contains(&EntryMenuItem::VsCode));
+        assert!(
+            single_file
+                .tools
+                .contains(&EntryMenuItem::NotepadPlusPlus)
+        );
+        assert!(single_file.tools.contains(&EntryMenuItem::Vlc));
+
+        let multi_file = entry_menu_spec(&file, &integrations, 2);
+        assert!(!multi_file.primary.contains(&EntryMenuItem::Open));
+        assert!(multi_file.primary.contains(&EntryMenuItem::CopyPath));
+        assert!(!multi_file.tools.contains(&EntryMenuItem::VsCode));
+        assert!(
+            !multi_file
+                .tools
+                .contains(&EntryMenuItem::NotepadPlusPlus)
+        );
+        assert!(!multi_file.tools.contains(&EntryMenuItem::Vlc));
+        assert!(multi_file.tools.contains(&EntryMenuItem::SevenZip));
+        assert!(multi_file.tools.contains(&EntryMenuItem::Defender));
+        assert_eq!(multi_file.footer, vec![EntryMenuItem::Properties]);
+
+        let folder = fake_entry(r"C:\demo\proyecto", true);
+        let single_folder = entry_menu_spec(&folder, &integrations, 1);
+        assert!(single_folder.primary.contains(&EntryMenuItem::OpenNewTab));
+        assert!(
+            single_folder
+                .primary
+                .contains(&EntryMenuItem::OpenNewWindow)
+        );
+        assert!(single_folder.primary.contains(&EntryMenuItem::TogglePin));
+        assert!(single_folder.tools.contains(&EntryMenuItem::Terminal));
+        assert!(single_folder.tools.contains(&EntryMenuItem::VsCode));
+
+        let multi_folder = entry_menu_spec(&folder, &integrations, 3);
+        assert!(!multi_folder.primary.contains(&EntryMenuItem::Open));
+        assert!(!multi_folder.primary.contains(&EntryMenuItem::OpenNewTab));
+        assert!(
+            !multi_folder
+                .primary
+                .contains(&EntryMenuItem::OpenNewWindow)
+        );
+        assert!(!multi_folder.primary.contains(&EntryMenuItem::TogglePin));
+        assert!(multi_folder.primary.contains(&EntryMenuItem::CopyPath));
+        assert!(!multi_folder.tools.contains(&EntryMenuItem::Terminal));
+        assert!(!multi_folder.tools.contains(&EntryMenuItem::VsCode));
+        assert!(!multi_folder.tools.contains(&EntryMenuItem::Vlc));
+        assert!(multi_folder.tools.contains(&EntryMenuItem::SevenZip));
+        assert!(multi_folder.tools.contains(&EntryMenuItem::Defender));
+        assert_eq!(multi_folder.footer, vec![EntryMenuItem::Properties]);
+
+        let folder_options = FolderMenuOptions {
+            has_clipboard: false,
+            pinned: false,
+            integrations: &integrations,
+            lang: Lang::Es,
+            show_open: false,
+            show_pin: false,
+            show_refresh: true,
+        };
+        let background = folder_menu_spec(&folder_options);
+        assert!(background.tools.contains(&FolderMenuItem::VsCode));
     }
 }

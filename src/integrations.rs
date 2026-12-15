@@ -415,25 +415,138 @@ fn spawn_command(exe: &Path, configure: impl FnOnce(&mut Command)) -> Result<(),
         .map_err(|err| format!("No se pudo iniciar «{}»: {err}", exe.display()))
 }
 
-fn spawn_vscode(exe: &Path, target: &Path) -> Result<(), String> {
-    let is_script = exe.extension().is_some_and(|extension| {
+fn is_script_executable(exe: &Path) -> bool {
+    exe.extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
-    });
+    })
+}
 
-    let mut command = if is_script {
-        let mut command = Command::new("cmd.exe");
-        command.arg("/C").arg(exe);
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW);
-        command
-    } else {
-        Command::new(exe)
+/// Si el usuario configuró `code.cmd`, intenta usar el `Code.exe` hermano
+/// (normalmente `..\Code.exe`) para evitar el paso intermedio por `cmd.exe`.
+fn resolve_vscode_executable(exe: &Path) -> PathBuf {
+    if !is_script_executable(exe) {
+        return exe.to_path_buf();
+    }
+
+    let Some(parent) = exe.parent() else {
+        return exe.to_path_buf();
     };
-    command.arg(target);
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(root) = parent.parent() {
+        candidates.push(root.join("Code.exe"));
+    }
+    candidates.push(parent.join("Code.exe"));
+
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| exe.to_path_buf())
+}
+
+/// Limpia la ruta que se pasa a VS Code: quita el prefijo extendido de Windows
+/// (`\\?\` / `\\?\UNC\`) y separadores finales sobrantes, conservando raíces
+/// como `C:\`.
+fn clean_vscode_target_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let unc_prefix = r"\\?\UNC\";
+    let mut clean = if raw.len() >= unc_prefix.len()
+        && raw.as_bytes()[..unc_prefix.len()].eq_ignore_ascii_case(unc_prefix.as_bytes())
+    {
+        format!(r"\\{}", &raw[unc_prefix.len()..])
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+
+    while clean.len() > 1 && (clean.ends_with('\\') || clean.ends_with('/')) {
+        let without = &clean[..clean.len() - 1];
+        let drive_root = {
+            let bytes = without.as_bytes();
+            bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+        };
+        if drive_root || without == "\\" || without == "/" {
+            break;
+        }
+        clean.pop();
+    }
+
+    PathBuf::from(clean)
+}
+
+/// Aplica las reglas estándar de comillas de la línea de comandos de Windows,
+/// duplicando las barras invertidas que preceden a una comilla de cierre.
+fn quote_windows_argument(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    quoted.push('\\');
+                }
+                quoted.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    quoted.push('\\');
+                }
+                backslashes = 0;
+                quoted.push(other);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        quoted.push('\\');
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn vscode_script_command(script: &Path, target: &Path) -> Command {
+    let script_arg = quote_windows_argument(&script.to_string_lossy());
+    let target_arg = quote_windows_argument(&target.to_string_lossy());
+    let command_line = format!("{script_arg} {target_arg}");
+
+    let mut command = Command::new("cmd.exe");
+    command.args(["/D", "/V:OFF", "/S", "/C"]);
+    #[cfg(windows)]
+    {
+        // `cmd /C` exige envolver toda la orden en un par extra de comillas.
+        command.raw_arg(format!("\"{command_line}\""));
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        command.arg(command_line);
+    }
     command
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("No se pudo iniciar VS Code: {err}"))
+}
+
+fn spawn_vscode(exe: &Path, target: &Path) -> Result<(), String> {
+    let executable = resolve_vscode_executable(exe);
+    let clean_target = clean_vscode_target_path(target);
+
+    let mut command = if is_script_executable(&executable) {
+        vscode_script_command(&executable, &clean_target)
+    } else {
+        let mut command = Command::new(&executable);
+        command.arg(&clean_target);
+        command
+    };
+
+    command.spawn().map(|_| ()).map_err(|err| {
+        let message = format!(
+            "No se pudo iniciar VS Code «{}» para «{}»: {err}",
+            executable.display(),
+            clean_target.display()
+        );
+        eprintln!("yex: {message}");
+        message
+    })
 }
 
 fn spawn_terminal(shell: TerminalShell, dir: &Path) -> Result<(), String> {
@@ -606,6 +719,82 @@ mod tests {
             written.trim().eq_ignore_ascii_case(&root.to_string_lossy()),
             "argumento inesperado: {written:?}"
         );
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn cleans_vscode_folder_paths_for_launch() {
+        assert_eq!(
+            clean_vscode_target_path(Path::new(
+                r"\\?\C:\Users\Demo\Carpeta con espacios\"
+            )),
+            PathBuf::from(r"C:\Users\Demo\Carpeta con espacios")
+        );
+        assert_eq!(
+            clean_vscode_target_path(Path::new(r"\\?\UNC\NAS\Media\Proyectos\")),
+            PathBuf::from(r"\\NAS\Media\Proyectos")
+        );
+        assert_eq!(
+            clean_vscode_target_path(Path::new(r"\\?\unc\nas\share\Carpeta\\")),
+            PathBuf::from(r"\\nas\share\Carpeta")
+        );
+        assert_eq!(
+            clean_vscode_target_path(Path::new(r"C:\")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            clean_vscode_target_path(Path::new(r"\\?\C:\")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            clean_vscode_target_path(Path::new(r"C:\Program Files\Mi Proyecto\\")),
+            PathBuf::from(r"C:\Program Files\Mi Proyecto")
+        );
+
+        assert_eq!(
+            quote_windows_argument(r"C:\Program Files\Mi Proyecto"),
+            r#""C:\Program Files\Mi Proyecto""#
+        );
+        assert_eq!(quote_windows_argument(r"C:\"), r#""C:\\""#);
+    }
+
+    #[test]
+    fn prefers_code_exe_next_to_code_cmd_wrapper() {
+        let root = temp_dir("vscode-resolve");
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).expect("bin");
+        let script = bin.join("code.cmd");
+        let exe = root.join("Code.exe");
+        fs::write(&script, b"x").expect("script");
+
+        assert_eq!(resolve_vscode_executable(&script), script);
+        fs::write(&exe, b"x").expect("exe");
+        assert_eq!(resolve_vscode_executable(&script), exe);
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn launches_vscode_folder_with_clean_argument() {
+        let root = temp_dir("vscode-folder");
+        let script_dir = root.join("VS Code bin");
+        fs::create_dir_all(&script_dir).expect("script dir");
+        let script = script_dir.join("fake-code.cmd");
+        let output = root.join("argumento.txt");
+        fs::write(&script, format!("@echo %~1>\"{}\"\r\n", output.display())).expect("script");
+
+        let folder = root.join("Carpeta con espacios");
+        fs::create_dir_all(&folder).expect("folder");
+        let extended = PathBuf::from(format!(r"\\?\{}\", folder.display()));
+
+        spawn_vscode(&script, &extended).expect("lanzar script");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !output.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+
+        let written = fs::read_to_string(&output).unwrap_or_default();
+        assert_eq!(written.trim(), folder.to_string_lossy());
         fs::remove_dir_all(root).ok();
     }
 

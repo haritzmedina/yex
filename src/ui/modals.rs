@@ -34,6 +34,35 @@ use crate::ui::theme::{
 use crate::updater::{self, UpdateStatus};
 use crate::util::{format_full_datetime, format_size, same_path};
 
+const PALETTE_ROW_HEIGHT: f32 = 42.0;
+const PALETTE_ROW_GAP: f32 = 2.0;
+const PALETTE_MAX_VISIBLE_ROWS: usize = 8;
+const PALETTE_FRAME_MARGIN: f32 = 10.0;
+const PALETTE_FRAME_STROKE: f32 = 1.0;
+const PALETTE_SEARCH_BOX_HEIGHT: f32 = 36.0;
+const PALETTE_SEARCH_GAP: f32 = 6.0;
+const PALETTE_EMPTY_LIST_HEIGHT: f32 = 64.0;
+
+/// Altura determinista de la lista de resultados para `visible_count` filas
+/// visibles (entre 1 y 8 filas, sin depender de memoria previa de egui).
+pub(crate) fn palette_list_height(visible_count: usize) -> f32 {
+    let rows = visible_count.clamp(1, PALETTE_MAX_VISIBLE_ROWS) as f32;
+    rows * PALETTE_ROW_HEIGHT + (rows - 1.0) * PALETTE_ROW_GAP
+}
+
+/// Altura total de la tarjeta de la paleta calculada en cada frame.
+pub(crate) fn palette_total_height(visible_count: usize, empty: bool) -> f32 {
+    let list_height = if empty {
+        PALETTE_EMPTY_LIST_HEIGHT
+    } else {
+        palette_list_height(visible_count)
+    };
+    2.0 * (PALETTE_FRAME_MARGIN + PALETTE_FRAME_STROKE)
+        + PALETTE_SEARCH_BOX_HEIGHT
+        + PALETTE_SEARCH_GAP
+        + list_height
+}
+
 pub(crate) struct PropertiesState {
     pub(crate) request_id: u64,
     pub(crate) paths: Vec<PathBuf>,
@@ -3180,19 +3209,29 @@ impl YexApp {
         let palette_width = 540.0_f32.min((screen.width() - 32.0).max(320.0));
         let top_y = screen.top() + (screen.height() * 0.12).clamp(48.0, 110.0);
         let left_x = screen.center().x - palette_width * 0.5;
+        let empty_initial = state.filtered.is_empty();
+        let palette_size = egui::vec2(
+            palette_width,
+            palette_total_height(state.filtered.len(), empty_initial),
+        );
+        let inner_width =
+            palette_width - 2.0 * (PALETTE_FRAME_MARGIN + PALETTE_FRAME_STROKE);
 
         egui::Area::new(egui::Id::unique("yex_palette_card"))
             .order(egui::Order::Tooltip)
             .fixed_pos(egui::pos2(left_x, top_y))
             .show(&self.ctx, |ui| {
+                ui.set_min_size(palette_size);
+                ui.set_max_size(palette_size);
                 egui::Frame::NONE
                     .fill(raised)
-                    .stroke(Stroke::new(1.0, border))
+                    .stroke(Stroke::new(PALETTE_FRAME_STROKE, border))
                     .corner_radius(egui::CornerRadius::same(10))
                     .shadow(window_shadow)
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        ui.set_width(palette_width - 20.0);
+                        ui.set_width(inner_width);
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
                         // Caja de búsqueda superior
                         let input_frame = egui::Frame::NONE
@@ -3204,6 +3243,9 @@ impl YexApp {
                         let edit_resp = input_frame
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    ui.set_min_height(
+                                        PALETTE_SEARCH_BOX_HEIGHT - 2.0 * (7.0 + 1.0),
+                                    );
                                     ui.add(
                                         egui::TextEdit::singleline(&mut state.query)
                                             .id_salt("yex_palette_query")
@@ -3226,15 +3268,21 @@ impl YexApp {
                             state.selected = 0;
                         }
 
-                        ui.add_space(6.0);
+                        let empty = state.filtered.is_empty();
+                        let list_height = if empty {
+                            PALETTE_EMPTY_LIST_HEIGHT
+                        } else {
+                            palette_list_height(state.filtered.len())
+                        };
+                        let total_height = palette_total_height(state.filtered.len(), empty);
+                        let content_height = total_height
+                            - 2.0 * (PALETTE_FRAME_MARGIN + PALETTE_FRAME_STROKE);
+                        ui.set_min_size(egui::vec2(inner_width, content_height));
+                        ui.set_max_size(egui::vec2(inner_width, content_height));
 
-                        let row_height = 42.0;
-                        let row_gap = 2.0;
-                        let list_max_height =
-                            ((screen.height() - 190.0).min(8.0 * (row_height + row_gap)))
-                                .max(5.0 * (row_height + row_gap));
+                        ui.add_space(PALETTE_SEARCH_GAP);
 
-                        if state.filtered.is_empty() {
+                        if empty {
                             ui.add_space(16.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(RichText::new(s.palette_empty).weak().size(13.0));
@@ -3243,15 +3291,16 @@ impl YexApp {
                         } else {
                             egui::ScrollArea::vertical()
                                 .id_salt("yex_palette_results")
-                                .max_height(list_max_height)
+                                .min_scrolled_height(list_height)
+                                .max_height(list_height)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = row_gap;
+                                    ui.spacing_mut().item_spacing.y = PALETTE_ROW_GAP;
                                     for (pos, &entry_idx) in state.filtered.iter().enumerate() {
                                         let entry = &state.entries[entry_idx];
                                         let is_selected = pos == state.selected;
                                         let (row_rect, response) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), row_height),
+                                            Vec2::new(ui.available_width(), PALETTE_ROW_HEIGHT),
                                             Sense::click(),
                                         );
 
@@ -3508,5 +3557,35 @@ fn paint_palette_icon(
             painter.circle_stroke(c, 4.0, stroke);
             painter.circle_filled(c, 1.5, color);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_height_recovers_base_after_short_search() {
+        let base_height = palette_total_height(10, false);
+        assert_eq!(
+            palette_list_height(10),
+            palette_list_height(PALETTE_MAX_VISIBLE_ROWS)
+        );
+        assert_eq!(
+            palette_list_height(PALETTE_MAX_VISIBLE_ROWS),
+            PALETTE_MAX_VISIBLE_ROWS as f32 * PALETTE_ROW_HEIGHT
+                + (PALETTE_MAX_VISIBLE_ROWS as f32 - 1.0) * PALETTE_ROW_GAP
+        );
+
+        let two_results_height = palette_total_height(2, false);
+        assert!(two_results_height < base_height);
+        assert_eq!(
+            palette_list_height(2),
+            2.0 * PALETTE_ROW_HEIGHT + PALETTE_ROW_GAP
+        );
+
+        assert_eq!(palette_total_height(10, false), base_height);
+        assert_eq!(palette_total_height(12, false), base_height);
+        assert_eq!(palette_list_height(1), PALETTE_ROW_HEIGHT);
     }
 }
