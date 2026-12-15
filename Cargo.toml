@@ -69,6 +69,7 @@ semver = "1"
 zeroize = "1"
 self-replace = "1.5"
 sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 winresource = "0.1"

@@ -43,6 +43,7 @@ pub(crate) enum ToolbarAction {
     Up,
     Reload,
     Navigate(PathBuf),
+    NavigateArchive(PathBuf, String),
     OpenSettings,
     ToggleSearch,
     TogglePreview,
@@ -177,6 +178,16 @@ impl YexApp {
                                         }
                                     }
                                     TabLocation::RecycleBin => s.trash_title.to_owned(),
+                                    TabLocation::Archive {
+                                        archive_path,
+                                        inner_path,
+                                    } => {
+                                        if inner_path.is_empty() {
+                                            archive_path.display().to_string()
+                                        } else {
+                                            format!("{}\\{}", archive_path.display(), inner_path.replace('/', "\\"))
+                                        }
+                                    }
                                 };
 
                                 let (tab_rect, response, close_response) = tab_chip(
@@ -335,12 +346,22 @@ impl YexApp {
                                 let tab = &mut self.tabs[self.active_tab];
 
                                 let is_recycle_bin = tab.is_recycle_bin();
+                                let is_archive = tab.is_archive();
                                 let can_back = tab.can_go_back();
                                 let can_forward = tab.can_go_forward();
-                                let can_up = tab
-                                    .current_dir()
-                                    .and_then(network::parent_path)
-                                    .is_some();
+                                let can_up = match &tab.location {
+                                    TabLocation::Path(path) => {
+                                        network::parent_path(path).is_some()
+                                    }
+                                    TabLocation::RecycleBin => false,
+                                    TabLocation::Archive {
+                                        archive_path,
+                                        inner_path,
+                                    } => {
+                                        !inner_path.is_empty()
+                                            || network::parent_path(archive_path).is_some()
+                                    }
+                                };
 
                                 if icon_button(
                                     ui,
@@ -509,6 +530,78 @@ impl YexApp {
                                             }
                                             response.on_hover_text(s.trash_subtitle);
                                         }
+                                        TabLocation::Archive {
+                                            archive_path,
+                                            inner_path,
+                                        } => {
+                                            let real_segments = breadcrumb_segments(archive_path);
+                                            let last_real_idx = real_segments.len().saturating_sub(1);
+                                            for (index, (label, path)) in
+                                                real_segments.iter().enumerate()
+                                            {
+                                                if index > 0 {
+                                                    let (separator_rect, _) = child
+                                                        .allocate_exact_size(
+                                                            Vec2::new(10.0, 22.0),
+                                                            Sense::hover(),
+                                                        );
+                                                    paint_breadcrumb_separator(
+                                                        child.painter(),
+                                                        separator_rect.shrink(1.0),
+                                                        child.visuals().weak_text_color(),
+                                                    );
+                                                }
+                                                let response = breadcrumb_pill(&mut child, label);
+                                                if response.clicked() {
+                                                    segment_clicked = true;
+                                                    if index == last_real_idx {
+                                                        toolbar_action =
+                                                            Some(ToolbarAction::NavigateArchive(
+                                                                archive_path.clone(),
+                                                                String::new(),
+                                                            ));
+                                                    } else {
+                                                        toolbar_action =
+                                                            Some(ToolbarAction::Navigate(
+                                                                path.clone(),
+                                                            ));
+                                                    }
+                                                }
+                                                response.on_hover_text(path.display().to_string());
+                                            }
+
+                                            let mut accumulated = String::new();
+                                            for segment in inner_path
+                                                .split('/')
+                                                .filter(|seg| !seg.is_empty())
+                                            {
+                                                if !accumulated.is_empty() {
+                                                    accumulated.push('/');
+                                                }
+                                                accumulated.push_str(segment);
+                                                let (separator_rect, _) = child
+                                                    .allocate_exact_size(
+                                                        Vec2::new(10.0, 22.0),
+                                                        Sense::hover(),
+                                                    );
+                                                paint_breadcrumb_separator(
+                                                    child.painter(),
+                                                    separator_rect.shrink(1.0),
+                                                    child.visuals().weak_text_color(),
+                                                );
+                                                let response = breadcrumb_pill(&mut child, segment);
+                                                let target_inner = accumulated.clone();
+                                                if response.clicked() {
+                                                    segment_clicked = true;
+                                                    toolbar_action =
+                                                        Some(ToolbarAction::NavigateArchive(
+                                                            archive_path.clone(),
+                                                            target_inner.clone(),
+                                                        ));
+                                                }
+                                                response.on_hover_text(target_inner);
+                                            }
+                                        }
                                     }
 
                                     if background_response.clicked() && !segment_clicked {
@@ -536,10 +629,10 @@ impl YexApp {
                                         ToolbarIcon::ViewMode,
                                         &view_tooltip,
                                         s.toolbar_view_mode,
-                                        !is_recycle_bin,
+                                        !is_recycle_bin && !is_archive,
                                         false,
                                     );
-                                    if !is_recycle_bin {
+                                    if !is_recycle_bin && !is_archive {
                                         egui::Popup::menu(&view_response).show(|ui| {
                                             for mode in ViewMode::ALL {
                                                 if ui
@@ -574,8 +667,8 @@ impl YexApp {
                                         ToolbarIcon::Recursive,
                                         s.toolbar_recursive_tooltip,
                                         s.toolbar_recursive,
-                                        !is_recycle_bin,
-                                        search_active && !is_recycle_bin,
+                                        !is_recycle_bin && !is_archive,
+                                        search_active && !is_recycle_bin && !is_archive,
                                     )
                                     .clicked()
                                     {

@@ -73,7 +73,7 @@ pub fn spawn_set_file_list(
     });
 }
 
-fn set_file_list(paths: &[PathBuf], move_effect: bool) -> Result<(), String> {
+pub(crate) fn set_file_list(paths: &[PathBuf], move_effect: bool) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }

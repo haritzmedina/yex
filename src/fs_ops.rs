@@ -238,6 +238,10 @@ pub enum FsMessage {
     UndoFinished {
         outcome: crate::undo::UndoOutcome,
     },
+    BatchRenamed {
+        result: Result<Vec<(PathBuf, PathBuf)>, String>,
+        refresh_dirs: Vec<PathBuf>,
+    },
     Notice {
         text: String,
         is_error: bool,

@@ -22,6 +22,9 @@ pub enum UndoAction {
         from: PathBuf,
         to: PathBuf,
     },
+    BatchRename {
+        pairs: Vec<(PathBuf, PathBuf)>,
+    },
     Move {
         pairs: Vec<(PathBuf, PathBuf)>,
     },
@@ -56,13 +59,41 @@ pub fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
+pub(crate) fn execute_for_test(action: UndoAction) -> UndoOutcome {
+    execute(action)
+}
+
 fn execute(action: UndoAction) -> UndoOutcome {
     match action {
         UndoAction::Trash { paths, deleted_at } => restore_trash(paths, deleted_at),
         UndoAction::Rename { from, to } => undo_rename(from, to),
+        UndoAction::BatchRename { pairs } => undo_batch_rename(pairs),
         UndoAction::Move { pairs } => undo_move(pairs),
         UndoAction::Copy { created } => trash_created(created, "copias"),
         UndoAction::Create { created } => trash_created(created, "creaciones"),
+    }
+}
+
+fn undo_batch_rename(pairs: Vec<(PathBuf, PathBuf)>) -> UndoOutcome {
+    let mut refresh_dirs = Vec::new();
+    let mut reversed = Vec::with_capacity(pairs.len());
+    for (from, to) in pairs.into_iter().rev() {
+        for p in [&from, &to] {
+            if let Some(parent) = p.parent() {
+                push_refresh(&mut refresh_dirs, parent.to_path_buf());
+            }
+        }
+        reversed.push((to, from));
+    }
+
+    match crate::bulk_rename::execute_batch_rename(&reversed) {
+        Ok(done) => UndoOutcome {
+            summary: count_summary("renombrados de vuelta", done.len()),
+            error: None,
+            refresh_dirs,
+        },
+        Err(err) => failure(err, refresh_dirs),
     }
 }
 

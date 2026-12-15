@@ -11,6 +11,7 @@ use eframe::egui::{self, Modifiers};
 use globset::GlobMatcher;
 use trash::TrashItem;
 
+use crate::archive::{self, ArchiveEntry, ArchiveIndex};
 use crate::config::{ColumnSettings, ViewMode};
 use crate::fs_ops::EntryInfo;
 use crate::i18n::Lang;
@@ -25,6 +26,10 @@ const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(800);
 pub(crate) enum TabLocation {
     Path(PathBuf),
     RecycleBin,
+    Archive {
+        archive_path: PathBuf,
+        inner_path: String,
+    },
 }
 
 impl TabLocation {
@@ -32,10 +37,14 @@ impl TabLocation {
         matches!(self, Self::RecycleBin)
     }
 
+    pub(crate) fn is_archive(&self) -> bool {
+        matches!(self, Self::Archive { .. })
+    }
+
     pub(crate) fn as_path(&self) -> Option<&Path> {
         match self {
             Self::Path(path) => Some(path.as_path()),
-            Self::RecycleBin => None,
+            Self::RecycleBin | Self::Archive { .. } => None,
         }
     }
 
@@ -43,6 +52,20 @@ impl TabLocation {
         match self {
             Self::Path(path) => path.display().to_string(),
             Self::RecycleBin => String::new(),
+            Self::Archive {
+                archive_path,
+                inner_path,
+            } => {
+                if inner_path.is_empty() {
+                    archive_path.display().to_string()
+                } else {
+                    format!(
+                        "{}\\{}",
+                        archive_path.display(),
+                        inner_path.replace('/', "\\")
+                    )
+                }
+            }
         }
     }
 
@@ -50,9 +73,28 @@ impl TabLocation {
         match (self, other) {
             (Self::RecycleBin, Self::RecycleBin) => true,
             (Self::Path(left), Self::Path(right)) => same_path(left, right),
+            (
+                Self::Archive {
+                    archive_path: left_arch,
+                    inner_path: left_inner,
+                },
+                Self::Archive {
+                    archive_path: right_arch,
+                    inner_path: right_inner,
+                },
+            ) => same_path(left_arch, right_arch) && left_inner == right_inner,
             _ => false,
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum ArchiveAction {
+    EnterDir(String),
+    OpenFile(String),
+    CopyEntries(Vec<String>),
+    ExtractSelected(Vec<String>),
+    ExtractAll,
 }
 
 #[derive(Debug)]
@@ -73,6 +115,7 @@ pub(crate) enum TabAction {
     Retry,
     Context(ContextAction),
     Trash(TrashAction),
+    Archive(ArchiveAction),
     SetColumns(ColumnSettings),
     Drop {
         source_tab_id: u64,
@@ -130,6 +173,7 @@ pub(crate) struct TabUiOptions<'a> {
     pub(crate) integrations: &'a AvailableIntegrations,
     pub(crate) lang: Lang,
     pub(crate) trash_busy: bool,
+    pub(crate) archive_busy: bool,
 }
 
 #[derive(Default)]
@@ -172,12 +216,22 @@ pub(crate) enum TrashSortColumn {
     Size,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveSortColumn {
+    Name,
+    Size,
+    CompressedSize,
+    Modified,
+}
+
 pub(crate) struct Tab {
     pub(crate) id: u64,
     pub(crate) location: TabLocation,
     pub(crate) path_input: String,
     pub(crate) entries: Vec<EntryInfo>,
     pub(crate) trash_entries: Vec<TrashEntry>,
+    pub(crate) archive_index: Option<Arc<ArchiveIndex>>,
+    pub(crate) archive_entries: Vec<ArchiveEntry>,
     pub(crate) order: Vec<usize>,
     pub(crate) visible: Vec<usize>,
     pub(crate) filter: String,
@@ -187,6 +241,8 @@ pub(crate) struct Tab {
     pub(crate) sort_ascending: bool,
     pub(crate) trash_sort_column: TrashSortColumn,
     pub(crate) trash_sort_ascending: bool,
+    pub(crate) archive_sort_column: ArchiveSortColumn,
+    pub(crate) archive_sort_ascending: bool,
     pub(crate) folders_first: bool,
     pub(crate) selected: HashSet<PathBuf>,
     pub(crate) anchor: Option<PathBuf>,
@@ -223,6 +279,8 @@ impl Tab {
             location,
             entries: Vec::new(),
             trash_entries: Vec::new(),
+            archive_index: None,
+            archive_entries: Vec::new(),
             order: Vec::new(),
             visible: Vec::new(),
             filter: String::new(),
@@ -232,6 +290,8 @@ impl Tab {
             sort_ascending: true,
             trash_sort_column: TrashSortColumn::Deleted,
             trash_sort_ascending: false,
+            archive_sort_column: ArchiveSortColumn::Name,
+            archive_sort_ascending: true,
             folders_first: true,
             selected: HashSet::new(),
             anchor: None,
@@ -258,6 +318,43 @@ impl Tab {
         self.location.is_recycle_bin()
     }
 
+    pub(crate) fn is_archive(&self) -> bool {
+        self.location.is_archive()
+    }
+
+    pub(crate) fn archive_location(&self) -> Option<(&Path, &str)> {
+        match &self.location {
+            TabLocation::Archive {
+                archive_path,
+                inner_path,
+            } => Some((archive_path.as_path(), inner_path.as_str())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn clear_archive_memory(&mut self) {
+        self.archive_index = None;
+        self.archive_entries.clear();
+        self.archive_entries.shrink_to_fit();
+    }
+
+    pub(crate) fn set_archive_index(&mut self, index: Arc<ArchiveIndex>, inner_path: &str) {
+        self.archive_entries = archive::list_directory(&index, inner_path);
+        self.archive_index = Some(index);
+        self.rebuild_order();
+        self.rebuild_visible();
+        self.prune_selection_to_visible();
+    }
+
+    pub(crate) fn refresh_archive_directory(&mut self, inner_path: &str) {
+        if let Some(index) = &self.archive_index {
+            self.archive_entries = archive::list_directory(index, inner_path);
+            self.rebuild_order();
+            self.rebuild_visible();
+            self.prune_selection_to_visible();
+        }
+    }
+
     pub(crate) fn current_dir(&self) -> Option<&Path> {
         self.location.as_path()
     }
@@ -270,6 +367,23 @@ impl Tab {
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| path.display().to_string()),
             TabLocation::RecycleBin => lang.strings().trash_title.to_owned(),
+            TabLocation::Archive {
+                archive_path,
+                inner_path,
+            } => {
+                if inner_path.is_empty() {
+                    archive_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| archive_path.display().to_string())
+                } else {
+                    inner_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(inner_path)
+                        .to_owned()
+                }
+            }
         };
 
         const MAX_CHARS: usize = 28;
@@ -399,6 +513,10 @@ impl Tab {
     pub(crate) fn item_key_at(&self, index: usize) -> Option<&PathBuf> {
         if self.is_recycle_bin() {
             self.trash_entries.get(index).map(|entry| &entry.id_key)
+        } else if self.is_archive() {
+            self.archive_entries
+                .get(index)
+                .map(|entry| &entry.virtual_path)
         } else {
             self.active_entries().get(index).map(|entry| &entry.path)
         }
@@ -407,6 +525,10 @@ impl Tab {
     fn item_name_lower_at(&self, index: usize) -> Option<&str> {
         if self.is_recycle_bin() {
             self.trash_entries
+                .get(index)
+                .map(|entry| entry.name_lower.as_str())
+        } else if self.is_archive() {
+            self.archive_entries
                 .get(index)
                 .map(|entry| entry.name_lower.as_str())
         } else {
@@ -428,6 +550,27 @@ impl Tab {
             order.extend(0..entries.len());
             order.sort_by(|&left, &right| {
                 compare_trash_entries(
+                    &entries[left],
+                    &entries[right],
+                    column,
+                    ascending,
+                    folders_first,
+                )
+            });
+            return;
+        }
+
+        if self.is_archive() {
+            let column = self.archive_sort_column;
+            let ascending = self.archive_sort_ascending;
+            let folders_first = self.folders_first;
+            let entries = &self.archive_entries;
+            let order = &mut self.order;
+
+            order.clear();
+            order.extend(0..entries.len());
+            order.sort_by(|&left, &right| {
+                compare_archive_entries(
                     &entries[left],
                     &entries[right],
                     column,
@@ -485,6 +628,26 @@ impl Tab {
             return;
         }
 
+        if self.is_archive() {
+            self.visible.reserve(self.order.len());
+            if self.filter_lower.is_empty() && self.filter_glob.is_none() {
+                self.visible.extend(self.order.iter().copied());
+            } else {
+                for &index in &self.order {
+                    let entry = &self.archive_entries[index];
+                    let matches = if let Some(glob) = &self.filter_glob {
+                        glob.is_match(&entry.name)
+                    } else {
+                        entry.name_lower.contains(&self.filter_lower)
+                    };
+                    if matches {
+                        self.visible.push(index);
+                    }
+                }
+            }
+            return;
+        }
+
         if self.search.active {
             self.visible.extend(self.order.iter().copied());
             return;
@@ -510,7 +673,7 @@ impl Tab {
     }
 
     pub(crate) fn apply_filter(&mut self) {
-        if !self.is_recycle_bin() && self.search.active {
+        if !self.is_recycle_bin() && !self.is_archive() && self.search.active {
             return;
         }
 
@@ -560,6 +723,18 @@ impl Tab {
         } else {
             self.trash_sort_column = column;
             self.trash_sort_ascending = !matches!(column, TrashSortColumn::Deleted);
+        }
+
+        self.rebuild_order();
+        self.rebuild_visible();
+    }
+
+    pub(crate) fn set_archive_sort(&mut self, column: ArchiveSortColumn) {
+        if self.archive_sort_column == column {
+            self.archive_sort_ascending = !self.archive_sort_ascending;
+        } else {
+            self.archive_sort_column = column;
+            self.archive_sort_ascending = true;
         }
 
         self.rebuild_order();
@@ -616,6 +791,20 @@ impl Tab {
             return None;
         }
         let entry_index = *self.visible.get(visible_position)?;
+        if self.is_archive() {
+            let entry = self.archive_entries.get(entry_index)?;
+            let inner = entry.inner_path.clone();
+            let vpath = entry.virtual_path.clone();
+            let is_dir = entry.is_dir;
+            self.selected.clear();
+            self.selected.insert(vpath.clone());
+            self.anchor = Some(vpath);
+            return Some(TabAction::Archive(if is_dir {
+                ArchiveAction::EnterDir(inner)
+            } else {
+                ArchiveAction::OpenFile(inner)
+            }));
+        }
         let entries = if self.search.active {
             &self.search.results
         } else {
@@ -705,7 +894,7 @@ impl Tab {
     }
 
     pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
-        if self.is_recycle_bin() {
+        if self.is_recycle_bin() || self.is_archive() {
             return Vec::new();
         }
         let entries = self.active_entries();
@@ -716,6 +905,34 @@ impl Tab {
                 self.selected.contains(path).then(|| path.clone())
             })
             .collect()
+    }
+
+    pub(crate) fn selected_archive_inner_paths(&self) -> Vec<String> {
+        if !self.is_archive() {
+            return Vec::new();
+        }
+        self.order
+            .iter()
+            .filter_map(|&index| {
+                let entry = self.archive_entries.get(index)?;
+                self.selected
+                    .contains(&entry.virtual_path)
+                    .then(|| entry.inner_path.clone())
+            })
+            .collect()
+    }
+
+    pub(crate) fn single_selected_archive_entry(&self) -> Option<&ArchiveEntry> {
+        if !self.is_archive() || self.selected.len() != 1 {
+            return None;
+        }
+        let anchor = self
+            .anchor
+            .as_ref()
+            .filter(|anchor| self.selected.contains(*anchor))?;
+        self.archive_entries
+            .iter()
+            .find(|entry| &entry.virtual_path == anchor)
     }
 
     pub(crate) fn selected_trash_items(&self) -> Vec<TrashItem> {
@@ -734,7 +951,7 @@ impl Tab {
     }
 
     pub(crate) fn selected_entry(&self) -> Option<&EntryInfo> {
-        if self.is_recycle_bin() {
+        if self.is_recycle_bin() || self.is_archive() {
             return None;
         }
         let anchor = self
@@ -747,7 +964,7 @@ impl Tab {
     }
 
     pub(crate) fn single_selection_path(&self) -> Option<PathBuf> {
-        if self.is_recycle_bin() || self.selected.len() != 1 {
+        if self.is_recycle_bin() || self.is_archive() || self.selected.len() != 1 {
             return None;
         }
         self.anchor
@@ -820,6 +1037,46 @@ impl Tab {
         self.anchor = Some(chosen.1.clone());
         self.scroll_to_selected = true;
         true
+    }
+}
+
+fn compare_archive_entries(
+    left: &ArchiveEntry,
+    right: &ArchiveEntry,
+    column: ArchiveSortColumn,
+    ascending: bool,
+    folders_first: bool,
+) -> Ordering {
+    let by_date = matches!(column, ArchiveSortColumn::Modified);
+    let folders = if by_date || !folders_first {
+        Ordering::Equal
+    } else {
+        right.is_dir.cmp(&left.is_dir)
+    };
+    if folders != Ordering::Equal {
+        return folders;
+    }
+
+    let ordering = match column {
+        ArchiveSortColumn::Name => left.name_lower.cmp(&right.name_lower),
+        ArchiveSortColumn::Size => left
+            .size
+            .cmp(&right.size)
+            .then_with(|| left.name_lower.cmp(&right.name_lower)),
+        ArchiveSortColumn::CompressedSize => left
+            .compressed_size
+            .cmp(&right.compressed_size)
+            .then_with(|| left.name_lower.cmp(&right.name_lower)),
+        ArchiveSortColumn::Modified => left
+            .modified
+            .cmp(&right.modified)
+            .then_with(|| left.name_lower.cmp(&right.name_lower)),
+    };
+
+    if ascending {
+        ordering
+    } else {
+        ordering.reverse()
     }
 }
 

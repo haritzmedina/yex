@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod archive;
+mod bulk_rename;
 mod cli;
 mod config;
 mod file_icons;
@@ -9,6 +11,7 @@ mod i18n;
 mod integrations;
 mod native_clipboard;
 mod network;
+mod palette;
 mod preview;
 mod search;
 mod shell;

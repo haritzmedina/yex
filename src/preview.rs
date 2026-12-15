@@ -119,6 +119,16 @@ fn load_preview(path: &Path) -> Result<PreviewData, String> {
 fn load_image(path: &Path) -> Result<PreviewContent, String> {
     let image =
         image::open(path).map_err(|err| format!("No se pudo decodificar la imagen: {err}"))?;
+    Ok(finalize_preview_image(image))
+}
+
+pub(crate) fn decode_image_bytes(bytes: &[u8]) -> Result<PreviewContent, String> {
+    let image = image::load_from_memory(bytes)
+        .map_err(|err| format!("No se pudo decodificar la imagen: {err}"))?;
+    Ok(finalize_preview_image(image))
+}
+
+fn finalize_preview_image(image: image::DynamicImage) -> PreviewContent {
     let image = if image.width() > IMAGE_MAX_DIMENSION || image.height() > IMAGE_MAX_DIMENSION {
         image.thumbnail(IMAGE_MAX_DIMENSION, IMAGE_MAX_DIMENSION)
     } else {
@@ -127,11 +137,11 @@ fn load_image(path: &Path) -> Result<PreviewContent, String> {
     let rgba = image.to_rgba8();
     let (width, height) = rgba.dimensions();
 
-    Ok(PreviewContent::Image(PreviewImage {
+    PreviewContent::Image(PreviewImage {
         width,
         height,
         rgba: rgba.into_raw(),
-    }))
+    })
 }
 
 fn read_prefix(path: &Path, limit: usize) -> Result<(Vec<u8>, bool), String> {
@@ -151,11 +161,11 @@ fn read_prefix(path: &Path, limit: usize) -> Result<(Vec<u8>, bool), String> {
     Ok((bytes, truncated))
 }
 
-fn is_image_extension(extension: &str) -> bool {
+pub(crate) fn is_image_extension(extension: &str) -> bool {
     matches!(extension, "png" | "jpg" | "jpeg" | "webp")
 }
 
-fn is_text_extension(extension: &str) -> bool {
+pub(crate) fn is_text_extension(extension: &str) -> bool {
     matches!(
         extension,
         "txt"
@@ -221,7 +231,7 @@ fn is_text_extension(extension: &str) -> bool {
     )
 }
 
-fn is_binary_extension(extension: &str) -> bool {
+pub(crate) fn is_binary_extension(extension: &str) -> bool {
     matches!(
         extension,
         "exe"

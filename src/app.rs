@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Color32, Key, Layout, Margin, Modifiers, RichText, Stroke, Vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use crate::archive::{self, ArchiveMessage};
+use crate::bulk_rename::BulkRenameSource;
 use crate::config::{Config, IntegrationEntry};
 use crate::fs_ops::{
     self, ConflictChoice, ConflictResponse, DriveInfo, FsMessage, OperationOutcome, TransferMode,
@@ -21,17 +23,20 @@ use crate::integrations::{
 };
 use crate::native_clipboard;
 use crate::network;
+use crate::palette::{PaletteAction, PaletteCategory, PaletteEntry};
 use crate::preview::{self, PreviewContent, PreviewData, PreviewMessage};
 use crate::search::{self, SearchMessage, SearchTask};
 use crate::shell;
 use crate::state::clipboard::{ClipboardShortcut, FileClipboard, clipboard_shortcut_from_events};
-use crate::state::tab::{ContextAction, SearchState, Tab, TabAction, TabLocation, TrashAction};
+use crate::state::tab::{
+    ArchiveAction, ContextAction, SearchState, Tab, TabAction, TabLocation, TrashAction,
+};
 use crate::taskbar::TransferTelemetry;
 use crate::thumbnails::ThumbnailCache;
 use crate::trash_bin::{self, TrashBinMessage, TrashSize};
 use crate::ui::modals::{
-    CloseConfirmationState, ConflictState, DefenderResultState, Dialog, PropertiesState,
-    SettingsSection, SmbLoginState,
+    BulkRenameState, CloseConfirmationState, ConflictState, DefenderResultState, Dialog,
+    ExtractArchiveState, PaletteState, PropertiesState, SettingsSection, SmbLoginState,
 };
 use crate::ui::sidebar::{QuickLink, default_quick_links, favorites_from_config};
 use crate::ui::theme::{
@@ -122,6 +127,13 @@ pub struct YexApp {
     pub(crate) trash_busy: bool,
     pub(crate) trash_bin_tx: Sender<TrashBinMessage>,
     pub(crate) trash_bin_rx: Receiver<TrashBinMessage>,
+    pub(crate) archive_busy: bool,
+    pub(crate) archive_tx: Sender<ArchiveMessage>,
+    pub(crate) archive_rx: Receiver<ArchiveMessage>,
+    pub(crate) bulk_rename: Option<BulkRenameState>,
+    pub(crate) extract_archive: Option<ExtractArchiveState>,
+    pub(crate) palette: Option<PaletteState>,
+    pub(crate) recent_dirs: VecDeque<PathBuf>,
     pub(crate) transfer_registry: Arc<Mutex<Vec<Arc<TransferTelemetry>>>>,
     pub(crate) taskbar_monitor_running: Arc<AtomicBool>,
     pub(crate) transfers_in_flight: Arc<AtomicUsize>,
@@ -157,6 +169,7 @@ impl YexApp {
         let (integration_tx, integration_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let (trash_bin_tx, trash_bin_rx) = mpsc::channel();
+        let (archive_tx, archive_rx) = mpsc::channel();
         let favorites = favorites_from_config(&config);
         let hwnd = cc
             .window_handle()
@@ -243,6 +256,13 @@ impl YexApp {
             trash_busy: false,
             trash_bin_tx,
             trash_bin_rx,
+            archive_busy: false,
+            archive_tx,
+            archive_rx,
+            bulk_rename: None,
+            extract_archive: None,
+            palette: None,
+            recent_dirs: VecDeque::new(),
             transfer_registry: Arc::new(Mutex::new(Vec::new())),
             taskbar_monitor_running: Arc::new(AtomicBool::new(false)),
             transfers_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -319,6 +339,7 @@ impl YexApp {
 
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.cancel_search();
+            tab.clear_archive_memory();
         }
         self.tabs.remove(index);
 
@@ -492,10 +513,21 @@ impl YexApp {
         self.next_request_id = self.next_request_id.wrapping_add(1);
 
         let tab_id = self.tabs[tab_index].id;
+        let mut reused_archive = false;
 
         {
             let tab = &mut self.tabs[tab_index];
             tab.record_navigation(&location, push_history);
+
+            let same_archive_file = match (&location, &tab.archive_index) {
+                (TabLocation::Archive { archive_path, .. }, Some(index)) => {
+                    same_path(&index.archive_path, archive_path)
+                }
+                _ => false,
+            };
+            if !same_archive_file {
+                tab.clear_archive_memory();
+            }
 
             tab.location = location.clone();
             tab.path_input = location.display_input();
@@ -519,16 +551,30 @@ impl YexApp {
             tab.loading = true;
             tab.error = None;
             tab.scroll_to_selected = false;
-            tab.scroll_to_top = false;
+            tab.scroll_to_top = true;
             tab.marquee = None;
             tab.cancel_search();
             tab.search = SearchState::default();
-            tab.pending_request = Some(request_id);
+
+            if let TabLocation::Archive { inner_path, .. } = &location
+                && same_archive_file
+            {
+                tab.loading = false;
+                tab.pending_request = None;
+                tab.refresh_archive_directory(inner_path);
+                reused_archive = true;
+            } else {
+                tab.pending_request = Some(request_id);
+            }
         }
 
         self.notice = None;
+        if reused_archive {
+            return;
+        }
         match location {
             TabLocation::Path(path) => {
+                self.record_recent_dir(&path);
                 fs_ops::spawn_load_dir(
                     self.ctx.clone(),
                     self.fs_tx.clone(),
@@ -544,6 +590,15 @@ impl YexApp {
                     self.trash_bin_tx.clone(),
                     tab_id,
                     request_id,
+                );
+            }
+            TabLocation::Archive { archive_path, .. } => {
+                archive::spawn_load_index(
+                    self.ctx.clone(),
+                    self.archive_tx.clone(),
+                    tab_id,
+                    request_id,
+                    archive_path,
                 );
             }
         }
@@ -589,10 +644,116 @@ impl YexApp {
     }
 
     pub(crate) fn go_up(&mut self) {
-        let Some(parent) = self.active().current_dir().and_then(network::parent_path) else {
-            return;
-        };
-        self.navigate_active(parent);
+        let active_tab = self.active_tab;
+        match self.tabs[active_tab].location.clone() {
+            TabLocation::Path(path) => {
+                if let Some(parent) = network::parent_path(&path) {
+                    self.navigate_active(parent);
+                }
+            }
+            TabLocation::RecycleBin => {}
+            TabLocation::Archive {
+                archive_path,
+                inner_path,
+            } => {
+                if let Some(parent_inner) = archive::parent_inner_path(&inner_path) {
+                    self.load_tab_location(
+                        active_tab,
+                        TabLocation::Archive {
+                            archive_path,
+                            inner_path: parent_inner,
+                        },
+                        true,
+                    );
+                } else if let Some(parent_dir) = network::parent_path(&archive_path) {
+                    self.load_tab_location(active_tab, TabLocation::Path(parent_dir), true);
+                    self.tabs[active_tab].pending_select = Some(archive_path);
+                }
+            }
+        }
+    }
+
+    fn record_recent_dir(&mut self, path: &Path) {
+        if let Some(pos) = self
+            .recent_dirs
+            .iter()
+            .position(|existing| same_path(existing, path))
+        {
+            self.recent_dirs.remove(pos);
+        }
+        self.recent_dirs.push_front(path.to_path_buf());
+        while self.recent_dirs.len() > 20 {
+            self.recent_dirs.pop_back();
+        }
+    }
+
+    pub(crate) fn poll_archive_messages(&mut self) {
+        while let Ok(message) = self.archive_rx.try_recv() {
+            match message {
+                ArchiveMessage::IndexLoaded {
+                    tab_id,
+                    request_id,
+                    archive_path,
+                    result,
+                } => {
+                    let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+                        continue;
+                    };
+                    if tab.pending_request != Some(request_id) {
+                        continue;
+                    }
+                    let inner_path = match &tab.location {
+                        TabLocation::Archive {
+                            archive_path: current_arch,
+                            inner_path,
+                        } if same_path(current_arch, &archive_path) => inner_path.clone(),
+                        _ => continue,
+                    };
+                    tab.pending_request = None;
+                    tab.loading = false;
+                    match result {
+                        Ok(index) => {
+                            tab.error = None;
+                            tab.set_archive_index(index, &inner_path);
+                        }
+                        Err(error) => {
+                            tab.clear_archive_memory();
+                            tab.order.clear();
+                            tab.visible.clear();
+                            tab.selected.clear();
+                            tab.anchor = None;
+                            tab.error = Some(error);
+                        }
+                    }
+                }
+                ArchiveMessage::Extracted {
+                    target_dir,
+                    count,
+                    error,
+                } => {
+                    self.archive_busy = false;
+                    if let Some(err) = error {
+                        self.set_error(err);
+                    } else {
+                        self.set_notice(self.lang.archive_extracted_summary(count), false);
+                        self.refresh_tabs_for_dirs(&[target_dir]);
+                    }
+                }
+                ArchiveMessage::Opened { error } => {
+                    if let Some(err) = error {
+                        self.set_error(err);
+                    }
+                }
+                ArchiveMessage::Copied { count, error } => {
+                    self.archive_busy = false;
+                    if let Some(err) = error {
+                        self.set_error(err);
+                    } else {
+                        self.set_notice(self.lang.count_elements(count), false);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn poll_trash_bin_messages(&mut self) {
@@ -706,12 +867,8 @@ impl YexApp {
     }
 
     pub(crate) fn open_entry(&mut self, path: PathBuf, is_dir: bool) {
-        if is_dir {
-            self.navigate_active(path);
-        } else {
-            self.notice = None;
-            fs_ops::spawn_open_path(self.ctx.clone(), self.fs_tx.clone(), path);
-        }
+        let index = self.active_tab;
+        self.open_entry_in_tab(index, path, is_dir);
     }
 
     pub(crate) fn request_drives(&mut self) {
@@ -1082,6 +1239,22 @@ impl YexApp {
                     } else {
                         self.set_notice(outcome.summary, false);
                     }
+                }
+                FsMessage::BatchRenamed {
+                    result,
+                    refresh_dirs,
+                } => {
+                    match result {
+                        Ok(pairs) => {
+                            let count = pairs.len();
+                            if count > 0 {
+                                self.record_undo(Some(UndoAction::BatchRename { pairs }));
+                                self.set_notice(self.lang.bulk_rename_summary(count), false);
+                            }
+                        }
+                        Err(error) => self.set_error(error),
+                    }
+                    self.refresh_tabs_for_dirs(&refresh_dirs);
                 }
                 FsMessage::Notice { text, is_error } => {
                     self.notice = Some(Notice { text, is_error });
@@ -1748,6 +1921,57 @@ impl YexApp {
             return;
         }
 
+        if self.active().is_archive() {
+            let Some((archive_path, inner_path, virtual_path)) = self
+                .active()
+                .archive_location()
+                .and_then(|(arch, _)| {
+                    self.active()
+                        .single_selected_archive_entry()
+                        .map(|entry| {
+                            (
+                                arch.to_path_buf(),
+                                entry.inner_path.clone(),
+                                entry.virtual_path.clone(),
+                            )
+                        })
+                })
+            else {
+                self.preview.pending_path = None;
+                self.preview.pending_since = None;
+                if self.preview.requested_path.is_some()
+                    || self.preview.loading
+                    || self.preview.data.is_some()
+                    || self.preview.error.is_some()
+                {
+                    self.clear_preview();
+                }
+                return;
+            };
+
+            if self.preview.requested_path.as_deref() == Some(virtual_path.as_path()) {
+                self.preview.pending_path = None;
+                self.preview.pending_since = None;
+                return;
+            }
+            if self.preview.pending_path.as_deref() != Some(virtual_path.as_path()) {
+                self.preview.pending_path = Some(virtual_path.clone());
+                self.preview.pending_since = Some(Instant::now());
+            }
+            if self
+                .preview
+                .pending_since
+                .is_some_and(|since| since.elapsed() >= PREVIEW_DEBOUNCE)
+            {
+                self.preview.pending_path = None;
+                self.preview.pending_since = None;
+                self.start_archive_preview(archive_path, inner_path, virtual_path);
+            } else {
+                self.ctx.request_repaint_after(DEBOUNCE_REPAINT);
+            }
+            return;
+        }
+
         let Some(path) = self.active().single_selection_path() else {
             self.preview.pending_path = None;
             self.preview.pending_since = None;
@@ -1799,6 +2023,34 @@ impl YexApp {
         self.preview.pending_since = None;
 
         preview::spawn_preview(self.ctx.clone(), self.preview_tx.clone(), request_id, path);
+    }
+
+    pub(crate) fn start_archive_preview(
+        &mut self,
+        archive_path: PathBuf,
+        inner_path: String,
+        virtual_path: PathBuf,
+    ) {
+        let request_id = self.next_preview_request_id;
+        self.next_preview_request_id = self.next_preview_request_id.wrapping_add(1);
+
+        self.preview.request_id = request_id;
+        self.preview.requested_path = Some(virtual_path.clone());
+        self.preview.loading = true;
+        self.preview.data = None;
+        self.preview.texture = None;
+        self.preview.error = None;
+        self.preview.pending_path = None;
+        self.preview.pending_since = None;
+
+        archive::spawn_preview_entry(
+            self.ctx.clone(),
+            self.preview_tx.clone(),
+            request_id,
+            archive_path,
+            inner_path,
+            virtual_path,
+        );
     }
 
     pub(crate) fn clear_preview(&mut self) {
@@ -1931,8 +2183,41 @@ impl YexApp {
         match paths.as_slice() {
             [] => {}
             [path] => self.open_rename_dialog(path.clone()),
-            _ => self.set_error(self.lang.strings().notice_rename_single_only),
+            _ => self.open_bulk_rename(),
         }
+    }
+
+    pub(crate) fn open_bulk_rename(&mut self) {
+        let tab = self.active();
+        if tab.is_recycle_bin() || tab.is_archive() {
+            return;
+        }
+        let entries = tab.active_entries();
+        let sources: Vec<BulkRenameSource> = tab
+            .order
+            .iter()
+            .filter_map(|&index| {
+                let entry = entries.get(index)?;
+                tab.selected
+                    .contains(&entry.path)
+                    .then(|| BulkRenameSource {
+                        path: entry.path.clone(),
+                        is_dir: entry.is_dir,
+                    })
+            })
+            .collect();
+        if sources.len() < 2 {
+            if let Some(single) = sources.first() {
+                self.open_rename_dialog(single.path.clone());
+            }
+            return;
+        }
+        let existing_names_lower: HashSet<String> = tab
+            .entries
+            .iter()
+            .map(|entry| entry.name_lower.clone())
+            .collect();
+        self.bulk_rename = Some(BulkRenameState::new(sources, existing_names_lower));
     }
 
     pub(crate) fn execute_rename(&mut self, path: PathBuf, new_name: String) {
@@ -2025,7 +2310,14 @@ impl YexApp {
             ContextAction::Copy(paths) => self.set_file_clipboard(paths, false),
             ContextAction::Cut(paths) => self.set_file_clipboard(paths, true),
             ContextAction::Paste { target_dir } => self.paste_into(target_dir),
-            ContextAction::Rename { path } => self.open_rename_dialog(path),
+            ContextAction::Rename { path } => {
+                if self.tabs.get(tab_index).is_some_and(|tab| tab.selected.len() >= 2) {
+                    self.active_tab = tab_index;
+                    self.open_bulk_rename();
+                } else {
+                    self.open_rename_dialog(path);
+                }
+            }
             ContextAction::CopyPath(paths) => self.copy_paths_text(paths),
             ContextAction::Integration(action) => self.run_integration_action(action),
             ContextAction::Delete { paths, permanent } => self.delete_paths(paths, permanent),
@@ -2041,10 +2333,95 @@ impl YexApp {
     pub(crate) fn open_entry_in_tab(&mut self, tab_index: usize, path: PathBuf, is_dir: bool) {
         if is_dir {
             self.navigate_tab(tab_index, path);
+        } else if archive::is_zip_path(&path) {
+            self.load_tab_location(
+                tab_index,
+                TabLocation::Archive {
+                    archive_path: path,
+                    inner_path: String::new(),
+                },
+                true,
+            );
         } else {
             self.notice = None;
             fs_ops::spawn_open_path(self.ctx.clone(), self.fs_tx.clone(), path);
         }
+    }
+
+    pub(crate) fn handle_archive_action(&mut self, tab_index: usize, action: ArchiveAction) {
+        let Some(archive_path) = self
+            .tabs
+            .get(tab_index)
+            .and_then(|tab| tab.archive_location())
+            .map(|(arch, _)| arch.to_path_buf())
+        else {
+            return;
+        };
+
+        match action {
+            ArchiveAction::EnterDir(inner_path) => {
+                self.load_tab_location(
+                    tab_index,
+                    TabLocation::Archive {
+                        archive_path,
+                        inner_path,
+                    },
+                    true,
+                );
+            }
+            ArchiveAction::OpenFile(inner_path) => {
+                archive::spawn_open_entry(
+                    self.ctx.clone(),
+                    self.archive_tx.clone(),
+                    archive_path,
+                    inner_path,
+                );
+            }
+            ArchiveAction::CopyEntries(inner_paths) => {
+                if !inner_paths.is_empty() && !self.archive_busy {
+                    self.archive_busy = true;
+                    archive::spawn_copy_entries(
+                        self.ctx.clone(),
+                        self.archive_tx.clone(),
+                        archive_path,
+                        inner_paths,
+                    );
+                }
+            }
+            ArchiveAction::ExtractSelected(inner_paths) => {
+                if !inner_paths.is_empty() {
+                    self.open_extract_archive_dialog(archive_path, Some(inner_paths));
+                }
+            }
+            ArchiveAction::ExtractAll => {
+                self.open_extract_archive_dialog(archive_path, None);
+            }
+        }
+    }
+
+    fn open_extract_archive_dialog(
+        &mut self,
+        archive_path: PathBuf,
+        selected_inner_paths: Option<Vec<String>>,
+    ) {
+        let default_dest = {
+            let parent = archive_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(initial_directory);
+            let stem = archive_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "extracted".to_owned());
+            parent.join(stem)
+        };
+        self.extract_archive = Some(ExtractArchiveState {
+            archive_path,
+            selected_inner_paths,
+            target_input: default_dest.display().to_string(),
+            focus_input: true,
+        });
     }
 
     pub(crate) fn handle_tab_action_for(&mut self, tab_index: usize, action: TabAction) {
@@ -2053,6 +2430,7 @@ impl YexApp {
             TabAction::Retry => self.reload_tab(tab_index),
             TabAction::Context(action) => self.apply_context_action(action, tab_index),
             TabAction::Trash(action) => self.handle_trash_action(tab_index, action),
+            TabAction::Archive(action) => self.handle_archive_action(tab_index, action),
             TabAction::SetColumns(columns) => {
                 if self.config.columns.size != columns.size
                     || self.config.columns.modified != columns.modified
@@ -2110,12 +2488,37 @@ impl YexApp {
             .ctx
             .input(|input| clipboard_shortcut_from_events(&input.events, input.modifiers.shift));
 
+        // Ctrl+K abre/cierra la paleta rápida incluso si hay texto enfocado.
+        let toggle_palette = self
+            .ctx
+            .input_mut(|input| input.consume_key(Modifiers::CTRL, Key::K));
+        if toggle_palette
+            && self.dialog.is_none()
+            && !self.settings_open
+            && self.properties.is_none()
+            && self.smb_login.is_none()
+            && self.conflicts.is_empty()
+            && self.close_confirmation.is_none()
+            && self.bulk_rename.is_none()
+            && self.extract_archive.is_none()
+        {
+            if self.palette.is_some() {
+                self.palette = None;
+            } else {
+                self.open_palette();
+            }
+            return;
+        }
+
         if self.dialog.is_some()
             || self.settings_open
             || self.properties.is_some()
             || self.smb_login.is_some()
             || !self.conflicts.is_empty()
             || self.close_confirmation.is_some()
+            || self.bulk_rename.is_some()
+            || self.extract_archive.is_some()
+            || self.palette.is_some()
         {
             return;
         }
@@ -2171,10 +2574,19 @@ impl YexApp {
             self.go_forward();
         }
 
+        let text_focus = ctx.text_edit_focused();
+        let popup_open = egui::Popup::is_any_open(&ctx);
+
         let focus_path = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::L))
-            || ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::D));
-        let focus_filter = ctx.input(|input| !input.modifiers.shift && !input.modifiers.alt)
-            && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F));
+            || ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::D))
+            || (!text_focus
+                && !popup_open
+                && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F4)));
+        let focus_filter = (ctx.input(|input| !input.modifiers.shift && !input.modifiers.alt)
+            && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F)))
+            || (!text_focus
+                && !popup_open
+                && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F3)));
         if focus_path {
             let tab = self.active_mut();
             tab.path_edit_mode = true;
@@ -2191,7 +2603,8 @@ impl YexApp {
         let toggle_search = ctx
             .input_mut(|input| input.consume_key(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::F));
         let toggle_preview = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::P));
-        let toggle_split = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F3));
+        let toggle_split = ctx
+            .input_mut(|input| input.consume_key(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::S));
         let switch_pane = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F6));
 
         if toggle_split {
@@ -2203,15 +2616,12 @@ impl YexApp {
         if toggle_preview {
             self.toggle_preview();
         }
-        if toggle_search && !self.active().is_recycle_bin() {
+        if toggle_search && !self.active().is_recycle_bin() && !self.active().is_archive() {
             let index = self.active_tab;
             let active = !self.tabs[index].search.active;
             self.tabs[index].set_search_active(active);
             self.sync_search();
         }
-
-        let text_focus = ctx.text_edit_focused();
-        let popup_open = egui::Popup::is_any_open(&ctx);
 
         if !text_focus && !popup_open {
             let undo = ctx.input(|input| !input.modifiers.shift)
@@ -2298,6 +2708,7 @@ impl YexApp {
 
             let active_tab = self.active_tab;
             let in_recycle_bin = self.tabs[active_tab].is_recycle_bin();
+            let in_archive = self.tabs[active_tab].is_archive();
             if move_up {
                 self.tabs[active_tab].move_selection(-1);
             }
@@ -2318,6 +2729,30 @@ impl YexApp {
                     let items = self.tabs[active_tab].selected_trash_items();
                     if !items.is_empty() {
                         self.dialog = Some(Dialog::ConfirmTrashPurge { items });
+                    }
+                }
+            } else if in_archive {
+                if open
+                    && let Some(entry) = self.tabs[active_tab].single_selected_archive_entry()
+                {
+                    let inner = entry.inner_path.clone();
+                    let is_dir = entry.is_dir;
+                    self.handle_archive_action(
+                        active_tab,
+                        if is_dir {
+                            ArchiveAction::EnterDir(inner)
+                        } else {
+                            ArchiveAction::OpenFile(inner)
+                        },
+                    );
+                }
+                if matches!(clipboard_shortcut, Some(ClipboardShortcut::Copy)) {
+                    let selected_inner = self.tabs[active_tab].selected_archive_inner_paths();
+                    if !selected_inner.is_empty() {
+                        self.handle_archive_action(
+                            active_tab,
+                            ArchiveAction::CopyEntries(selected_inner),
+                        );
                     }
                 }
             } else {
@@ -2386,9 +2821,20 @@ impl YexApp {
             ToolbarAction::Up => self.go_up(),
             ToolbarAction::Reload => self.reload_active(),
             ToolbarAction::Navigate(path) => self.navigate_active(path),
+            ToolbarAction::NavigateArchive(archive_path, inner_path) => {
+                let index = self.active_tab;
+                self.load_tab_location(
+                    index,
+                    TabLocation::Archive {
+                        archive_path,
+                        inner_path,
+                    },
+                    true,
+                );
+            }
             ToolbarAction::OpenSettings => self.open_settings(),
             ToolbarAction::ToggleSearch => {
-                if !self.active().is_recycle_bin() {
+                if !self.active().is_recycle_bin() && !self.active().is_archive() {
                     let index = self.active_tab;
                     let active = !self.tabs[index].search.active;
                     self.tabs[index].set_search_active(active);
@@ -2496,6 +2942,8 @@ impl YexApp {
                         } else if tab.loading {
                             let label = if tab.is_recycle_bin() {
                                 s.trash_reading
+                            } else if tab.is_archive() {
+                                s.archive_reading
                             } else {
                                 s.view_reading_folder
                             };
@@ -2508,6 +2956,35 @@ impl YexApp {
                                     .color(color)
                                     .strong(),
                             );
+                        } else if tab.is_archive() {
+                            let total = tab.archive_entries.len();
+                            let shown = tab.visible.len();
+                            let count_text = if tab.filter.is_empty() {
+                                lang.count_elements(total)
+                            } else {
+                                lang.elements_of_total(shown, total)
+                            };
+                            ui.label(RichText::new(count_text).size(12.0));
+
+                            if !tab.selected.is_empty() {
+                                let selected_size: u64 = tab
+                                    .archive_entries
+                                    .iter()
+                                    .filter(|e| !e.is_dir && tab.selected.contains(&e.virtual_path))
+                                    .map(|e| e.size)
+                                    .sum();
+                                status_divider(ui, border);
+                                let sel_text = if selected_size > 0 {
+                                    format!(
+                                        "{} · {}",
+                                        lang.count_selected(tab.selected.len()),
+                                        format_size(selected_size)
+                                    )
+                                } else {
+                                    lang.count_selected(tab.selected.len())
+                                };
+                                ui.label(RichText::new(sel_text).size(12.0).weak());
+                            }
                         } else if tab.is_recycle_bin() {
                             let total = tab.trash_entries.len();
                             let shown = tab.visible.len();
@@ -3083,6 +3560,219 @@ impl YexApp {
             || !self.conflicts.is_empty()
             || self.defender_result.is_some()
             || self.close_confirmation.is_some()
+            || self.bulk_rename.is_some()
+            || self.extract_archive.is_some()
+            || self.palette.is_some()
+    }
+
+    pub(crate) fn open_palette(&mut self) {
+        let lang = self.lang;
+        let s = lang.strings();
+        let mut entries: Vec<PaletteEntry> = Vec::new();
+
+        // 1. Pestañas abiertas
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if idx == self.active_tab && self.tabs.len() == 1 {
+                continue;
+            }
+            let title = tab.title(lang);
+            let sub = match &tab.location {
+                TabLocation::Path(path) => path.display().to_string(),
+                TabLocation::RecycleBin => s.trash_title.to_owned(),
+                TabLocation::Archive {
+                    archive_path,
+                    inner_path,
+                } => {
+                    if inner_path.is_empty() {
+                        archive_path.display().to_string()
+                    } else {
+                        format!("{}\\{}", archive_path.display(), inner_path.replace('/', "\\"))
+                    }
+                }
+            };
+            entries.push(PaletteEntry::new(
+                title,
+                sub,
+                "",
+                PaletteCategory::Tab,
+                PaletteAction::SwitchTab(idx),
+            ));
+        }
+
+        // 2. Unidades conectadas y de red
+        for drive in &self.drives {
+            let root = drive.path.display().to_string();
+            let drive_code = root.trim_end_matches('\\');
+            let title = if drive.label.trim().is_empty() {
+                drive_code.to_owned()
+            } else {
+                format!("{} ({drive_code})", drive.label.trim())
+            };
+            entries.push(PaletteEntry::new(
+                title,
+                root,
+                "",
+                PaletteCategory::Drive,
+                PaletteAction::Navigate(drive.path.clone()),
+            ));
+        }
+
+        // 3. Acceso rápido, favoritos y Papelera
+        for link in &self.quick_links {
+            entries.push(PaletteEntry::new(
+                link.label.clone(),
+                link.path.display().to_string(),
+                "",
+                PaletteCategory::QuickAccess,
+                PaletteAction::Navigate(link.path.clone()),
+            ));
+        }
+        for fav in &self.favorites {
+            entries.push(PaletteEntry::new(
+                fav.label.clone(),
+                fav.path.display().to_string(),
+                "",
+                PaletteCategory::QuickAccess,
+                PaletteAction::Navigate(fav.path.clone()),
+            ));
+        }
+        entries.push(PaletteEntry::new(
+            s.trash_title,
+            s.trash_subtitle,
+            "",
+            PaletteCategory::QuickAccess,
+            PaletteAction::OpenRecycleBin,
+        ));
+
+        // 4. Carpetas recientes (en memoria)
+        for recent in &self.recent_dirs {
+            let name = recent
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| recent.display().to_string());
+            entries.push(PaletteEntry::new(
+                name,
+                recent.display().to_string(),
+                "",
+                PaletteCategory::Recent,
+                PaletteAction::Navigate(recent.clone()),
+            ));
+        }
+
+        // 5. Acciones integradas
+        entries.push(PaletteEntry::new(
+            s.palette_act_new_folder,
+            "",
+            "Ctrl+Shift+N",
+            PaletteCategory::Action,
+            PaletteAction::NewFolder,
+        ));
+        entries.push(PaletteEntry::new(
+            s.palette_act_toggle_split,
+            "",
+            "Ctrl+Shift+S",
+            PaletteCategory::Action,
+            PaletteAction::ToggleSplit,
+        ));
+        entries.push(PaletteEntry::new(
+            s.palette_act_toggle_preview,
+            "",
+            "Alt+P",
+            PaletteCategory::Action,
+            PaletteAction::TogglePreview,
+        ));
+        entries.push(PaletteEntry::new(
+            s.palette_act_toggle_hidden,
+            "",
+            "",
+            PaletteCategory::Action,
+            PaletteAction::ToggleHidden,
+        ));
+        entries.push(PaletteEntry::new(
+            s.palette_act_open_terminal,
+            "",
+            "",
+            PaletteCategory::Action,
+            PaletteAction::OpenTerminalHere,
+        ));
+        entries.push(PaletteEntry::new(
+            s.palette_act_connect_network,
+            "",
+            "",
+            PaletteCategory::Action,
+            PaletteAction::ConnectNetwork,
+        ));
+        entries.push(PaletteEntry::new(
+            s.palette_act_empty_trash,
+            "",
+            "",
+            PaletteCategory::Action,
+            PaletteAction::EmptyTrash,
+        ));
+        entries.push(PaletteEntry::new(
+            s.palette_act_settings,
+            "",
+            "",
+            PaletteCategory::Action,
+            PaletteAction::OpenSettings,
+        ));
+
+        self.palette = Some(PaletteState::new(entries));
+    }
+
+    pub(crate) fn execute_palette_action(&mut self, action: PaletteAction) {
+        match action {
+            PaletteAction::SwitchTab(idx) => {
+                if idx < self.tabs.len() {
+                    if self.split_view && idx == self.secondary_tab {
+                        std::mem::swap(&mut self.active_tab, &mut self.secondary_tab);
+                    } else {
+                        self.active_tab = idx;
+                    }
+                }
+            }
+            PaletteAction::Navigate(path) => self.navigate_active(path),
+            PaletteAction::OpenRecycleBin => {
+                let index = self.active_tab;
+                self.load_tab_location(index, TabLocation::RecycleBin, true);
+            }
+            PaletteAction::NewFolder => {
+                if let Some(parent) = self.active().current_dir().map(Path::to_path_buf) {
+                    self.open_new_folder_dialog(parent);
+                }
+            }
+            PaletteAction::ToggleSplit => self.toggle_split(),
+            PaletteAction::TogglePreview => self.toggle_preview(),
+            PaletteAction::ToggleHidden => {
+                self.config.show_hidden = !self.config.show_hidden;
+                self.config.save_async();
+                for i in 0..self.tabs.len() {
+                    self.reload_tab(i);
+                }
+            }
+            PaletteAction::OpenTerminalHere => {
+                let dir = self
+                    .active()
+                    .current_dir()
+                    .map(Path::to_path_buf)
+                    .or_else(|| {
+                        self.active()
+                            .archive_location()
+                            .and_then(|(arch, _)| arch.parent().map(Path::to_path_buf))
+                    })
+                    .unwrap_or_else(initial_directory);
+                self.run_integration_action(IntegrationAction::Terminal {
+                    dir,
+                    shell: integrations::TerminalShell::PowerShell,
+                });
+            }
+            PaletteAction::ConnectNetwork => self.open_network_dialog(),
+            PaletteAction::EmptyTrash => {
+                self.dialog = Some(Dialog::ConfirmTrashEmpty { count: 0 });
+            }
+            PaletteAction::OpenSettings => self.open_settings(),
+        }
     }
 
     fn handle_close_request(&mut self) {
@@ -3273,6 +3963,7 @@ impl eframe::App for YexApp {
         self.poll_integration_messages();
         self.poll_update_messages();
         self.poll_trash_bin_messages();
+        self.poll_archive_messages();
         self.thumbnails.poll(&self.ctx);
         self.poll_file_watcher();
         self.handle_shortcuts();
@@ -3293,6 +3984,9 @@ impl eframe::App for YexApp {
             self.show_defender_result();
             self.show_smb_login();
             self.show_conflict();
+            self.show_bulk_rename();
+            self.show_extract_archive();
+            self.show_palette();
         }
         self.show_close_confirmation();
         self.maybe_start_native_drag(frame);

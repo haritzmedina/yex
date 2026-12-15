@@ -1,15 +1,20 @@
 //! Diálogos y ventanas modales de la aplicación.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::Sender;
 
-use eframe::egui::{self, Align, Color32, Key, Layout, RichText, TextWrapMode, Vec2};
+use eframe::egui::{self, Align, Color32, Key, Layout, Margin, RichText, Sense, Stroke, TextWrapMode, Vec2};
 use trash::TrashItem;
 use zeroize::Zeroize;
 
 use crate::app::YexApp;
+use crate::bulk_rename::{
+    self, BulkRenameConflict, BulkRenameOptions, BulkRenamePreviewRow, BulkRenameSource,
+    BulkRenameStatus,
+};
 use crate::config::{ThemeMode, ViewMode};
 use crate::fs_ops::{
     self, ConflictChoice, ConflictInfo, ConflictResponse, MultiKind, MultiPropertiesData,
@@ -17,12 +22,14 @@ use crate::fs_ops::{
 };
 use crate::i18n::{Lang, LanguagePreference};
 use crate::network;
+use crate::palette::{self, PaletteAction, PaletteCategory, PaletteEntry};
 use crate::ui::icons::{
-    SettingsIcon, paint_entry_icon, settings_close_button, settings_tab_button,
+    LinkIcon, SettingsIcon, paint_entry_icon, paint_link_icon, settings_close_button,
+    settings_tab_button,
 };
 use crate::ui::theme::{
     apply_theme, border_color, card_frame, detect_system_dark, effective_dark, surface_base,
-    text_edit_bg,
+    surface_raised, text_edit_bg,
 };
 use crate::updater::{self, UpdateStatus};
 use crate::util::{format_full_datetime, format_size, same_path};
@@ -2607,6 +2614,803 @@ impl YexApp {
             }
             self.close_when_operation_ends = false;
             self.continue_in_background();
+        }
+    }
+
+    pub(crate) fn show_bulk_rename(&mut self) {
+        let Some(mut state) = self.bulk_rename.take() else {
+            return;
+        };
+
+        let lang = self.lang;
+        let s = lang.strings();
+        let dark_mode = self.dark_mode;
+        let border = border_color(dark_mode);
+        let mut close = false;
+        let mut apply = false;
+
+        let modal = egui::Modal::new(egui::Id::unique("yex_bulk_rename_modal"))
+            .backdrop_color(Color32::from_black_alpha(120))
+            .show(&self.ctx, |ui| {
+                let modal_focus = ModalFocus::default();
+                ui.set_width(560.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(s.bulk_rename_title).size(16.0).strong());
+                    ui.label(
+                        RichText::new(format!("({})", lang.count_elements(state.sources.len())))
+                            .weak()
+                            .size(12.5),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if settings_close_button(ui, s.close, s.close).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+                ui.add_space(4.0);
+
+                let mut options_changed = false;
+
+                // Modo simple (nombre base) + incluir extensión
+                egui::Grid::new("yex_bulk_rename_grid")
+                    .num_columns(2)
+                    .spacing(Vec2::new(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(s.bulk_rename_base_name).size(12.5));
+                        ui.horizontal(|ui| {
+                            let base_edit = ui.add(
+                                egui::TextEdit::singleline(&mut state.options.base_name)
+                                    .hint_text(s.bulk_rename_base_hint)
+                                    .desired_width(290.0),
+                            );
+                            if state.focus_input {
+                                base_edit.request_focus();
+                                state.focus_input = false;
+                            }
+                            if base_edit.changed() {
+                                options_changed = true;
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut state.options.include_extension,
+                                    s.bulk_rename_include_ext,
+                                )
+                                .changed()
+                            {
+                                options_changed = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(RichText::new(s.bulk_rename_find).size(12.5));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut state.options.find)
+                                        .desired_width(155.0),
+                                )
+                                .changed()
+                            {
+                                options_changed = true;
+                            }
+                            ui.label(RichText::new(s.bulk_rename_replace).size(12.5));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut state.options.replace)
+                                        .desired_width(140.0),
+                                )
+                                .changed()
+                            {
+                                options_changed = true;
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut state.options.case_sensitive,
+                                    s.bulk_rename_case_sensitive,
+                                )
+                                .changed()
+                            {
+                                options_changed = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(RichText::new(s.bulk_rename_prefix).size(12.5));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut state.options.prefix)
+                                        .desired_width(155.0),
+                                )
+                                .changed()
+                            {
+                                options_changed = true;
+                            }
+                            ui.label(RichText::new(s.bulk_rename_suffix).size(12.5));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut state.options.suffix)
+                                        .desired_width(155.0),
+                                )
+                                .changed()
+                            {
+                                options_changed = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(RichText::new(s.bulk_rename_start_number).size(12.5));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut state.options.start_number)
+                                        .range(0..=99999)
+                                        .speed(0.2),
+                                )
+                                .changed()
+                            {
+                                options_changed = true;
+                            }
+                            ui.add_space(12.0);
+                            ui.label(RichText::new(s.bulk_rename_padding).size(12.5));
+                            for (pad, label) in [(1u8, "1"), (2u8, "01"), (3u8, "001")] {
+                                if ui
+                                    .selectable_label(state.options.zero_padding == pad, label)
+                                    .clicked()
+                                {
+                                    state.options.zero_padding = pad;
+                                    options_changed = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                if options_changed {
+                    state.recompute();
+                }
+
+                ui.add_space(8.0);
+
+                // Tabla de vista previa en tiempo real
+                let error_color = ui.visuals().error_fg_color;
+                let accent = ui.visuals().hyperlink_color;
+                egui::Frame::NONE
+                    .fill(surface_base(dark_mode))
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(240.0, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(s.bulk_rename_preview_current)
+                                            .size(11.5)
+                                            .strong()
+                                            .weak(),
+                                    );
+                                },
+                            );
+                            ui.label(RichText::new("→").weak().size(11.5));
+                            ui.label(
+                                RichText::new(s.bulk_rename_preview_new)
+                                    .size(11.5)
+                                    .strong()
+                                    .weak(),
+                            );
+                        });
+                        ui.separator();
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("yex_bulk_rename_preview")
+                            .max_height(210.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for row in &state.preview {
+                                    ui.horizontal(|ui| {
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(240.0, 20.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&row.original_name)
+                                                            .size(12.5)
+                                                            .weak(),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                        ui.label(RichText::new("→").weak().size(12.0));
+                                        match row.status {
+                                            BulkRenameStatus::Unchanged => {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&row.new_name)
+                                                            .size(12.5)
+                                                            .weak(),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            }
+                                            BulkRenameStatus::Changed => {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&row.new_name)
+                                                            .size(12.5)
+                                                            .color(accent),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            }
+                                            BulkRenameStatus::Conflict(conflict) => {
+                                                let reason = match conflict {
+                                                    BulkRenameConflict::InvalidName => {
+                                                        s.bulk_rename_conflict_invalid
+                                                    }
+                                                    BulkRenameConflict::DuplicateTarget => {
+                                                        s.bulk_rename_conflict_duplicate
+                                                    }
+                                                    BulkRenameConflict::AlreadyExists => {
+                                                        s.bulk_rename_conflict_exists
+                                                    }
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{} ({reason})",
+                                                            row.new_name
+                                                        ))
+                                                        .size(12.5)
+                                                        .color(error_color),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                    });
+
+                let conflict_count = state
+                    .preview
+                    .iter()
+                    .filter(|row| matches!(row.status, BulkRenameStatus::Conflict(_)))
+                    .count();
+                let changed_count = state
+                    .preview
+                    .iter()
+                    .filter(|row| matches!(row.status, BulkRenameStatus::Changed))
+                    .count();
+                let can_apply = conflict_count == 0 && changed_count > 0;
+
+                if ui.input(|input| input.key_pressed(Key::Escape)) {
+                    close = true;
+                } else if can_apply && ui.input(|input| input.key_pressed(Key::Enter)) {
+                    apply = true;
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if conflict_count > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "{conflict_count} {}",
+                                s.bulk_rename_conflict_duplicate
+                            ))
+                            .size(12.0)
+                            .color(error_color),
+                        );
+                    } else if changed_count == 0 {
+                        ui.label(RichText::new(s.bulk_rename_no_changes).size(12.0).weak());
+                    } else {
+                        ui.label(
+                            RichText::new(lang.count_elements(changed_count))
+                                .size(12.0)
+                                .weak(),
+                        );
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(can_apply, egui::Button::new(s.bulk_rename_apply))
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        if ui.button(s.cancel).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+
+                modal_focus.finish(ui);
+            });
+
+        if modal.should_close() {
+            close = true;
+        }
+
+        if apply {
+            let pairs: Vec<(PathBuf, PathBuf)> = state
+                .preview
+                .into_iter()
+                .filter(|row| matches!(row.status, BulkRenameStatus::Changed))
+                .map(|row| (row.original_path, row.new_path))
+                .collect();
+            if !pairs.is_empty() {
+                bulk_rename::spawn_batch_rename(self.ctx.clone(), self.fs_tx.clone(), pairs);
+            }
+            return;
+        }
+
+        if !close {
+            self.bulk_rename = Some(state);
+        }
+    }
+
+    pub(crate) fn show_extract_archive(&mut self) {
+        let Some(mut state) = self.extract_archive.take() else {
+            return;
+        };
+
+        let s = self.lang.strings();
+        let mut close = false;
+        let mut submit = false;
+
+        let modal = egui::Modal::new(egui::Id::unique("yex_extract_archive_modal"))
+            .backdrop_color(Color32::from_black_alpha(120))
+            .show(&self.ctx, |ui| {
+                let modal_focus = ModalFocus::default();
+                ui.set_width(460.0);
+
+                ui.label(RichText::new(s.archive_extract_dest_title).size(15.5).strong());
+                ui.add_space(6.0);
+
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut state.target_input)
+                        .hint_text(s.archive_extract_dest_hint)
+                        .desired_width(f32::INFINITY),
+                );
+                if state.focus_input {
+                    edit.request_focus();
+                    state.focus_input = false;
+                }
+
+                let valid = !state.target_input.trim().is_empty();
+                if ui.input(|input| input.key_pressed(Key::Escape)) {
+                    close = true;
+                } else if valid && ui.input(|input| input.key_pressed(Key::Enter)) {
+                    submit = true;
+                }
+
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(valid, egui::Button::new(s.archive_extract_action))
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                    if ui.button(s.cancel).clicked() {
+                        close = true;
+                    }
+                });
+
+                modal_focus.finish(ui);
+            });
+
+        if modal.should_close() {
+            close = true;
+        }
+
+        if submit {
+            let target_dir = PathBuf::from(state.target_input.trim());
+            self.archive_busy = true;
+            crate::archive::spawn_extract(
+                self.ctx.clone(),
+                self.archive_tx.clone(),
+                state.archive_path,
+                state.selected_inner_paths,
+                target_dir,
+            );
+            return;
+        }
+
+        if !close {
+            self.extract_archive = Some(state);
+        }
+    }
+
+    pub(crate) fn show_palette(&mut self) {
+        let Some(mut state) = self.palette.take() else {
+            return;
+        };
+
+        let lang = self.lang;
+        let s = lang.strings();
+        let dark_mode = self.dark_mode;
+        let border = border_color(dark_mode);
+        let raised = surface_raised(dark_mode);
+        let style = self.ctx.style_of(if dark_mode {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+        let selection_fill = style.visuals.selection.bg_fill;
+        let hover_fill = style.visuals.widgets.hovered.weak_bg_fill;
+        let accent = style.visuals.hyperlink_color;
+        let window_shadow = style.visuals.window_shadow;
+
+        let mut close = false;
+        let mut execute_action: Option<PaletteAction> = None;
+
+        // Navegación por teclado antes de renderizar la lista
+        let escape = self.ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        let down = self.ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
+        let up = self.ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp));
+        let enter = self.ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+
+        if escape {
+            close = true;
+        }
+        if !state.filtered.is_empty() {
+            if down {
+                state.selected = (state.selected + 1) % state.filtered.len();
+            }
+            if up {
+                state.selected = if state.selected == 0 {
+                    state.filtered.len() - 1
+                } else {
+                    state.selected - 1
+                };
+            }
+            if enter && let Some(&entry_idx) = state.filtered.get(state.selected) {
+                execute_action = Some(state.entries[entry_idx].action.clone());
+            }
+        }
+
+        let screen = self.ctx.content_rect();
+        // Scrim clicable fuera del modal para cerrar al hacer clic fuera
+        egui::Area::new(egui::Id::unique("yex_palette_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(&self.ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    Color32::from_black_alpha(if dark_mode { 110 } else { 70 }),
+                );
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+
+        let palette_width = 540.0_f32.min((screen.width() - 32.0).max(320.0));
+        let top_y = screen.top() + (screen.height() * 0.12).clamp(48.0, 110.0);
+        let left_x = screen.center().x - palette_width * 0.5;
+
+        egui::Area::new(egui::Id::unique("yex_palette_card"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(left_x, top_y))
+            .show(&self.ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(raised)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .shadow(window_shadow)
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(palette_width - 20.0);
+
+                        // Caja de búsqueda superior
+                        let input_frame = egui::Frame::NONE
+                            .fill(text_edit_bg(dark_mode))
+                            .stroke(Stroke::new(1.0, accent.gamma_multiply(0.85)))
+                            .corner_radius(egui::CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(10, 7));
+
+                        let edit_resp = input_frame
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.query)
+                                            .id_salt("yex_palette_query")
+                                            .frame(egui::Frame::NONE)
+                                            .font(egui::FontId::proportional(14.0))
+                                            .hint_text(s.palette_placeholder)
+                                            .desired_width(f32::INFINITY),
+                                    )
+                                })
+                                .inner
+                            })
+                            .inner;
+
+                        if state.focus_input {
+                            edit_resp.request_focus();
+                            state.focus_input = false;
+                        }
+                        if edit_resp.changed() {
+                            state.filtered = palette::filter_and_rank(&state.entries, &state.query);
+                            state.selected = 0;
+                        }
+
+                        ui.add_space(6.0);
+
+                        if state.filtered.is_empty() {
+                            ui.add_space(16.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new(s.palette_empty).weak().size(13.0));
+                            });
+                            ui.add_space(16.0);
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("yex_palette_results")
+                                .max_height(350.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    for (pos, &entry_idx) in state.filtered.iter().enumerate() {
+                                        let entry = &state.entries[entry_idx];
+                                        let is_selected = pos == state.selected;
+                                        let (row_rect, response) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), 36.0),
+                                            Sense::click(),
+                                        );
+
+                                        if is_selected {
+                                            ui.painter().rect_filled(
+                                                row_rect,
+                                                egui::CornerRadius::same(6),
+                                                selection_fill,
+                                            );
+                                            if down || up {
+                                                response.scroll_to_me(Some(Align::Center));
+                                            }
+                                        } else if response.hovered() {
+                                            ui.painter().rect_filled(
+                                                row_rect,
+                                                egui::CornerRadius::same(6),
+                                                hover_fill,
+                                            );
+                                        }
+
+                                        // Icono de categoría a la izquierda
+                                        let icon_rect = egui::Rect::from_center_size(
+                                            egui::pos2(row_rect.left() + 18.0, row_rect.center().y),
+                                            Vec2::splat(16.0),
+                                        );
+                                        let icon_color = if is_selected {
+                                            accent
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        };
+                                        paint_palette_icon(
+                                            ui.painter(),
+                                            icon_rect,
+                                            entry.category,
+                                            icon_color,
+                                        );
+
+                                        // Atajo alineado a la derecha
+                                        let mut right_limit = row_rect.right() - 10.0;
+                                        if !entry.shortcut.is_empty() {
+                                            let badge_galley = ui.painter().layout_no_wrap(
+                                                entry.shortcut.to_owned(),
+                                                egui::FontId::monospace(11.0),
+                                                ui.visuals().weak_text_color(),
+                                            );
+                                            let badge_w = badge_galley.size().x + 10.0;
+                                            let badge_rect = egui::Rect::from_center_size(
+                                                egui::pos2(
+                                                    right_limit - badge_w * 0.5,
+                                                    row_rect.center().y,
+                                                ),
+                                                Vec2::new(badge_w, 20.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                badge_rect,
+                                                egui::CornerRadius::same(4),
+                                                surface_base(dark_mode),
+                                            );
+                                            ui.painter().rect_stroke(
+                                                badge_rect,
+                                                egui::CornerRadius::same(4),
+                                                Stroke::new(1.0, border.gamma_multiply(0.7)),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            ui.painter().galley(
+                                                egui::pos2(
+                                                    badge_rect.center().x
+                                                        - badge_galley.size().x * 0.5,
+                                                    badge_rect.center().y
+                                                        - badge_galley.size().y * 0.5,
+                                                ),
+                                                badge_galley,
+                                                ui.visuals().weak_text_color(),
+                                            );
+                                            right_limit = badge_rect.left() - 8.0;
+                                        }
+
+                                        // Título y subtítulo
+                                        let text_left = row_rect.left() + 34.0;
+                                        let text_width = (right_limit - text_left).max(40.0);
+                                        let text_clip = egui::Rect::from_min_max(
+                                            egui::pos2(text_left, row_rect.top()),
+                                            egui::pos2(right_limit, row_rect.bottom()),
+                                        );
+                                        let mut title_job = egui::text::LayoutJob::single_section(
+                                            entry.title.clone(),
+                                            egui::TextFormat {
+                                                font_id: egui::FontId::proportional(13.0),
+                                                color: ui.visuals().strong_text_color(),
+                                                ..Default::default()
+                                            },
+                                        );
+                                        title_job.wrap = egui::text::TextWrapping {
+                                            max_width: text_width,
+                                            max_rows: 1,
+                                            break_anywhere: true,
+                                            overflow_character: Some('…'),
+                                        };
+                                        let title_galley = ui.painter().layout_job(title_job);
+                                        ui.painter().with_clip_rect(text_clip).galley(
+                                            egui::pos2(text_left, row_rect.top() + 3.0),
+                                            title_galley,
+                                            ui.visuals().strong_text_color(),
+                                        );
+
+                                        let cat_label = match entry.category {
+                                            PaletteCategory::Tab => s.palette_cat_tab,
+                                            PaletteCategory::Drive => s.palette_cat_drive,
+                                            PaletteCategory::QuickAccess => s.palette_cat_quick,
+                                            PaletteCategory::Recent => s.palette_cat_recent,
+                                            PaletteCategory::Action => s.palette_cat_action,
+                                        };
+                                        let sub_text = if entry.subtitle.is_empty() {
+                                            cat_label.to_owned()
+                                        } else {
+                                            format!("{cat_label} · {}", entry.subtitle)
+                                        };
+                                        let mut sub_job = egui::text::LayoutJob::single_section(
+                                            sub_text,
+                                            egui::TextFormat {
+                                                font_id: egui::FontId::proportional(11.0),
+                                                color: ui.visuals().weak_text_color(),
+                                                ..Default::default()
+                                            },
+                                        );
+                                        sub_job.wrap = egui::text::TextWrapping {
+                                            max_width: text_width,
+                                            max_rows: 1,
+                                            break_anywhere: true,
+                                            overflow_character: Some('…'),
+                                        };
+                                        let sub_galley = ui.painter().layout_job(sub_job);
+                                        ui.painter().with_clip_rect(text_clip).galley(
+                                            egui::pos2(text_left, row_rect.top() + 19.0),
+                                            sub_galley,
+                                            ui.visuals().weak_text_color(),
+                                        );
+
+                                        if response.clicked() {
+                                            execute_action = Some(entry.action.clone());
+                                        }
+                                    }
+                                });
+                        }
+                    });
+            });
+
+        if let Some(action) = execute_action {
+            self.execute_palette_action(action);
+            return;
+        }
+
+        if !close {
+            self.palette = Some(state);
+        }
+    }
+}
+
+pub(crate) struct BulkRenameState {
+    pub(crate) sources: Vec<BulkRenameSource>,
+    pub(crate) existing_names_lower: HashSet<String>,
+    pub(crate) options: BulkRenameOptions,
+    pub(crate) preview: Vec<BulkRenamePreviewRow>,
+    pub(crate) focus_input: bool,
+}
+
+impl BulkRenameState {
+    pub(crate) fn new(
+        sources: Vec<BulkRenameSource>,
+        existing_names_lower: HashSet<String>,
+    ) -> Self {
+        let options = BulkRenameOptions::default();
+        let preview = bulk_rename::compute_preview(&sources, &options, &existing_names_lower);
+        Self {
+            sources,
+            existing_names_lower,
+            options,
+            preview,
+            focus_input: true,
+        }
+    }
+
+    pub(crate) fn recompute(&mut self) {
+        self.preview = bulk_rename::compute_preview(
+            &self.sources,
+            &self.options,
+            &self.existing_names_lower,
+        );
+    }
+}
+
+pub(crate) struct ExtractArchiveState {
+    pub(crate) archive_path: PathBuf,
+    pub(crate) selected_inner_paths: Option<Vec<String>>,
+    pub(crate) target_input: String,
+    pub(crate) focus_input: bool,
+}
+
+pub(crate) struct PaletteState {
+    pub(crate) query: String,
+    pub(crate) entries: Vec<PaletteEntry>,
+    pub(crate) filtered: Vec<usize>,
+    pub(crate) selected: usize,
+    pub(crate) focus_input: bool,
+}
+
+impl PaletteState {
+    pub(crate) fn new(entries: Vec<PaletteEntry>) -> Self {
+        let filtered = (0..entries.len()).collect();
+        Self {
+            query: String::new(),
+            entries,
+            filtered,
+            selected: 0,
+            focus_input: true,
+        }
+    }
+}
+
+fn paint_palette_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    category: PaletteCategory,
+    color: Color32,
+) {
+    match category {
+        PaletteCategory::Drive => paint_link_icon(LinkIcon::Drive, painter, rect, color),
+        PaletteCategory::QuickAccess => paint_link_icon(LinkIcon::Favorite, painter, rect, color),
+        PaletteCategory::Recent => paint_link_icon(LinkIcon::Home, painter, rect, color),
+        PaletteCategory::Tab => {
+            let r = rect.shrink(2.0);
+            painter.rect_stroke(
+                r,
+                egui::CornerRadius::same(2),
+                Stroke::new(1.3, color),
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [egui::pos2(r.left(), r.top() + 4.0), egui::pos2(r.right(), r.top() + 4.0)],
+                Stroke::new(1.2, color),
+            );
+        }
+        PaletteCategory::Action => {
+            let c = rect.center();
+            let stroke = Stroke::new(1.4, color);
+            painter.line_segment([egui::pos2(c.x - 4.0, c.y - 3.5), egui::pos2(c.x + 0.5, c.y)], stroke);
+            painter.line_segment([egui::pos2(c.x + 0.5, c.y), egui::pos2(c.x - 4.0, c.y + 3.5)], stroke);
+            painter.line_segment([egui::pos2(c.x + 1.5, c.y + 3.5), egui::pos2(c.x + 5.0, c.y + 3.5)], stroke);
         }
     }
 }

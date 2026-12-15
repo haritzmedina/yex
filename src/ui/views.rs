@@ -9,12 +9,14 @@ use eframe::egui::{
 use egui_extras::{Column, TableBuilder};
 
 use crate::app::YexApp;
+use crate::archive::ArchiveEntry;
 use crate::config::{ColumnSettings, ViewMode};
 use crate::fs_ops::EntryInfo;
 use crate::i18n::Lang;
 use crate::integrations::{self, AvailableIntegrations, IntegrationAction, TerminalShell};
 use crate::state::tab::{
-    ContextAction, Marquee, SortColumn, Tab, TabAction, TabUiOptions, TrashAction, TrashSortColumn,
+    ArchiveAction, ArchiveSortColumn, ContextAction, Marquee, SortColumn, Tab, TabAction,
+    TabUiOptions, TrashAction, TrashSortColumn,
 };
 use crate::thumbnails::{self, ThumbnailCache};
 use crate::trash_bin::{TrashEntry, TrashSize};
@@ -94,6 +96,29 @@ fn paint_trash_entry_visual(
     painter: &egui::Painter,
     rect: egui::Rect,
     entry: &TrashEntry,
+    dark_mode: bool,
+    thumbnails: &mut ThumbnailCache,
+) {
+    if !entry.is_dir
+        && let Some(texture) = thumbnails.file_icon_by_name(ctx, &entry.name, false)
+    {
+        painter.image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return;
+    }
+
+    paint_entry_icon(painter, rect, entry.is_dir, &entry.name, dark_mode);
+}
+
+fn paint_archive_entry_visual(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    entry: &ArchiveEntry,
     dark_mode: bool,
     thumbnails: &mut ThumbnailCache,
 ) {
@@ -719,6 +744,7 @@ impl YexApp {
             integrations: &integrations,
             lang: self.lang,
             trash_busy: self.trash_busy,
+            archive_busy: self.archive_busy,
         };
         let dark_mode = self.dark_mode;
         let content = content_bg(dark_mode);
@@ -931,6 +957,9 @@ impl Tab {
     ) -> Option<TabAction> {
         if self.is_recycle_bin() {
             return self.show_recycle_bin(ui, options, thumbnails);
+        }
+        if self.is_archive() {
+            return self.show_archive(ui, options, thumbnails);
         }
 
         let lang = options.lang;
@@ -1455,6 +1484,368 @@ impl Tab {
         }
 
         trash_action.map(TabAction::Trash)
+    }
+
+    fn show_archive(
+        &mut self,
+        ui: &mut egui::Ui,
+        options: &TabUiOptions<'_>,
+        thumbnails: &mut ThumbnailCache,
+    ) -> Option<TabAction> {
+        let s = options.lang.strings();
+
+        if let Some(action) = self.show_archive_action_bar(ui, options) {
+            return Some(action);
+        }
+        ui.add_space(4.0);
+
+        if self.loading {
+            ui.add_space((ui.available_height() * 0.30).max(24.0));
+            ui.vertical_centered(|ui| {
+                ui.spinner();
+                ui.add_space(6.0);
+                ui.label(RichText::new(s.archive_reading).weak());
+            });
+            return None;
+        }
+
+        if let Some(error) = &self.error {
+            let mut retry = false;
+            let error_color = ui.visuals().error_fg_color;
+            ui.add_space((ui.available_height() * 0.22).max(20.0));
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(s.view_folder_open_error).size(16.0).strong());
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(error).color(error_color)).wrap());
+                ui.add_space(10.0);
+                if ui.button(s.retry).clicked() {
+                    retry = true;
+                }
+            });
+            return retry.then_some(TabAction::Retry);
+        }
+
+        if self.visible.is_empty() {
+            ui.add_space((ui.available_height() * 0.26).max(24.0));
+            ui.vertical_centered(|ui| {
+                let message = if self.filter.trim().is_empty() {
+                    s.archive_empty
+                } else {
+                    s.view_empty_folder
+                };
+                ui.label(RichText::new(message).weak());
+            });
+            return None;
+        }
+
+        self.show_archive_table(ui, options, thumbnails)
+    }
+
+    fn show_archive_action_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        options: &TabUiOptions<'_>,
+    ) -> Option<TabAction> {
+        let s = options.lang.strings();
+        let dark_mode = ui.visuals().dark_mode;
+        let border = border_color(dark_mode);
+        let raised = surface_raised(dark_mode);
+        let has_selection = !self.selected.is_empty();
+        let can_interact = !options.archive_busy && !self.loading && self.archive_index.is_some();
+        let mut action: Option<ArchiveAction> = None;
+
+        egui::Frame::NONE
+            .fill(raised)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 26.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        if ui
+                            .add_enabled(
+                                can_interact && has_selection,
+                                egui::Button::new(
+                                    RichText::new(s.archive_extract_selected).size(12.5),
+                                )
+                                .min_size(Vec2::new(0.0, 24.0)),
+                            )
+                            .clicked()
+                        {
+                            let items = self.selected_archive_inner_paths();
+                            if !items.is_empty() {
+                                action = Some(ArchiveAction::ExtractSelected(items));
+                            }
+                        }
+
+                        if ui
+                            .add_enabled(
+                                can_interact,
+                                egui::Button::new(RichText::new(s.archive_extract_all).size(12.5))
+                                    .min_size(Vec2::new(0.0, 24.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(ArchiveAction::ExtractAll);
+                        }
+
+                        if options.archive_busy {
+                            ui.add_space(4.0);
+                            ui.spinner();
+                            ui.label(RichText::new(s.archive_extracting).size(12.0).weak());
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(s.archive_read_only_badge)
+                                    .size(11.5)
+                                    .weak(),
+                            );
+                        });
+                    },
+                );
+            });
+
+        action.map(TabAction::Archive)
+    }
+
+    fn show_archive_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        options: &TabUiOptions<'_>,
+        thumbnails: &mut ThumbnailCache,
+    ) -> Option<TabAction> {
+        let mut sort_click: Option<ArchiveSortColumn> = None;
+        let mut row_click: Option<(usize, Modifiers)> = None;
+        let mut row_double_click: Option<usize> = None;
+        let mut context_click: Option<(usize, bool)> = None;
+        let mut archive_action: Option<ArchiveAction> = None;
+        let modifiers = ui.input(|input| input.modifiers);
+        let compact = ui.available_width() < 620.0;
+
+        let name_sort = (self.archive_sort_column == ArchiveSortColumn::Name)
+            .then_some(self.archive_sort_ascending);
+        let size_sort = (self.archive_sort_column == ArchiveSortColumn::Size)
+            .then_some(self.archive_sort_ascending);
+        let compressed_sort = (self.archive_sort_column == ArchiveSortColumn::CompressedSize)
+            .then_some(self.archive_sort_ascending);
+        let modified_sort = (self.archive_sort_column == ArchiveSortColumn::Modified)
+            .then_some(self.archive_sort_ascending);
+
+        let content_rect = ui.available_rect_before_wrap();
+        let mut item_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
+        let selection_fill = ui.visuals().selection.bg_fill;
+        let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
+        let table_clip = ui.clip_rect();
+        let table_left = content_rect.left();
+        let table_right = content_rect.right();
+
+        let entries = &self.archive_entries;
+        let scroll_row = if self.scroll_to_selected {
+            self.anchor.as_ref().and_then(|anchor| {
+                self.visible.iter().position(|&index| {
+                    entries
+                        .get(index)
+                        .is_some_and(|entry| &entry.virtual_path == anchor)
+                })
+            })
+        } else {
+            None
+        };
+        let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
+
+        let collect_marquee_rects =
+            self.marquee.is_some() || ui.input(|input| input.pointer.primary_down());
+        let mut table = TableBuilder::new(ui)
+            .id_salt(("yex_archive_table", self.id))
+            .striped(false)
+            .resizable(true)
+            .sense(Sense::click())
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .cell_margin(Margin::symmetric(8, 3))
+            .auto_shrink([false, false])
+            .min_scrolled_height(0.0)
+            .column(
+                Column::remainder()
+                    .at_least(if compact { 180.0 } else { 280.0 })
+                    .clip(true),
+            )
+            .column(Column::initial(if compact { 82.0 } else { 105.0 }).at_least(70.0))
+            .column(Column::initial(if compact { 86.0 } else { 112.0 }).at_least(76.0))
+            .column(Column::initial(if compact { 130.0 } else { 165.0 }).at_least(110.0));
+
+        if scroll_to_top {
+            table = table.vertical_scroll_offset(0.0);
+        } else if let Some(row) = scroll_row {
+            table = table.scroll_to_row(row, Some(Align::Center));
+        }
+
+        let visible = &self.visible;
+        let selected = &self.selected;
+        let s = options.lang.strings();
+
+        table
+            .header(HEADER_HEIGHT, |mut header| {
+                header.col(|ui| {
+                    if trash_sort_header(ui, s.col_name, name_sort, false) {
+                        sort_click = Some(ArchiveSortColumn::Name);
+                    }
+                });
+                header.col(|ui| {
+                    if trash_sort_header(ui, s.col_size, size_sort, true) {
+                        sort_click = Some(ArchiveSortColumn::Size);
+                    }
+                });
+                header.col(|ui| {
+                    if trash_sort_header(ui, s.archive_col_compressed, compressed_sort, true) {
+                        sort_click = Some(ArchiveSortColumn::CompressedSize);
+                    }
+                });
+                header.col(|ui| {
+                    if trash_sort_header(ui, s.col_modified_long, modified_sort, true) {
+                        sort_click = Some(ArchiveSortColumn::Modified);
+                    }
+                });
+            })
+            .body(|body| {
+                body.rows(ROW_HEIGHT, visible.len(), |mut row| {
+                    let visible_position = row.index();
+                    let Some(entry) = visible
+                        .get(visible_position)
+                        .and_then(|&index| entries.get(index))
+                    else {
+                        return;
+                    };
+
+                    let display_name = display_file_name(
+                        &entry.name,
+                        entry.is_dir,
+                        options.hide_known_extensions,
+                    );
+                    let is_selected = selected.contains(&entry.virtual_path);
+
+                    row.col(|ui| {
+                        let row_rect = egui::Rect::from_min_max(
+                            egui::pos2(table_left + 2.0, ui.max_rect().top() + 1.0),
+                            egui::pos2(table_right - 2.0, ui.max_rect().bottom() - 1.0),
+                        );
+                        let fill = if is_selected {
+                            Some(selection_fill)
+                        } else if ui.ctx().rect_contains_pointer(ui.layer_id(), row_rect) {
+                            Some(hover_fill)
+                        } else {
+                            None
+                        };
+                        if let Some(fill) = fill {
+                            ui.ctx()
+                                .layer_painter(ui.layer_id())
+                                .with_clip_rect(table_clip)
+                                .rect_filled(row_rect, egui::CornerRadius::same(4), fill);
+                        }
+
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            paint_archive_entry_visual(
+                                ui.ctx(),
+                                ui.painter(),
+                                icon_rect,
+                                entry,
+                                ui.visuals().dark_mode,
+                                thumbnails,
+                            );
+                            let response = ui.add(
+                                egui::Label::new(display_name.as_str())
+                                    .truncate()
+                                    .selectable(false),
+                            );
+                            response.on_hover_text(entry.inner_path.as_str());
+                        });
+                    });
+
+                    row.col(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if entry.is_dir {
+                                ui.weak("—");
+                            } else {
+                                ui.monospace(format_size(entry.size));
+                            }
+                        });
+                    });
+
+                    row.col(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if entry.is_dir {
+                                ui.weak("—");
+                            } else {
+                                ui.monospace(format_size(entry.compressed_size));
+                            }
+                        });
+                    });
+
+                    row.col(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.monospace(format_optional_datetime(entry.modified));
+                        });
+                    });
+
+                    let response = row.response();
+                    if collect_marquee_rects {
+                        item_rects.push((entry.virtual_path.clone(), response.rect));
+                    }
+                    if response.double_clicked() {
+                        row_double_click = Some(visible_position);
+                    } else if response.clicked() {
+                        row_click = Some((visible_position, modifiers));
+                    }
+                    if response.secondary_clicked() {
+                        context_click = Some((visible_position, is_selected));
+                    }
+
+                    response.context_menu(|ui| {
+                        if let Some(action) = archive_entry_context_menu(
+                            ui,
+                            entry,
+                            is_selected,
+                            selected,
+                            entries,
+                            options,
+                        ) {
+                            archive_action = Some(action);
+                            ui.close();
+                        }
+                    });
+                });
+            });
+
+        self.scroll_to_selected = false;
+        self.handle_marquee(
+            ui,
+            content_rect,
+            &item_rects,
+            content_rect.top() + HEADER_HEIGHT + 2.0,
+        );
+
+        if let Some(column) = sort_click {
+            self.set_archive_sort(column);
+        }
+        if let Some((position, was_selected)) = context_click
+            && !was_selected
+        {
+            self.select_row(position, Modifiers::NONE);
+        }
+        if let Some(position) = row_double_click {
+            return self.activate_row(position);
+        }
+        if let Some((position, modifiers)) = row_click {
+            self.select_row(position, modifiers);
+        }
+
+        archive_action.map(TabAction::Archive)
     }
 
     pub(crate) fn show_entries(
@@ -2775,6 +3166,60 @@ fn trash_sort_header(
         .inner
     };
     response.clicked()
+}
+
+fn archive_entry_context_menu(
+    ui: &mut egui::Ui,
+    entry: &ArchiveEntry,
+    row_is_selected: bool,
+    selected: &HashSet<PathBuf>,
+    entries: &[ArchiveEntry],
+    options: &TabUiOptions<'_>,
+) -> Option<ArchiveAction> {
+    let s = options.lang.strings();
+    let mut action = None;
+    let can_act = !options.archive_busy;
+
+    let collect_inner_paths = || -> Vec<String> {
+        if row_is_selected {
+            entries
+                .iter()
+                .filter(|candidate| selected.contains(&candidate.virtual_path))
+                .map(|candidate| candidate.inner_path.clone())
+                .collect()
+        } else {
+            vec![entry.inner_path.clone()]
+        }
+    };
+
+    if ui.button(s.open).clicked() {
+        action = Some(if entry.is_dir {
+            ArchiveAction::EnterDir(entry.inner_path.clone())
+        } else {
+            ArchiveAction::OpenFile(entry.inner_path.clone())
+        });
+    }
+    ui.separator();
+    if ui
+        .add_enabled(can_act, egui::Button::new(s.ctx_copy))
+        .clicked()
+    {
+        action = Some(ArchiveAction::CopyEntries(collect_inner_paths()));
+    }
+    if ui
+        .add_enabled(can_act, egui::Button::new(s.archive_extract_selected))
+        .clicked()
+    {
+        action = Some(ArchiveAction::ExtractSelected(collect_inner_paths()));
+    }
+    if ui
+        .add_enabled(can_act, egui::Button::new(s.archive_extract_all))
+        .clicked()
+    {
+        action = Some(ArchiveAction::ExtractAll);
+    }
+
+    action
 }
 
 fn trash_entry_context_menu(
