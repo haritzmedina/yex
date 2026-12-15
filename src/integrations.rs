@@ -43,7 +43,7 @@ pub enum IntegrationMessage {
         is_error: bool,
     },
     DefenderFinished {
-        path: PathBuf,
+        paths: Vec<PathBuf>,
         result: Result<String, String>,
     },
 }
@@ -95,15 +95,9 @@ pub enum IntegrationAction {
         exe: PathBuf,
         archive: PathBuf,
     },
-    SevenZipExtractHere {
+    SevenZipExtract {
         exe: PathBuf,
-        archive: PathBuf,
-        destination: PathBuf,
-    },
-    SevenZipExtractTo {
-        exe: PathBuf,
-        archive: PathBuf,
-        destination: PathBuf,
+        jobs: Vec<(PathBuf, PathBuf)>,
     },
     SevenZipAdd {
         exe: PathBuf,
@@ -112,7 +106,7 @@ pub enum IntegrationAction {
     },
     SevenZipAddWizard {
         exe: PathBuf,
-        source: PathBuf,
+        sources: Vec<PathBuf>,
     },
     NotepadPlusPlus {
         exe: PathBuf,
@@ -136,7 +130,7 @@ pub enum IntegrationAction {
     },
     DefenderScan {
         exe: PathBuf,
-        path: PathBuf,
+        paths: Vec<PathBuf>,
     },
 }
 
@@ -144,14 +138,61 @@ pub fn is_archive(path: &Path) -> bool {
     extension_matches(path, &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "iso"])
 }
 
-pub fn is_media(path: &Path) -> bool {
+pub fn is_media(path: &Path, is_mpeg_ts: bool) -> bool {
+    if extension_matches(path, &["ts"]) {
+        return is_mpeg_ts;
+    }
     extension_matches(
         path,
         &[
-            "mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "mp4", "mkv", "avi", "mov",
-            "webm", "wmv", "m4v", "mpg", "mpeg", "ts", "m2ts",
+            "mp4", "mkv", "avi", "mov", "webm", "wmv", "flv", "m4v", "ts", "m2ts",
+            "mp3", "flac", "wav", "ogg", "aac", "m4a", "opus", "wma", "m3u", "m3u8", "pls",
         ],
     )
+}
+
+/// TypeScript and MPEG transport streams share the .ts suffix.
+pub(crate) fn file_is_mpeg_ts(path: &Path) -> bool {
+    use std::io::Read as _;
+
+    if !extension_matches(path, &["ts"]) {
+        return false;
+    }
+    let mut prefix = [0; 412];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut prefix))
+        .is_ok()
+        && [(0, 188), (4, 192), (0, 204)].into_iter().any(|(start, packet)| {
+            (0..3).all(|index| {
+                let header = start + packet * index;
+                prefix[header] == 0x47 && prefix[header + 3] & 0x30 != 0
+            })
+        })
+}
+
+pub fn notepad_editable(path: &Path) -> bool {
+    !is_media(path, false) && !is_archive(path) && !extension_matches(path, &[
+        "exe", "dll", "msi", "sys", "com", "obj", "lib", "so", "dylib", "bin", "lnk",
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "tif", "tiff", "avif", "heic",
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "epub",
+        "cab", "xz", "zst", "tgz", "jar", "woff", "woff2", "ttf", "otf",
+    ])
+}
+
+pub fn vscode_editable(path: &Path) -> bool {
+    extension_matches(path, &[
+        "txt", "md", "markdown", "rst", "org", "adoc", "log", "csv", "tsv",
+        "json", "jsonc", "yaml", "yml", "toml", "xml", "html", "htm", "css", "scss", "sass",
+        "less", "ini", "cfg", "conf", "config", "properties", "env", "editorconfig", "gitignore",
+        "gitattributes", "rs", "c", "h", "cc", "cpp", "cxx", "hpp", "cs", "fs", "vb",
+        "py", "pyw", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "vue", "svelte",
+        "go", "java", "kt", "kts", "scala", "swift", "m", "mm", "rb", "php", "pl", "lua",
+        "ps1", "psm1", "psd1", "bat", "cmd", "sh", "bash", "zsh", "fish", "sql", "graphql",
+        "proto", "tf", "tex", "cmake", "gradle", "lock", "sln", "csproj", "make",
+    ]) || path.file_name().is_some_and(|name| [
+        "Dockerfile", "Containerfile", "Makefile", "Justfile", "README", "LICENSE", "CHANGELOG",
+        ".env", ".editorconfig", ".gitignore", ".gitattributes", ".npmrc", ".prettierrc",
+    ].iter().any(|known| name.eq_ignore_ascii_case(known)))
 }
 
 pub fn archive_stem(path: &Path) -> String {
@@ -341,10 +382,20 @@ fn extension_matches(path: &Path, extensions: &[&str]) -> bool {
 /// Ejecuta una acción de integración. Los errores se envían a la UI como aviso.
 pub fn spawn_action(ctx: egui::Context, tx: Sender<IntegrationMessage>, action: IntegrationAction) {
     thread::spawn(move || {
-        if let IntegrationAction::DefenderScan { exe, path } = &action {
-            let result = run_defender_scan(exe, path);
+        if let IntegrationAction::DefenderScan { exe, paths } = &action {
+            let mut failed = false;
+            let mut details = Vec::new();
+            for path in paths {
+                let detail = run_defender_scan(exe, path).unwrap_or_else(|error| {
+                    failed = true;
+                    error
+                });
+                details.push(format!("{}\n{detail}", path.display()));
+            }
+            let detail = details.join("\n\n");
+            let result = if failed { Err(detail) } else { Ok(detail) };
             let _ = tx.send(IntegrationMessage::DefenderFinished {
-                path: path.clone(),
+                paths: paths.clone(),
                 result,
             });
             ctx.request_repaint();
@@ -366,30 +417,19 @@ fn run_action(action: &IntegrationAction) -> Result<(), String> {
         IntegrationAction::SevenZipOpen { exe, archive } => spawn_command(exe, |command| {
             command.arg(archive);
         }),
-        IntegrationAction::SevenZipExtractHere {
-            exe,
-            archive,
-            destination,
+        IntegrationAction::SevenZipExtract { exe, jobs } => {
+            let errors: Vec<_> = jobs.iter().filter_map(|(archive, destination)| {
+                spawn_command(exe, |command| {
+                    command.arg("x").arg(archive).arg(format!("-o{}", destination.display()));
+                }).err()
+            }).collect();
+            if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
         }
-        | IntegrationAction::SevenZipExtractTo {
-            exe,
-            archive,
-            destination,
-        } => spawn_command(exe, |command| {
-            command
-                .arg("x")
-                .arg(archive)
-                .arg(format!("-o{}", destination.display()));
-        }),
-        IntegrationAction::SevenZipAdd {
-            exe,
-            archive,
-            source,
-        } => spawn_command(exe, |command| {
+        IntegrationAction::SevenZipAdd { exe, archive, source } => spawn_command(exe, |command| {
             command.arg("a").arg(archive).arg(source);
         }),
-        IntegrationAction::SevenZipAddWizard { exe, source } => spawn_command(exe, |command| {
-            command.arg("a").arg("-ad").arg(source);
+        IntegrationAction::SevenZipAddWizard { exe, sources } => spawn_command(exe, |command| {
+            command.arg("a").arg("-ad").args(sources);
         }),
         IntegrationAction::NotepadPlusPlus { exe, file } => spawn_command(exe, |command| {
             command.arg(file);
@@ -474,69 +514,16 @@ fn clean_vscode_target_path(path: &Path) -> PathBuf {
     PathBuf::from(clean)
 }
 
-/// Aplica las reglas estándar de comillas de la línea de comandos de Windows,
-/// duplicando las barras invertidas que preceden a una comilla de cierre.
-fn quote_windows_argument(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len() + 2);
-    quoted.push('"');
-    let mut backslashes = 0usize;
-    for ch in value.chars() {
-        match ch {
-            '\\' => backslashes += 1,
-            '"' => {
-                for _ in 0..(backslashes * 2 + 1) {
-                    quoted.push('\\');
-                }
-                quoted.push('"');
-                backslashes = 0;
-            }
-            other => {
-                for _ in 0..backslashes {
-                    quoted.push('\\');
-                }
-                backslashes = 0;
-                quoted.push(other);
-            }
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        quoted.push('\\');
-    }
-    quoted.push('"');
-    quoted
-}
-
-fn vscode_script_command(script: &Path, target: &Path) -> Command {
-    let script_arg = quote_windows_argument(&script.to_string_lossy());
-    let target_arg = quote_windows_argument(&target.to_string_lossy());
-    let command_line = format!("{script_arg} {target_arg}");
-
-    let mut command = Command::new("cmd.exe");
-    command.args(["/D", "/V:OFF", "/S", "/C"]);
-    #[cfg(windows)]
-    {
-        // `cmd /C` exige envolver toda la orden en un par extra de comillas.
-        command.raw_arg(format!("\"{command_line}\""));
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    {
-        command.arg(command_line);
-    }
-    command
-}
-
 fn spawn_vscode(exe: &Path, target: &Path) -> Result<(), String> {
     let executable = resolve_vscode_executable(exe);
     let clean_target = clean_vscode_target_path(target);
 
-    let mut command = if is_script_executable(&executable) {
-        vscode_script_command(&executable, &clean_target)
-    } else {
-        let mut command = Command::new(&executable);
-        command.arg(&clean_target);
-        command
-    };
+    let mut command = Command::new(&executable);
+    command.arg(&clean_target);
+    #[cfg(windows)]
+    if is_script_executable(&executable) {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
 
     command.spawn().map(|_| ()).map_err(|err| {
         let message = format!(
@@ -683,9 +670,27 @@ mod tests {
         assert!(is_archive(Path::new("copia.ZIP")));
         assert!(is_archive(Path::new("datos.tar.gz")));
         assert!(!is_archive(Path::new("nota.txt")));
-        assert!(is_media(Path::new("video.MKV")));
-        assert!(is_media(Path::new("audio.mp3")));
-        assert!(!is_media(Path::new("imagen.png")));
+        assert!(is_media(Path::new("video.MKV"), false));
+        assert!(is_media(Path::new("audio.mp3"), false));
+        assert!(!is_media(Path::new("imagen.png"), false));
+    }
+
+    #[test]
+    fn distinguishes_mpeg_transport_stream_from_typescript() {
+        let root = temp_dir("transport-stream");
+        let text = root.join("source.ts");
+        let video = root.join("video.ts");
+        let mut packets = [0; 564];
+        for packet in packets.chunks_exact_mut(188) {
+            packet[0] = 0x47;
+            packet[3] = 0x10;
+        }
+        fs::write(&text, b"export const value = 42;").unwrap();
+        fs::write(&video, packets).unwrap();
+        assert!(!is_media(&text, file_is_mpeg_ts(&text)));
+        assert!(is_media(&video, file_is_mpeg_ts(&video)));
+        assert!(vscode_editable(&text));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -751,11 +756,6 @@ mod tests {
             PathBuf::from(r"C:\Program Files\Mi Proyecto")
         );
 
-        assert_eq!(
-            quote_windows_argument(r"C:\Program Files\Mi Proyecto"),
-            r#""C:\Program Files\Mi Proyecto""#
-        );
-        assert_eq!(quote_windows_argument(r"C:\"), r#""C:\\""#);
     }
 
     #[test]

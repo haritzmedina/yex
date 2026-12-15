@@ -1,0 +1,683 @@
+use super::*;
+use serde_json::Value;
+use std::io::Write;
+use std::os::windows::process::CommandExt;
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, SelectObject,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GWL_STYLE, GetWindowLongW, GetWindowRect, HTTOP, IsZoomed, PostMessageW, SMTO_ABORTIFHUNG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, WM_CLOSE,
+    WM_NCHITTEST, WM_NULL, WM_SYSCOMMAND, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
+};
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PrintWindow(hwnd: Hwnd, hdc: Handle, flags: u32) -> Bool;
+    fn GetThreadDesktop(thread: u32) -> Hdesk;
+    fn SetThreadDesktop(desktop: Hdesk) -> Bool;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetExitCodeProcess(process: Handle, code: *mut u32) -> Bool;
+    fn GetCurrentThreadId() -> u32;
+}
+
+const QA_MSG: u32 = 0x8000 + 0x79;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+struct DesktopThread(Hdesk);
+
+impl DesktopThread {
+    fn attach(desktop: Hdesk) -> Self {
+        let original = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        assert_ne!(
+            unsafe { SetThreadDesktop(desktop) },
+            0,
+            "SetThreadDesktop: {}",
+            std::io::Error::last_os_error()
+        );
+        Self(original)
+    }
+}
+
+impl Drop for DesktopThread {
+    fn drop(&mut self) {
+        assert_ne!(unsafe { SetThreadDesktop(self.0) }, 0);
+    }
+}
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn create() -> Self {
+        let path = std::env::temp_dir().join("yex_qa_sandbox");
+        fs::create_dir(&path).expect("create a fresh QA sandbox");
+        let sandbox = Self(path);
+        let root = sandbox.0.join("files");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("Proyecto con espacios")).unwrap();
+        let pins = [root.join("Zebra uno"), root.join("Zebra dos")];
+        for pin in &pins {
+            fs::create_dir(pin).unwrap();
+        }
+        let pins = serde_json::to_string(&pins).unwrap();
+        fs::write(
+            sandbox.0.join("config.toml"),
+            format!(
+                r#"language = "es"
+auto_check_updates = false
+restore_session = false
+hide_known_extensions = false
+favorites = {pins}
+"#
+            ),
+        )
+        .unwrap();
+        for (name, data) in [
+            ("notas.txt", "contenido original"),
+            ("main.rs", "fn main() {}"),
+            ("lote-a.txt", "A"),
+            ("lote-b.txt", "B"),
+        ] {
+            fs::write(root.join(name), data).unwrap();
+        }
+        image::RgbImage::from_pixel(24, 24, image::Rgb([17, 127, 207]))
+            .save(root.join("foto.png"))
+            .unwrap();
+        let ffmpeg = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=32x32:d=0.1",
+                "-c:v",
+                "mpeg4",
+                "-y",
+            ])
+            .arg(root.join("video.mp4"))
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("ffmpeg is required to generate the video fixture");
+        assert!(
+            ffmpeg.status.success(),
+            "ffmpeg: {}",
+            String::from_utf8_lossy(&ffmpeg.stderr)
+        );
+        let mut zip = zip::ZipWriter::new(File::create(root.join("archivo.zip")).unwrap());
+        zip.start_file(
+            "interna/anidada/documento.txt",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"contenido ZIP").unwrap();
+        zip.finish().unwrap();
+        sandbox
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            eprintln!("QA cleanup {}: {error}", self.0.display());
+        }
+    }
+}
+
+struct UiDriver<'a> {
+    window: Hwnd,
+    root: &'a Path,
+    revision: isize,
+}
+
+impl UiDriver<'_> {
+    fn post(&self, code: usize, value: isize) {
+        assert_ne!(unsafe { PostMessageW(self.window, QA_MSG, code, value) }, 0);
+    }
+
+    fn key(&self, vk: isize, ctrl: bool) {
+        self.post(1, vk | if ctrl { 0x100 } else { 0 });
+    }
+
+    fn text(&self, text: &str) {
+        for ch in text.chars() {
+            self.post(2, ch as isize);
+        }
+    }
+
+    fn replace_text(&self, text: &str) {
+        self.key(65, true);
+        self.key(8, false);
+        self.text(text);
+    }
+
+    fn click(&mut self, frame: &Value, label: &str, action: usize) {
+        let point = frame["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|entry| entry[0] == label)
+            .unwrap_or_else(|| panic!("missing label «{label}»: {}", frame["labels"]));
+        let x = point[1].as_f64().unwrap().round() as isize;
+        let y = point[2].as_f64().unwrap().round() as isize;
+        let position = (y << 16) | x;
+        self.post(6, position);
+        self.frame();
+        self.post(action, position);
+    }
+
+    fn capture(&mut self, path: &Path) {
+        if capture_window(self.window, path) {
+            return;
+        }
+        self.revision += 1;
+        let output = self.root.join(format!("egui-{}.png", self.revision));
+        self.post(7, self.revision);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(png) = image::open(&output) {
+                let png = png.into_rgb8();
+                if !has_content(png.as_raw(), png.width() as usize, png.height() as usize) {
+                    break;
+                }
+                fs::copy(&output, path).unwrap();
+                println!("OpenGL framebuffer: {}", path.display());
+                return;
+            }
+            self.frame();
+            thread::sleep(Duration::from_millis(50));
+        }
+        println!("No usable PNG for {}", path.display());
+    }
+
+    fn frame(&mut self) -> Value {
+        self.revision += 1;
+        self.post(0, self.revision);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(bytes) = fs::read(self.root.join("snapshot.json"))
+                && let Ok(frame) = serde_json::from_slice::<Value>(&bytes)
+                && frame["revision"] == self.revision
+            {
+                return frame;
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+        panic!(
+            "no response for frame {} (check hidden-qa release build)",
+            self.revision
+        );
+    }
+
+    fn until(&mut self, reason: &str, predicate: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let frame = self.frame();
+            if predicate(&frame) {
+                return frame;
+            }
+            assert!(Instant::now() < deadline, "{reason}: {frame}");
+            thread::sleep(Duration::from_millis(35));
+        }
+    }
+}
+
+fn label(frame: &Value, text: &str) -> bool {
+    frame["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry[0] == text)
+}
+
+fn window_rect(window: Hwnd) -> RECT {
+    let mut bounds = RECT::default();
+    assert_ne!(unsafe { GetWindowRect(window, &mut bounds) }, 0);
+    bounds
+}
+
+fn send(window: Hwnd, message: u32, param: isize) -> usize {
+    let mut result = 0;
+    assert_ne!(
+        unsafe {
+            SendMessageTimeoutW(
+                window,
+                message,
+                0,
+                param,
+                SMTO_ABORTIFHUNG,
+                1500,
+                &mut result,
+            )
+        },
+        0,
+        "window message {message:#x} timed out"
+    );
+    result
+}
+
+fn has_content(pixels: &[u8], width: usize, height: usize) -> bool {
+    let edge_x = width / 20;
+    let edge_y = height / 20;
+    let mut colors = std::collections::HashSet::new();
+    for row in pixels
+        .chunks_exact(width * 3)
+        .skip(edge_y)
+        .take(height - 2 * edge_y)
+    {
+        for color in row.chunks_exact(3).skip(edge_x).take(width - 2 * edge_x) {
+            colors.insert(color);
+            if colors.len() >= 16 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn capture_window(window: Hwnd, path: &Path) -> bool {
+    let bounds = window_rect(window);
+    let width = bounds.right - bounds.left;
+    let height = bounds.bottom - bounds.top;
+    assert!(width > 0 && height > 0 && width <= 8192 && height <= 8192);
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    let mut bits = ptr::null_mut();
+    let (rendered, pixels) = unsafe {
+        let dc = CreateCompatibleDC(ptr::null_mut());
+        assert!(!dc.is_null());
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            panic!("CreateDIBSection: {}", std::io::Error::last_os_error());
+        }
+        let previous = SelectObject(dc, bitmap);
+        let rendered = PrintWindow(window, dc, 2) != 0; // PW_RENDERFULLCONTENT
+        let pixels = std::slice::from_raw_parts(bits.cast::<[u8; 4]>(), (width * height) as usize)
+            .iter()
+            .flat_map(|&[b, g, r, _]| [r, g, b])
+            .collect::<Vec<_>>();
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        (rendered, pixels)
+    };
+    let nonblack = pixels
+        .chunks_exact(3)
+        .filter(|pixel| pixel.iter().any(|&value| value != 0))
+        .count();
+    let useful = rendered && has_content(&pixels, width as usize, height as usize);
+    if useful {
+        image::save_buffer(
+            path,
+            &pixels,
+            width as u32,
+            height as u32,
+            image::ColorType::Rgb8,
+        )
+        .unwrap();
+    }
+    println!(
+        "PrintWindow {}: ok={rendered}, nonblack={nonblack}, saved={useful}",
+        path.display()
+    );
+    useful
+}
+
+#[test]
+#[ignore = "requires a hidden desktop and a --release --features hidden-qa executable"]
+fn end_to_end_hidden_desktop() {
+    let sandbox = Sandbox::create();
+    let root = &sandbox.0;
+    let files = root.join("files");
+    let exe = std::env::var_os("YEX_QA_EXE").map_or_else(release_exe_path, PathBuf::from);
+    let name = "yex_qa_hidden";
+    let mut desktop = HiddenDesktop::create(name);
+    let started = Instant::now();
+    let process = LaunchedProcess::spawn_with_args(
+        &exe,
+        &[OsStr::new("--qa-hidden"), root.as_os_str()],
+        &mut desktop,
+    );
+    let desktop_thread = DesktopThread::attach(desktop.handle);
+    let deadline = started + Duration::from_secs(20);
+    let window = loop {
+        if let Some(window) = desktop.visible_window(process.pid) {
+            break window;
+        }
+        let status = unsafe { WaitForSingleObject(process.handle, 0) };
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(process.handle, &mut code) };
+        assert!(
+            status != 0 && Instant::now() < deadline,
+            "hidden yex failed to start, exit={code}"
+        );
+        thread::sleep(Duration::from_millis(30));
+    };
+    let style = unsafe { GetWindowLongW(window, GWL_STYLE) } as u32;
+    let required = WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX;
+    assert_eq!(
+        style & required,
+        required,
+        "style={style:#x}: {}",
+        std::io::Error::last_os_error()
+    );
+    let bounds = window_rect(window);
+    assert!(bounds.right - bounds.left >= 1000 && bounds.bottom - bounds.top >= 560);
+    send(window, WM_NULL, 0);
+    println!(
+        "Hidden HWND {:.1} ms, {}×{}, style={style:#x}",
+        started.elapsed().as_secs_f64() * 1000.0,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top
+    );
+
+    let mut ui = UiDriver {
+        window,
+        root,
+        revision: 0,
+    };
+    ui.until("initial folder and titlebar", |f| {
+        label(f, "archivo.zip") && label(f, "ACCESOS RÁPIDOS")
+    });
+    thread::sleep(Duration::from_secs(2));
+    let idle = Instant::now();
+    let cpu_before = process.cpu_time_100ns();
+    thread::sleep(Duration::from_secs(3));
+    let cpu_percent =
+        (process.cpu_time_100ns() - cpu_before) as f64 / 100_000.0 / idle.elapsed().as_secs_f64();
+    let (working, private) = process.memory_mb();
+    println!(
+        "Idle for 3s: CPU {:.3}% of one core, working set {:.2} MiB, private {:.2} MiB",
+        cpu_percent, working, private
+    );
+    assert!(cpu_percent < 0.30);
+    let report = std::env::temp_dir()
+        .join("yex_qa_reports")
+        .join(format!("run-{}", std::process::id()));
+    fs::create_dir_all(&report).unwrap();
+    println!("Reports: {}", report.display());
+    ui.capture(&report.join("01-initial.png"));
+
+    // Native resize hit testing, resize and maximize while the desktop stays inactive.
+    let top = bounds.top + 2;
+    let middle = bounds.left + (bounds.right - bounds.left) / 2;
+    let point = (((top as u16) as u32) << 16) | (middle as u16) as u32;
+    assert_eq!(send(window, WM_NCHITTEST, point as isize), HTTOP as usize);
+    assert_ne!(
+        unsafe {
+            SetWindowPos(
+                window,
+                ptr::null_mut(),
+                0,
+                0,
+                1080,
+                650,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        },
+        0
+    );
+    assert_eq!(window_rect(window).right - window_rect(window).left, 1080);
+    const SC_MAXIMIZE: usize = 0xF030;
+    const SC_RESTORE: usize = 0xF120;
+    assert_ne!(
+        unsafe { PostMessageW(window, WM_SYSCOMMAND, SC_MAXIMIZE, 0) },
+        0
+    );
+    ui.until(
+        "maximize",
+        |f| unsafe { IsZoomed(window) != 0 } && label(f, "ACCESOS RÁPIDOS"),
+    );
+    ui.capture(&report.join("02-maximized.png"));
+    assert_ne!(
+        unsafe { PostMessageW(window, WM_SYSCOMMAND, SC_RESTORE, 0) },
+        0
+    );
+    ui.until("restore", |_| unsafe { IsZoomed(window) == 0 });
+
+    ui.key(75, true);
+    let full = ui.until("Ctrl+K focus", |f| f["palette"]["focus"] == true);
+    assert!(full["palette"]["count"].as_u64().unwrap() >= 10);
+    ui.capture(&report.join("03-palette.png"));
+    ui.text("Zebra");
+    let small = ui.until("filtered palette", |f| f["palette"]["query"] == "Zebra");
+    assert_eq!(small["palette"]["count"], 2);
+    ui.replace_text("");
+    let restored = ui.until("unfiltered palette", |f| f["palette"]["query"] == "");
+    assert_eq!(restored["palette"]["card"], full["palette"]["card"]);
+    assert_eq!(restored["palette"]["edit"], full["palette"]["edit"]);
+    let height = |view: &Value, item: &str| {
+        let r = &view["palette"][item];
+        r[3].as_f64().unwrap() - r[1].as_f64().unwrap()
+    };
+    assert!(height(&full, "card") > height(&small, "card") + 100.0);
+    assert!(height(&full, "edit") > 20.0);
+    println!(
+        "Palette live counts {} → {} → {}, height {:.0} → {:.0} → {:.0}, edit {:.0}",
+        full["palette"]["count"],
+        small["palette"]["count"],
+        restored["palette"]["count"],
+        height(&full, "card"),
+        height(&small, "card"),
+        height(&restored, "card"),
+        height(&full, "edit")
+    );
+    ui.key(27, false);
+    ui.until("close palette", |f| f["palette"].is_null());
+
+    ui.key(75, true);
+    ui.until("palette focus for creating a file", |f| {
+        f["palette"]["focus"] == true
+    });
+    ui.text("nuevo archivo de texto");
+    ui.until("creation command", |f| {
+        f["palette"]["query"] == "nuevo archivo de texto"
+            && f["palette"]["count"].as_u64().unwrap() > 0
+    });
+    ui.key(13, false);
+    ui.until("suggest a unique name", |f| {
+        f["file_input"] == "notas2.txt" && label(f, "notas2.txt")
+    });
+    ui.replace_text("notas.txt");
+    ui.until("type existing file name", |f| {
+        f["file_input"] == "notas.txt"
+    });
+    ui.key(13, false);
+    ui.until("inline duplicate error", |f| {
+        f["file_input"] == "notas.txt" && label(f, "Ya existe en la carpeta")
+    });
+    assert_eq!(
+        fs::read(files.join("notas.txt")).unwrap(),
+        b"contenido original"
+    );
+    ui.capture(&report.join("duplicate-file.png"));
+    ui.key(27, false);
+    let mut frame = ui.until("close create dialog", |f| f["file_input"].is_null());
+
+    for (name, expect) in [
+        ("Proyecto con espacios", [true, false, false, true]),
+        ("main.rs", [true, true, false, false]),
+        ("video.mp4", [false, false, true, false]),
+    ] {
+        ui.click(&frame, name, 4);
+        frame = ui.until("context menu and footer", |f| {
+            label(f, "Propiedades") && label(f, "7-Zip")
+        });
+        for (text, visible) in [
+            "Abrir con VS Code",
+            "Editar con Notepad++",
+            "VLC",
+            "Abrir en Terminal",
+        ]
+        .into_iter()
+        .zip(expect)
+        {
+            assert_eq!(label(&frame, text), visible, "{name}: {text}");
+        }
+        ui.capture(&report.join(format!("menu-{name}.png")));
+        ui.key(27, false);
+        frame = ui.until("dismiss entry context menu", |f| !label(f, "7-Zip"));
+    }
+
+    ui.click(&frame, "lote-a.txt", 3);
+    frame = ui.until("one entry selected", |f| {
+        f["selected_names"] == serde_json::json!(["lote-a.txt"])
+    });
+    ui.click(&frame, "lote-b.txt", 5);
+    frame = ui.until("two entries selected", |f| f["selection"] == 2);
+    ui.click(&frame, "lote-a.txt", 4);
+    frame = ui.until("multi context menu", |f| {
+        label(f, "7-Zip") && label(f, "Analizar con Windows Defender")
+    });
+    for text in [
+        "Abrir",
+        "Abrir con VS Code",
+        "Editar con Notepad++",
+        "VLC",
+        "Abrir en Terminal",
+    ] {
+        assert!(
+            !label(&frame, text),
+            "unexpected multi-selection action {text}"
+        );
+    }
+    ui.capture(&report.join("04-multi-menu.png"));
+    ui.click(&frame, "Propiedades", 3);
+    ui.until("combined properties", |f| f["properties"] == true);
+    ui.key(27, false);
+    ui.frame();
+    ui.key(113, false);
+    frame = ui.until("bulk rename", |f| {
+        f["bulk"] == true && label(f, "Renombrado masivo")
+    });
+    ui.capture(&report.join("05-bulk-rename.png"));
+    ui.click(&frame, "Buscar y reemplazar", 3);
+    frame = ui.until("exclusive find/replace mode", |f| {
+        label(f, "Reemplazar") && !label(f, "Nombre base")
+    });
+    ui.click(&frame, "Renombrar todos", 3);
+    frame = ui.until("exclusive numbering mode", |f| {
+        label(f, "Nombre base") && !label(f, "Reemplazar")
+    });
+    ui.click(&frame, "Ej. Vacaciones", 3);
+    ui.frame();
+    ui.replace_text("LoteQA");
+    frame = ui.until("parentheses preview", |f| label(f, "LoteQA (1).txt"));
+    ui.click(&frame, "Nombre - 1", 3);
+    frame = ui.until("dash preview", |f| label(f, "LoteQA - 1.txt"));
+    ui.click(&frame, "Nombre1", 3);
+    frame = ui.until("plain numbering preview", |f| {
+        label(f, "LoteQA1.txt") && label(f, "LoteQA2.txt")
+    });
+    ui.click(&frame, "Aplicar", 3);
+    ui.until("batch renamed", |_| {
+        files.join("LoteQA1.txt").is_file() && files.join("LoteQA2.txt").is_file()
+    });
+    ui.key(90, true);
+    frame = ui.until("batch undo", |f| {
+        label(f, "lote-a.txt")
+            && label(f, "lote-b.txt")
+            && files.join("lote-a.txt").is_file()
+            && files.join("lote-b.txt").is_file()
+    });
+    assert_eq!(fs::read(files.join("lote-a.txt")).unwrap(), b"A");
+    assert_eq!(fs::read(files.join("lote-b.txt")).unwrap(), b"B");
+
+    ui.click(&frame, "archivo.zip", 3);
+    ui.frame();
+    ui.key(13, false);
+    frame = ui.until("ZIP root", |f| f["archive"] == "" && label(f, "interna"));
+    ui.click(&frame, "interna", 3);
+    ui.frame();
+    ui.key(13, false);
+    frame = ui.until("ZIP folder", |f| {
+        f["archive"] == "interna" && label(f, "anidada")
+    });
+    ui.capture(&report.join("06-zip.png"));
+    ui.click(&frame, "Papelera", 3);
+    ui.until("integrated Recycle Bin", |f| {
+        f["trash"] == true && f["loading"] == false
+    });
+
+    assert_ne!(unsafe { PostMessageW(window, WM_CLOSE, 0, 0) }, 0);
+    assert_eq!(
+        unsafe { WaitForSingleObject(process.handle, 5000) },
+        0,
+        "graceful exit"
+    );
+    let mut code = 1;
+    assert_ne!(unsafe { GetExitCodeProcess(process.handle, &mut code) }, 0);
+    assert_eq!(code, 0);
+    drop(process);
+    drop(desktop_thread);
+    drop(desktop);
+    drop(sandbox);
+    assert!(!std::env::temp_dir().join("yex_qa_sandbox").exists());
+    println!("Clean shutdown, hidden desktop closed and sandbox removed.");
+}
+
+#[test]
+#[ignore = "requires an installed Code.exe via YEX_QA_VSCODE and an interactive Windows session"]
+fn real_code_exe_opens_a_folder_on_hidden_desktop() {
+    let code =
+        PathBuf::from(std::env::var_os("YEX_QA_VSCODE").expect("set YEX_QA_VSCODE to Code.exe"));
+    assert!(code.is_file());
+    let sandbox = Sandbox::create();
+    let folder = sandbox.0.join("files").join("Proyecto con espacios");
+    let profile = sandbox.0.join("vscode-profile");
+    let extensions = sandbox.0.join("vscode-extensions");
+    fs::create_dir_all(profile.join("User")).unwrap();
+    fs::write(
+        profile.join("User/settings.json"),
+        r#"{
+        "telemetry.telemetryLevel": "off",
+        "update.mode": "none",
+        "security.workspace.trust.enabled": false,
+        "workbench.startupEditor": "none"
+    }"#,
+    )
+    .unwrap();
+    let mut desktop = HiddenDesktop::create("yex_qa_hidden");
+    let code = LaunchedProcess::spawn_with_args(
+        &code,
+        &[
+            OsStr::new("--user-data-dir"),
+            profile.as_os_str(),
+            OsStr::new("--extensions-dir"),
+            extensions.as_os_str(),
+            OsStr::new("--disable-extensions"),
+            OsStr::new("--new-window"),
+            folder.as_os_str(),
+        ],
+        &mut desktop,
+    );
+    let desktop_thread = DesktopThread::attach(desktop.handle);
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let window = loop {
+        if let Some(window) = desktop.window_with_title(code.pid, "Proyecto con espacios") {
+            break window;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Code.exe did not display the test folder title"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    println!("Code.exe showed «Proyecto con espacios» within winsta0\\yex_qa_hidden.");
+    assert_ne!(unsafe { PostMessageW(window, WM_CLOSE, 0, 0) }, 0);
+    assert_eq!(unsafe { WaitForSingleObject(code.handle, 8000) }, 0);
+    drop(code);
+    drop(desktop_thread);
+}

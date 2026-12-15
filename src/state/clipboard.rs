@@ -107,7 +107,11 @@ impl YexApp {
     }
 
     pub(crate) fn paste_into(&mut self, target_dir: PathBuf) {
-        if let Some((paths, move_effect)) = native_clipboard::read_file_list() {
+        native_clipboard::spawn_read_file_list(self.ctx.clone(), self.fs_tx.clone(), target_dir);
+    }
+
+    pub(crate) fn complete_paste(&mut self, target_dir: PathBuf, native: Option<(Vec<PathBuf>, bool)>) {
+        if let Some((paths, move_effect)) = native {
             self.drop_paths(paths, target_dir, !move_effect, move_effect);
             return;
         }

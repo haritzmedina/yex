@@ -19,19 +19,31 @@ pub fn is_file_list_available() -> bool {
     clipboard_win::is_format_avail(CF_HDROP)
 }
 
-/// Vacía el portapapeles solo si sigue conteniendo una lista de archivos.
-pub fn clear_file_list_if_present() {
-    if !is_file_list_available() {
-        return;
-    }
-    if let Ok(_clipboard) = Clipboard::new_attempts(10) {
-        let _ = clipboard_win::empty();
-    }
+/// Vacía la lista en segundo plano si el usuario no ha cambiado el portapapeles.
+pub fn spawn_clear_file_list() {
+    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    thread::spawn(move || {
+        if let Ok(_clipboard) = Clipboard::new_attempts(10)
+            && sequence == unsafe { GetClipboardSequenceNumber() }
+            && is_file_list_available()
+        {
+            let _ = clipboard_win::empty();
+        }
+    });
+}
+
+pub fn spawn_read_file_list(ctx: egui::Context, tx: Sender<FsMessage>, target_dir: PathBuf) {
+    thread::spawn(move || {
+        let native = read_file_list();
+        let _ = tx.send(FsMessage::ClipboardRead { target_dir, native });
+        ctx.request_repaint();
+    });
 }
 
 /// Lee una lista de archivos del portapapeles nativo. Devuelve las rutas y si
 /// el origen solicitó moverlas (`DROPEFFECT_MOVE`).
-pub fn read_file_list() -> Option<(Vec<PathBuf>, bool)> {
+fn read_file_list() -> Option<(Vec<PathBuf>, bool)> {
     if !is_file_list_available() {
         return None;
     }

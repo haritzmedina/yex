@@ -202,18 +202,12 @@ pub(crate) struct MenuGroups<T> {
     pub(crate) footer: Vec<T>,
 }
 
-/// La opción «Abrir con VS Code» solo se ofrece en el menú del fondo de la
-/// carpeta (0 seleccionados) o cuando hay exactamente 1 elemento seleccionado.
-pub(crate) fn vscode_menu_visible(selection_count: usize) -> bool {
-    selection_count <= 1
-}
-
-pub(crate) fn entry_menu_spec(
-    entry: &EntryInfo,
+fn entry_menu_spec(
+    selection: &[&EntryInfo],
     integrations: &AvailableIntegrations,
-    selection_count: usize,
 ) -> MenuGroups<EntryMenuItem> {
-    let single_selection = selection_count <= 1;
+    let entry = selection[0];
+    let single_selection = selection.len() == 1;
     let mut primary = Vec::new();
     if single_selection {
         primary.push(EntryMenuItem::Open);
@@ -225,28 +219,29 @@ pub(crate) fn entry_menu_spec(
     }
     primary.push(EntryMenuItem::CopyPath);
 
-    let archive = !entry.is_dir && integrations::is_archive(&entry.path);
-    let has_seven_zip = (archive && integrations.seven_zip_available())
-        || (!archive && integrations.seven_zip_g.is_some());
-
     let mut tools = Vec::new();
-    if has_seven_zip {
+    if integrations.seven_zip_g.is_some()
+        || (single_selection && is_archive_entry(entry) && integrations.seven_zip_available())
+    {
         tools.push(EntryMenuItem::SevenZip);
     }
-    if single_selection && entry.is_dir && integrations.terminal {
-        tools.push(EntryMenuItem::Terminal);
-    }
-    if single_selection && !entry.is_dir && integrations.notepad_plus_plus.is_some() {
-        tools.push(EntryMenuItem::NotepadPlusPlus);
-    }
-    if vscode_menu_visible(selection_count) && integrations.vscode.is_some() {
-        tools.push(EntryMenuItem::VsCode);
-    }
-    if single_selection
-        && (entry.is_dir || integrations::is_media(&entry.path))
-        && integrations.vlc.is_some()
-    {
-        tools.push(EntryMenuItem::Vlc);
+    if single_selection {
+        if entry.is_dir && integrations.terminal {
+            tools.push(EntryMenuItem::Terminal);
+        }
+        if !entry.is_dir && !entry.is_mpeg_ts && integrations.notepad_plus_plus.is_some()
+            && integrations::notepad_editable(&entry.path)
+        {
+            tools.push(EntryMenuItem::NotepadPlusPlus);
+        }
+        if integrations.vscode.is_some()
+            && (entry.is_dir || (!entry.is_mpeg_ts && integrations::vscode_editable(&entry.path)))
+        {
+            tools.push(EntryMenuItem::VsCode);
+        }
+        if !entry.is_dir && integrations.vlc.is_some() && integrations::is_media(&entry.path, entry.is_mpeg_ts) {
+            tools.push(EntryMenuItem::Vlc);
+        }
     }
     if integrations.windows_defender.is_some() {
         tools.push(EntryMenuItem::Defender);
@@ -267,9 +262,7 @@ pub(crate) fn folder_menu_spec(options: &FolderMenuOptions<'_>) -> MenuGroups<Fo
         primary.push(FolderMenuItem::OpenNewWindow);
     }
     primary.push(FolderMenuItem::NewFolder);
-    if options.integrations.notepad_plus_plus.is_some() {
-        primary.push(FolderMenuItem::NewNotepadFile);
-    }
+    primary.push(FolderMenuItem::NewNotepadFile);
     if options.show_refresh {
         primary.push(FolderMenuItem::Refresh);
     }
@@ -282,7 +275,7 @@ pub(crate) fn folder_menu_spec(options: &FolderMenuOptions<'_>) -> MenuGroups<Fo
     if options.integrations.terminal {
         tools.push(FolderMenuItem::Terminal);
     }
-    if vscode_menu_visible(0) && options.integrations.vscode.is_some() {
+    if options.integrations.vscode.is_some() {
         tools.push(FolderMenuItem::VsCode);
     }
 
@@ -643,7 +636,7 @@ pub(crate) fn folder_context_menu(
                 if context_menu_row(
                     ui,
                     ContextMenuIcon::NewFile,
-                    s.ctx_new_notepad_file,
+                    if options.integrations.notepad_plus_plus.is_some() { s.ctx_new_notepad_file } else { s.palette_act_new_text_file },
                     None,
                     false,
                 )
@@ -1244,7 +1237,7 @@ impl Tab {
         let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
 
         let collect_marquee_rects =
-            self.marquee.is_some() || ui.input(|input| input.pointer.primary_down());
+            self.marquee.is_some() || ui.input(|input| input.pointer.primary_pressed() || input.pointer.primary_down());
         let mut table = TableBuilder::new(ui)
             .id_salt(("yex_trash_table", self.id))
             .striped(false)
@@ -1609,7 +1602,7 @@ impl Tab {
         let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
 
         let collect_marquee_rects =
-            self.marquee.is_some() || ui.input(|input| input.pointer.primary_down());
+            self.marquee.is_some() || ui.input(|input| input.pointer.primary_pressed() || input.pointer.primary_down());
         let mut table = TableBuilder::new(ui)
             .id_salt(("yex_archive_table", self.id))
             .striped(false)
@@ -1946,7 +1939,7 @@ impl Tab {
         let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
 
         let collect_marquee_rects =
-            self.marquee.is_some() || ui.input(|input| input.pointer.primary_down());
+            self.marquee.is_some() || ui.input(|input| input.pointer.primary_pressed() || input.pointer.primary_down());
         let mut table = TableBuilder::new(ui)
             .id_salt((
                 "yex_table",
@@ -2289,6 +2282,7 @@ impl Tab {
                             ui,
                             entry,
                             row_is_selected,
+                            entries,
                             selected,
                             &current_dir,
                             options,
@@ -2532,6 +2526,7 @@ impl Tab {
                         ui,
                         entry,
                         row_is_selected,
+                        entries,
                         selected,
                         &current_dir,
                         options,
@@ -2828,6 +2823,7 @@ impl Tab {
                                 ui,
                                 entry,
                                 row_is_selected,
+                                entries,
                                 selected,
                                 &current_dir,
                                 options,
@@ -3256,16 +3252,8 @@ fn entry_kind_label(entry: &EntryInfo, lang: Lang) -> String {
     lang.path_kind_label(&entry.path, entry.is_dir)
 }
 
-fn selected_context_paths(
-    row_is_selected: bool,
-    selected: &HashSet<PathBuf>,
-    row_path: &Path,
-) -> Vec<PathBuf> {
-    if row_is_selected {
-        selected.iter().cloned().collect()
-    } else {
-        vec![row_path.to_path_buf()]
-    }
+fn is_archive_entry(entry: &EntryInfo) -> bool {
+    !entry.is_dir && integrations::is_archive(&entry.path)
 }
 
 pub(crate) fn marquee_selection(
@@ -3287,7 +3275,7 @@ pub(crate) fn entry_integrations_visible(
     entry: &EntryInfo,
     integrations: &AvailableIntegrations,
 ) -> bool {
-    !entry_menu_spec(entry, integrations, 1).tools.is_empty()
+    !entry_menu_spec(&[entry], integrations).tools.is_empty()
 }
 
 #[cfg(test)]
@@ -3299,6 +3287,7 @@ fn entry_context_menu(
     ui: &mut egui::Ui,
     entry: &EntryInfo,
     row_is_selected: bool,
+    entries: &[EntryInfo],
     selected: &HashSet<PathBuf>,
     current_dir: &Path,
     options: &TabUiOptions<'_>,
@@ -3306,14 +3295,14 @@ fn entry_context_menu(
     setup_context_menu_ui(ui);
     let mut action = None;
     let s = options.lang.strings();
-    let selection_count = if row_is_selected {
-        selected.len().max(1)
+    let selection: Vec<_> = if row_is_selected && selected.len() > 1 {
+        entries.iter().filter(|item| selected.contains(&item.path)).collect()
     } else {
-        1
+        vec![entry]
     };
-    let spec = entry_menu_spec(entry, options.integrations, selection_count);
-    let context_paths = || selected_context_paths(row_is_selected, selected, &entry.path);
-    let paste_target = if entry.is_dir {
+    let spec = entry_menu_spec(&selection, options.integrations);
+    let context_paths = || selection.iter().map(|item| item.path.clone()).collect();
+    let paste_target = if selection.len() == 1 && entry.is_dir {
         entry.path.clone()
     } else {
         current_dir.to_path_buf()
@@ -3410,71 +3399,63 @@ fn entry_context_menu(
     // Grupo 2: Herramientas externas detectadas.
     if !spec.tools.is_empty() {
         context_separator(ui);
-        let archive = !entry.is_dir && integrations::is_archive(&entry.path);
         for item in &spec.tools {
             match item {
                 EntryMenuItem::SevenZip => {
                     context_menu_submenu(ui, ContextMenuIcon::Archive, "7-Zip", |ui| {
-                        if archive {
-                            if let Some(exe) = &options.integrations.seven_zip_fm
-                                && ui.button(s.ctx_7z_open).clicked()
-                            {
-                                action = Some(ContextAction::Integration(
-                                    IntegrationAction::SevenZipOpen {
-                                        exe: exe.clone(),
-                                        archive: entry.path.clone(),
-                                    },
-                                ));
-                                ui.close();
-                            }
-                            if let Some(exe) = &options.integrations.seven_zip_g {
-                                if ui.button(s.ctx_7z_extract_here).clicked() {
-                                    action = Some(ContextAction::Integration(
-                                        IntegrationAction::SevenZipExtractHere {
-                                            exe: exe.clone(),
-                                            archive: entry.path.clone(),
-                                            destination: current_dir.to_path_buf(),
-                                        },
-                                    ));
-                                    ui.close();
-                                }
-                                let folder = integrations::archive_stem(&entry.path);
-                                if ui
-                                    .button(options.lang.seven_zip_extract_to(&folder))
-                                    .clicked()
-                                {
-                                    action = Some(ContextAction::Integration(
-                                        IntegrationAction::SevenZipExtractTo {
-                                            exe: exe.clone(),
-                                            archive: entry.path.clone(),
-                                            destination: current_dir.join(folder),
-                                        },
-                                    ));
+                        let archives: Vec<_> = selection.iter().copied()
+                            .filter(|item| is_archive_entry(item)).collect();
+                        if selection.len() == 1 && !archives.is_empty()
+                            && let Some(exe) = &options.integrations.seven_zip_fm
+                            && ui.button(s.ctx_7z_open).clicked()
+                        {
+                            action = Some(ContextAction::Integration(IntegrationAction::SevenZipOpen {
+                                exe: exe.clone(), archive: entry.path.clone(),
+                            }));
+                            ui.close();
+                        }
+                        if let Some(exe) = &options.integrations.seven_zip_g {
+                            if !archives.is_empty() {
+                                let folder = integrations::archive_stem(&archives[0].path);
+                                let extract_here = ui.button(s.ctx_7z_extract_here).clicked();
+                                let extract_to = ui.button(if archives.len() == 1 {
+                                    options.lang.seven_zip_extract_to(&folder)
+                                } else {
+                                    s.ctx_7z_extract_folders.to_owned()
+                                }).clicked();
+                                if extract_here || extract_to {
+                                    let jobs = archives.iter().map(|item| {
+                                        let parent = item.path.parent().unwrap_or(current_dir);
+                                        let destination = if extract_here { parent.to_path_buf() } else {
+                                            parent.join(integrations::archive_stem(&item.path))
+                                        };
+                                        (item.path.clone(), destination)
+                                    }).collect();
+                                    action = Some(ContextAction::Integration(IntegrationAction::SevenZipExtract {
+                                        exe: exe.clone(), jobs,
+                                    }));
                                     ui.close();
                                 }
                             }
-                        } else if let Some(exe) = &options.integrations.seven_zip_g {
-                            let archive_name = integrations::archive_name(&entry.path);
-                            if ui
-                                .button(options.lang.seven_zip_add_to(&archive_name))
-                                .clicked()
-                            {
-                                action = Some(ContextAction::Integration(
-                                    IntegrationAction::SevenZipAdd {
+                            if selection.len() == 1 {
+                                let archive_name = if integrations::is_archive(&entry.path) {
+                                    format!("{}.7z", entry.name)
+                                } else {
+                                    integrations::archive_name(&entry.path)
+                                };
+                                if ui.button(options.lang.seven_zip_add_to(&archive_name)).clicked() {
+                                    action = Some(ContextAction::Integration(IntegrationAction::SevenZipAdd {
                                         exe: exe.clone(),
-                                        archive: current_dir.join(&archive_name),
+                                        archive: entry.path.parent().unwrap_or(current_dir).join(&archive_name),
                                         source: entry.path.clone(),
-                                    },
-                                ));
-                                ui.close();
+                                    }));
+                                    ui.close();
+                                }
                             }
                             if ui.button(s.ctx_7z_add_wizard).clicked() {
-                                action = Some(ContextAction::Integration(
-                                    IntegrationAction::SevenZipAddWizard {
-                                        exe: exe.clone(),
-                                        source: entry.path.clone(),
-                                    },
-                                ));
+                                action = Some(ContextAction::Integration(IntegrationAction::SevenZipAddWizard {
+                                    exe: exe.clone(), sources: context_paths(),
+                                }));
                                 ui.close();
                             }
                         }
@@ -3579,7 +3560,7 @@ fn entry_context_menu(
                         action = Some(ContextAction::Integration(
                             IntegrationAction::DefenderScan {
                                 exe: exe.clone(),
-                                path: entry.path.clone(),
+                                paths: context_paths(),
                             },
                         ));
                     }
@@ -3677,6 +3658,7 @@ mod tests {
             size: 0,
             created: None,
             modified: None,
+            is_mpeg_ts: false,
             relative_location: None,
         }
     }
@@ -3694,7 +3676,7 @@ mod tests {
         };
 
         let file = fake_entry(r"C:\demo\foto.png", false);
-        let file_spec = entry_menu_spec(&file, &all_tools, 1);
+        let file_spec = entry_menu_spec(&[&file], &all_tools);
         assert_eq!(
             file_spec.primary,
             vec![EntryMenuItem::Open, EntryMenuItem::CopyPath]
@@ -3703,15 +3685,13 @@ mod tests {
             file_spec.tools,
             vec![
                 EntryMenuItem::SevenZip,
-                EntryMenuItem::NotepadPlusPlus,
-                EntryMenuItem::VsCode,
                 EntryMenuItem::Defender,
             ]
         );
         assert_eq!(file_spec.footer, vec![EntryMenuItem::Properties]);
 
         let folder = fake_entry(r"C:\demo\proyecto", true);
-        let folder_spec = entry_menu_spec(&folder, &all_tools, 1);
+        let folder_spec = entry_menu_spec(&[&folder], &all_tools);
         assert_eq!(
             folder_spec.primary,
             vec![
@@ -3728,14 +3708,13 @@ mod tests {
                 EntryMenuItem::SevenZip,
                 EntryMenuItem::Terminal,
                 EntryMenuItem::VsCode,
-                EntryMenuItem::Vlc,
                 EntryMenuItem::Defender,
             ]
         );
         assert_eq!(folder_spec.footer, vec![EntryMenuItem::Properties]);
 
         let empty_tools = AvailableIntegrations::default();
-        let minimal_spec = entry_menu_spec(&file, &empty_tools, 1);
+        let minimal_spec = entry_menu_spec(&[&file], &empty_tools);
         assert!(minimal_spec.tools.is_empty());
         assert_eq!(minimal_spec.footer, vec![EntryMenuItem::Properties]);
     }
@@ -3761,6 +3740,7 @@ mod tests {
             spec.primary,
             vec![
                 FolderMenuItem::NewFolder,
+                FolderMenuItem::NewNotepadFile,
                 FolderMenuItem::Refresh,
                 FolderMenuItem::CopyPath,
             ]
@@ -3773,86 +3753,57 @@ mod tests {
     }
 
     #[test]
-    fn vscode_menu_is_visible_only_for_background_or_single_selection() {
-        assert!(vscode_menu_visible(0));
-        assert!(vscode_menu_visible(1));
-        assert!(!vscode_menu_visible(2));
-        assert!(!vscode_menu_visible(5));
-
+    fn context_menu_frames_show_only_applicable_integrations() {
         let integrations = AvailableIntegrations {
-            seven_zip_g: Some(PathBuf::from(r"C:\7z\7zG.exe")),
-            notepad_plus_plus: Some(PathBuf::from(r"C:\npp\notepad++.exe")),
-            vlc: Some(PathBuf::from(r"C:\vlc\vlc.exe")),
-            vscode: Some(PathBuf::from(r"C:\code\Code.exe")),
-            windows_defender: Some(PathBuf::from(r"C:\defender\MpCmdRun.exe")),
+            seven_zip_g: Some("7zG.exe".into()),
+            notepad_plus_plus: Some("notepad++.exe".into()),
+            vlc: Some("vlc.exe".into()),
+            vscode: Some("Code.exe".into()),
+            windows_defender: Some("MpCmdRun.exe".into()),
             terminal: true,
-            ..AvailableIntegrations::default()
+            ..Default::default()
         };
-
-        let file = fake_entry(r"C:\demo\video.mp4", false);
-        let single_file = entry_menu_spec(&file, &integrations, 1);
-        assert!(single_file.primary.contains(&EntryMenuItem::Open));
-        assert!(single_file.tools.contains(&EntryMenuItem::VsCode));
-        assert!(
-            single_file
-                .tools
-                .contains(&EntryMenuItem::NotepadPlusPlus)
-        );
-        assert!(single_file.tools.contains(&EntryMenuItem::Vlc));
-
-        let multi_file = entry_menu_spec(&file, &integrations, 2);
-        assert!(!multi_file.primary.contains(&EntryMenuItem::Open));
-        assert!(multi_file.primary.contains(&EntryMenuItem::CopyPath));
-        assert!(!multi_file.tools.contains(&EntryMenuItem::VsCode));
-        assert!(
-            !multi_file
-                .tools
-                .contains(&EntryMenuItem::NotepadPlusPlus)
-        );
-        assert!(!multi_file.tools.contains(&EntryMenuItem::Vlc));
-        assert!(multi_file.tools.contains(&EntryMenuItem::SevenZip));
-        assert!(multi_file.tools.contains(&EntryMenuItem::Defender));
-        assert_eq!(multi_file.footer, vec![EntryMenuItem::Properties]);
-
-        let folder = fake_entry(r"C:\demo\proyecto", true);
-        let single_folder = entry_menu_spec(&folder, &integrations, 1);
-        assert!(single_folder.primary.contains(&EntryMenuItem::OpenNewTab));
-        assert!(
-            single_folder
-                .primary
-                .contains(&EntryMenuItem::OpenNewWindow)
-        );
-        assert!(single_folder.primary.contains(&EntryMenuItem::TogglePin));
-        assert!(single_folder.tools.contains(&EntryMenuItem::Terminal));
-        assert!(single_folder.tools.contains(&EntryMenuItem::VsCode));
-
-        let multi_folder = entry_menu_spec(&folder, &integrations, 3);
-        assert!(!multi_folder.primary.contains(&EntryMenuItem::Open));
-        assert!(!multi_folder.primary.contains(&EntryMenuItem::OpenNewTab));
-        assert!(
-            !multi_folder
-                .primary
-                .contains(&EntryMenuItem::OpenNewWindow)
-        );
-        assert!(!multi_folder.primary.contains(&EntryMenuItem::TogglePin));
-        assert!(multi_folder.primary.contains(&EntryMenuItem::CopyPath));
-        assert!(!multi_folder.tools.contains(&EntryMenuItem::Terminal));
-        assert!(!multi_folder.tools.contains(&EntryMenuItem::VsCode));
-        assert!(!multi_folder.tools.contains(&EntryMenuItem::Vlc));
-        assert!(multi_folder.tools.contains(&EntryMenuItem::SevenZip));
-        assert!(multi_folder.tools.contains(&EntryMenuItem::Defender));
-        assert_eq!(multi_folder.footer, vec![EntryMenuItem::Properties]);
-
-        let folder_options = FolderMenuOptions {
-            has_clipboard: false,
-            pinned: false,
-            integrations: &integrations,
-            lang: Lang::Es,
-            show_open: false,
-            show_pin: false,
-            show_refresh: true,
-        };
-        let background = folder_menu_spec(&folder_options);
-        assert!(background.tools.contains(&FolderMenuItem::VsCode));
+        let folder = fake_entry(r"C:\demo\proyecto.MP4", true);
+        let video = fake_entry(r"C:\demoideo.mp4", false);
+        let code = fake_entry(r"C:\demo\main.RS", false);
+        // Assert against the menu that is drawn, including ordering and separators.
+        for (entry, multi, expected) in [
+            (&folder, false, [true, false, false, true]),
+            (&video, false, [false, false, true, false]),
+            (&code, false, [true, true, false, false]),
+            (&folder, true, [false, false, false, false]),
+        ] {
+            let entries = [folder.clone(), video.clone(), code.clone()];
+            let selected = if multi { HashSet::from([folder.path.clone(), code.path.clone()]) }
+                else { HashSet::from([entry.path.clone()]) };
+            let lang = Lang::En;
+            let columns = crate::config::ColumnSettings::default();
+            let pinned = HashSet::new();
+            let options = TabUiOptions {
+                lang, integrations: &integrations, columns: &columns, pinned: &pinned,
+                has_clipboard: true, hide_known_extensions: false,
+                view_mode: crate::config::ViewMode::Details, trash_busy: false, archive_busy: false,
+            };
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                entry_context_menu(ui, entry, true, &entries, &selected, Path::new(r"C:\demo"), &options);
+            });
+            output.textures_delta.clear();
+            let mut labels = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                    labels.push(text.galley.text());
+                }
+            }
+            let s = lang.strings();
+            for (label, visible) in [s.ctx_open_with_vscode, s.ctx_edit_notepad, "VLC", s.ctx_open_in_terminal]
+                .into_iter().zip(expected)
+            {
+                assert_eq!(labels.contains(&label), visible, "{label}: {labels:?}");
+            }
+            assert_eq!(labels.contains(&s.open), !multi);
+            assert!(labels.contains(&"7-Zip") && labels.contains(&s.ctx_defender_scan));
+            assert!(labels.ends_with(&[s.properties, "Alt+Enter"]));
+        }
     }
 }

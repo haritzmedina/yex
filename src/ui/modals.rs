@@ -28,7 +28,7 @@ use crate::ui::icons::{
     settings_tab_button,
 };
 use crate::ui::theme::{
-    apply_theme, border_color, card_frame, detect_system_dark, effective_dark, surface_base,
+    apply_theme, border_color, card_frame, effective_dark, surface_base,
     surface_raised, text_edit_bg,
 };
 use crate::updater::{self, UpdateStatus};
@@ -41,27 +41,6 @@ const PALETTE_FRAME_MARGIN: f32 = 10.0;
 const PALETTE_FRAME_STROKE: f32 = 1.0;
 const PALETTE_SEARCH_BOX_HEIGHT: f32 = 36.0;
 const PALETTE_SEARCH_GAP: f32 = 6.0;
-const PALETTE_EMPTY_LIST_HEIGHT: f32 = 64.0;
-
-/// Altura determinista de la lista de resultados para `visible_count` filas
-/// visibles (entre 1 y 8 filas, sin depender de memoria previa de egui).
-pub(crate) fn palette_list_height(visible_count: usize) -> f32 {
-    let rows = visible_count.clamp(1, PALETTE_MAX_VISIBLE_ROWS) as f32;
-    rows * PALETTE_ROW_HEIGHT + (rows - 1.0) * PALETTE_ROW_GAP
-}
-
-/// Altura total de la tarjeta de la paleta calculada en cada frame.
-pub(crate) fn palette_total_height(visible_count: usize, empty: bool) -> f32 {
-    let list_height = if empty {
-        PALETTE_EMPTY_LIST_HEIGHT
-    } else {
-        palette_list_height(visible_count)
-    };
-    2.0 * (PALETTE_FRAME_MARGIN + PALETTE_FRAME_STROKE)
-        + PALETTE_SEARCH_BOX_HEIGHT
-        + PALETTE_SEARCH_GAP
-        + list_height
-}
 
 pub(crate) struct PropertiesState {
     pub(crate) request_id: u64,
@@ -74,7 +53,7 @@ pub(crate) struct PropertiesState {
 }
 
 pub(crate) struct DefenderResultState {
-    pub(crate) path: PathBuf,
+    pub(crate) paths: Vec<PathBuf>,
     pub(crate) result: Result<String, String>,
 }
 
@@ -178,6 +157,8 @@ pub(crate) enum Dialog {
         input: String,
         existing_names_lower: HashSet<String>,
         focus: bool,
+        request_id: Option<u64>,
+        create_error: Option<String>,
     },
     ConnectNetwork {
         input: String,
@@ -416,8 +397,11 @@ impl YexApp {
                         input,
                         existing_names_lower,
                         focus,
+                        request_id,
+                        create_error,
                     } => {
-                        ui.heading(s.dlg_new_notepad_title);
+                        let has_editor = self.available_integrations.notepad_plus_plus.is_some();
+                        ui.heading(if has_editor { s.dlg_new_notepad_title } else { s.palette_act_new_text_file });
                         ui.add_space(2.0);
                         ui.label(RichText::new(s.dlg_create_in).weak());
                         ui.add(
@@ -430,26 +414,29 @@ impl YexApp {
                         );
                         ui.add_space(8.0);
 
-                        let response = ui.add(
+                        let response = ui.add_enabled(request_id.is_none(),
                             egui::TextEdit::singleline(input)
                                 .id_salt("yex_new_file_input")
                                 .desired_width(f32::INFINITY)
                                 .hint_text(s.dlg_new_file_hint)
                                 .background_color(edit_background),
                         );
-                        if *focus {
+                        if *focus && ui.is_visible() {
                             response.request_focus();
                             select_name_range(ui, &response, input, false);
                             *focus = false;
                         }
                         modal_focus.set_first(&response);
 
+                        if response.changed() {
+                            *create_error = None;
+                        }
                         let validation_error = validate_create_name(
                             input,
                             existing_names_lower,
                             s.bulk_rename_conflict_exists,
                         );
-                        if let Some(err) = &validation_error {
+                        if let Some(err) = validation_error.as_ref().or(create_error.as_ref()) {
                             ui.add_space(4.0);
                             let color = ui.visuals().error_fg_color;
                             ui.label(RichText::new(err.as_str()).color(color));
@@ -461,8 +448,8 @@ impl YexApp {
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(
-                                    validation_error.is_none(),
-                                    egui::Button::new(s.dlg_create_and_edit),
+                                    validation_error.is_none() && request_id.is_none(),
+                                    egui::Button::new(if has_editor { s.dlg_create_and_edit } else { s.dlg_create_file }),
                                 )
                                 .clicked()
                             {
@@ -473,7 +460,7 @@ impl YexApp {
                             }
                         });
 
-                        if enter || do_submit {
+                        if request_id.is_none() && (enter || do_submit) {
                             if validation_error.is_none() {
                                 submit = Some(DialogSubmit::NewNotepadFile {
                                     parent: parent.clone(),
@@ -649,7 +636,17 @@ impl YexApp {
         }
 
         if let Some(submit) = submit {
-            self.execute_dialog_submit(submit);
+            if let DialogSubmit::NewNotepadFile { parent, name } = submit {
+                let request = self.execute_create_file(parent, name);
+                if let Dialog::NewNotepadFile { request_id, create_error, .. } = &mut dialog {
+                    *request_id = Some(request);
+                    *create_error = None;
+                }
+                self.dialog = Some(dialog);
+                self.ctx.request_repaint();
+            } else {
+                self.execute_dialog_submit(submit);
+            }
         } else if !cancel {
             self.dialog = Some(dialog);
         }
@@ -663,9 +660,7 @@ impl YexApp {
             DialogSubmit::NewFolder { parent, name } => {
                 self.execute_create_folder(parent, name);
             }
-            DialogSubmit::NewNotepadFile { parent, name } => {
-                self.execute_create_file(parent, name);
-            }
+            DialogSubmit::NewNotepadFile { .. } => unreachable!("creation is tracked by its dialog"),
             DialogSubmit::ConnectNetwork { path, save } => {
                 if save
                     && !self
@@ -1565,8 +1560,14 @@ impl YexApp {
 
         if theme != self.config.theme {
             self.config.theme = theme;
-            if theme == ThemeMode::System {
-                self.system_dark = detect_system_dark();
+            if self.config.theme == crate::config::ThemeMode::System {
+                let ctx = self.ctx.clone();
+                let tx = self.fs_tx.clone();
+                std::thread::spawn(move || {
+                    let dark = crate::ui::theme::detect_system_dark();
+                    let _ = tx.send(crate::fs_ops::FsMessage::SystemThemeRead { dark });
+                    ctx.request_repaint();
+                });
             }
             self.dark_mode = effective_dark(self.config.theme, self.system_dark);
             apply_theme(&self.ctx, self.dark_mode);
@@ -2282,15 +2283,7 @@ impl YexApp {
                 let mut modal_focus = ModalFocus::default();
                 ui.heading("Windows Defender");
                 ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(state.path.display().to_string())
-                            .size(11.5)
-                            .weak(),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(state.path.display().to_string());
+                ui.label(RichText::new(self.lang.count_elements(state.paths.len())).weak());
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -2713,7 +2706,7 @@ impl YexApp {
         let modal = egui::Modal::new(egui::Id::unique("yex_bulk_rename_modal"))
             .backdrop_color(Color32::from_black_alpha(120))
             .show(&self.ctx, |ui| {
-                let modal_focus = ModalFocus::default();
+                let mut modal_focus = ModalFocus::default();
                 ui.set_width(560.0);
 
                 ui.horizontal(|ui| {
@@ -2733,6 +2726,7 @@ impl YexApp {
                 ui.add_space(6.0);
 
                 let mut options_changed = false;
+                let mut mode_changed = false;
 
                 // Selector segmentado de dos modos excluyentes: Renombrar todos | Buscar y reemplazar
                 ui.horizontal(|ui| {
@@ -2752,6 +2746,7 @@ impl YexApp {
                         if ui.add(btn).clicked() && !selected {
                             state.options.mode = mode;
                             state.focus_input = true;
+                            mode_changed = true;
                             options_changed = true;
                         }
                     }
@@ -2772,7 +2767,8 @@ impl YexApp {
                                         .hint_text(s.bulk_rename_base_hint)
                                         .desired_width(f32::INFINITY),
                                 );
-                                if state.focus_input {
+                                modal_focus.set_first(&base_edit);
+                                if state.focus_input && !mode_changed && ui.is_visible() {
                                     base_edit.request_focus();
                                     state.focus_input = false;
                                 }
@@ -2844,7 +2840,8 @@ impl YexApp {
                                         .id_salt("yex_bulk_find_input")
                                         .desired_width(f32::INFINITY),
                                 );
-                                if state.focus_input {
+                                modal_focus.set_first(&find_edit);
+                                if state.focus_input && !mode_changed && ui.is_visible() {
                                     find_edit.request_focus();
                                     state.focus_input = false;
                                 }
@@ -3043,7 +3040,9 @@ impl YexApp {
                     });
                 });
 
-                modal_focus.finish(ui);
+                if !mode_changed && ui.is_visible() {
+                    modal_focus.finish(ui);
+                }
             });
 
         if modal.should_close() {
@@ -3146,318 +3145,268 @@ impl YexApp {
             return;
         };
 
-        let lang = self.lang;
-        let s = lang.strings();
-        let dark_mode = self.dark_mode;
-        let border = border_color(dark_mode);
-        let raised = surface_raised(dark_mode);
-        let style = self.ctx.style_of(if dark_mode {
-            egui::Theme::Dark
-        } else {
-            egui::Theme::Light
-        });
-        let selection_fill = style.visuals.selection.bg_fill;
-        let hover_fill = style.visuals.widgets.hovered.weak_bg_fill;
-        let accent = style.visuals.hyperlink_color;
-        let window_shadow = style.visuals.window_shadow;
-
-        let mut close = false;
-        let mut execute_action: Option<PaletteAction> = None;
-
-        // Navegación por teclado antes de renderizar la lista
-        let escape = self.ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-        let down = self.ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
-        let up = self.ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp));
-        let enter = self.ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-
-        if escape {
-            close = true;
-        }
-        if !state.filtered.is_empty() {
-            if down {
-                state.selected = (state.selected + 1) % state.filtered.len();
-            }
-            if up {
-                state.selected = if state.selected == 0 {
-                    state.filtered.len() - 1
-                } else {
-                    state.selected - 1
-                };
-            }
-            if enter && let Some(&entry_idx) = state.filtered.get(state.selected) {
-                execute_action = Some(state.entries[entry_idx].action.clone());
-            }
-        }
-
-        let screen = self.ctx.content_rect();
-        // Scrim clicable fuera del modal para cerrar al hacer clic fuera
-        egui::Area::new(egui::Id::unique("yex_palette_backdrop"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(&self.ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    egui::CornerRadius::ZERO,
-                    Color32::from_black_alpha(if dark_mode { 110 } else { 70 }),
-                );
-                if resp.clicked() {
-                    close = true;
-                }
-            });
-
-        let palette_width = 540.0_f32.min((screen.width() - 32.0).max(320.0));
-        let top_y = screen.top() + (screen.height() * 0.12).clamp(48.0, 110.0);
-        let left_x = screen.center().x - palette_width * 0.5;
-        let empty_initial = state.filtered.is_empty();
-        let palette_size = egui::vec2(
-            palette_width,
-            palette_total_height(state.filtered.len(), empty_initial),
-        );
-        let inner_width =
-            palette_width - 2.0 * (PALETTE_FRAME_MARGIN + PALETTE_FRAME_STROKE);
-
-        egui::Area::new(egui::Id::unique("yex_palette_card"))
-            .order(egui::Order::Tooltip)
-            .fixed_pos(egui::pos2(left_x, top_y))
-            .show(&self.ctx, |ui| {
-                ui.set_min_size(palette_size);
-                ui.set_max_size(palette_size);
-                egui::Frame::NONE
-                    .fill(raised)
-                    .stroke(Stroke::new(PALETTE_FRAME_STROKE, border))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .shadow(window_shadow)
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(inner_width);
-                        ui.spacing_mut().item_spacing.y = 0.0;
-
-                        // Caja de búsqueda superior
-                        let input_frame = egui::Frame::NONE
-                            .fill(text_edit_bg(dark_mode))
-                            .stroke(Stroke::new(1.0, accent.gamma_multiply(0.85)))
-                            .corner_radius(egui::CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(10, 7));
-
-                        let edit_resp = input_frame
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.set_min_height(
-                                        PALETTE_SEARCH_BOX_HEIGHT - 2.0 * (7.0 + 1.0),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut state.query)
-                                            .id_salt("yex_palette_query")
-                                            .frame(egui::Frame::NONE)
-                                            .font(egui::FontId::proportional(14.0))
-                                            .hint_text(s.palette_placeholder)
-                                            .desired_width(f32::INFINITY),
-                                    )
-                                })
-                                .inner
-                            })
-                            .inner;
-
-                        if state.focus_input {
-                            edit_resp.request_focus();
-                            state.focus_input = false;
-                        }
-                        if edit_resp.changed() {
-                            state.filtered = palette::filter_and_rank(&state.entries, &state.query);
-                            state.selected = 0;
-                        }
-
-                        let empty = state.filtered.is_empty();
-                        let list_height = if empty {
-                            PALETTE_EMPTY_LIST_HEIGHT
-                        } else {
-                            palette_list_height(state.filtered.len())
-                        };
-                        let total_height = palette_total_height(state.filtered.len(), empty);
-                        let content_height = total_height
-                            - 2.0 * (PALETTE_FRAME_MARGIN + PALETTE_FRAME_STROKE);
-                        ui.set_min_size(egui::vec2(inner_width, content_height));
-                        ui.set_max_size(egui::vec2(inner_width, content_height));
-
-                        ui.add_space(PALETTE_SEARCH_GAP);
-
-                        if empty {
-                            ui.add_space(16.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(RichText::new(s.palette_empty).weak().size(13.0));
-                            });
-                            ui.add_space(16.0);
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .id_salt("yex_palette_results")
-                                .min_scrolled_height(list_height)
-                                .max_height(list_height)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = PALETTE_ROW_GAP;
-                                    for (pos, &entry_idx) in state.filtered.iter().enumerate() {
-                                        let entry = &state.entries[entry_idx];
-                                        let is_selected = pos == state.selected;
-                                        let (row_rect, response) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), PALETTE_ROW_HEIGHT),
-                                            Sense::click(),
-                                        );
-
-                                        if is_selected {
-                                            ui.painter().rect_filled(
-                                                row_rect,
-                                                egui::CornerRadius::same(6),
-                                                selection_fill,
-                                            );
-                                            if down || up {
-                                                response.scroll_to_me(Some(Align::Center));
-                                            }
-                                        } else if response.hovered() {
-                                            ui.painter().rect_filled(
-                                                row_rect,
-                                                egui::CornerRadius::same(6),
-                                                hover_fill,
-                                            );
-                                        }
-
-                                        // Icono de categoría a la izquierda
-                                        let icon_rect = egui::Rect::from_center_size(
-                                            egui::pos2(row_rect.left() + 18.0, row_rect.center().y),
-                                            Vec2::splat(16.0),
-                                        );
-                                        let icon_color = if is_selected {
-                                            accent
-                                        } else {
-                                            ui.visuals().weak_text_color()
-                                        };
-                                        paint_palette_icon(
-                                            ui.painter(),
-                                            icon_rect,
-                                            entry.category,
-                                            icon_color,
-                                        );
-
-                                        // Atajo alineado a la derecha
-                                        let mut right_limit = row_rect.right() - 10.0;
-                                        if !entry.shortcut.is_empty() {
-                                            let badge_galley = ui.painter().layout_no_wrap(
-                                                entry.shortcut.to_owned(),
-                                                egui::FontId::monospace(11.0),
-                                                ui.visuals().weak_text_color(),
-                                            );
-                                            let badge_w = badge_galley.size().x + 10.0;
-                                            let badge_rect = egui::Rect::from_center_size(
-                                                egui::pos2(
-                                                    right_limit - badge_w * 0.5,
-                                                    row_rect.center().y,
-                                                ),
-                                                Vec2::new(badge_w, 20.0),
-                                            );
-                                            ui.painter().rect_filled(
-                                                badge_rect,
-                                                egui::CornerRadius::same(4),
-                                                surface_base(dark_mode),
-                                            );
-                                            ui.painter().rect_stroke(
-                                                badge_rect,
-                                                egui::CornerRadius::same(4),
-                                                Stroke::new(1.0, border.gamma_multiply(0.7)),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                            ui.painter().galley(
-                                                egui::pos2(
-                                                    badge_rect.center().x
-                                                        - badge_galley.size().x * 0.5,
-                                                    badge_rect.center().y
-                                                        - badge_galley.size().y * 0.5,
-                                                ),
-                                                badge_galley,
-                                                ui.visuals().weak_text_color(),
-                                            );
-                                            right_limit = badge_rect.left() - 8.0;
-                                        }
-
-                                        // Título y subtítulo
-                                        let text_left = row_rect.left() + 34.0;
-                                        let text_width = (right_limit - text_left).max(40.0);
-                                        let text_clip = egui::Rect::from_min_max(
-                                            egui::pos2(text_left, row_rect.top()),
-                                            egui::pos2(right_limit, row_rect.bottom()),
-                                        );
-                                        let mut title_job = egui::text::LayoutJob::single_section(
-                                            entry.title.clone(),
-                                            egui::TextFormat {
-                                                font_id: egui::FontId::proportional(13.0),
-                                                color: ui.visuals().strong_text_color(),
-                                                ..Default::default()
-                                            },
-                                        );
-                                        title_job.wrap = egui::text::TextWrapping {
-                                            max_width: text_width,
-                                            max_rows: 1,
-                                            break_anywhere: true,
-                                            overflow_character: Some('…'),
-                                        };
-                                        let title_galley = ui.painter().layout_job(title_job);
-                                        ui.painter().with_clip_rect(text_clip).galley(
-                                            egui::pos2(text_left, row_rect.top() + 5.0),
-                                            title_galley,
-                                            ui.visuals().strong_text_color(),
-                                        );
-
-                                        let cat_label = match entry.category {
-                                            PaletteCategory::Tab => s.palette_cat_tab,
-                                            PaletteCategory::Drive => s.palette_cat_drive,
-                                            PaletteCategory::QuickAccess => s.palette_cat_quick,
-                                            PaletteCategory::Recent => s.palette_cat_recent,
-                                            PaletteCategory::Action => s.palette_cat_action,
-                                            PaletteCategory::Option => s.palette_cat_option,
-                                        };
-                                        let sub_text = if entry.subtitle.is_empty() {
-                                            cat_label.to_owned()
-                                        } else {
-                                            format!("{cat_label} · {}", entry.subtitle)
-                                        };
-                                        let mut sub_job = egui::text::LayoutJob::single_section(
-                                            sub_text,
-                                            egui::TextFormat {
-                                                font_id: egui::FontId::proportional(11.5),
-                                                color: ui.visuals().weak_text_color(),
-                                                ..Default::default()
-                                            },
-                                        );
-                                        sub_job.wrap = egui::text::TextWrapping {
-                                            max_width: text_width,
-                                            max_rows: 1,
-                                            break_anywhere: true,
-                                            overflow_character: Some('…'),
-                                        };
-                                        let sub_galley = ui.painter().layout_job(sub_job);
-                                        ui.painter().with_clip_rect(text_clip).galley(
-                                            egui::pos2(text_left, row_rect.top() + 23.0),
-                                            sub_galley,
-                                            ui.visuals().weak_text_color(),
-                                        );
-
-                                        if response.clicked() {
-                                            execute_action = Some(entry.action.clone());
-                                        }
-                                    }
-                                });
-                        }
-                    });
-            });
-
-        if let Some(action) = execute_action {
+        let modal = draw_palette(&self.ctx, &mut state, self.lang, self.dark_mode);
+        if modal.should_close() {
+            self.ctx.memory_mut(|mem| mem.surrender_focus(egui::Id::unique("yex_palette_query")));
+            self.restore_view_focus();
+        } else if let Some(action) = modal.inner {
+            self.ctx.memory_mut(|mem| mem.surrender_focus(egui::Id::unique("yex_palette_query")));
+            self.restore_view_focus();
             self.execute_palette_action(action);
-            return;
-        }
-
-        if !close {
+        } else {
             self.palette = Some(state);
         }
     }
+}
+
+fn draw_palette(
+    ctx: &egui::Context,
+    state: &mut PaletteState,
+    lang: Lang,
+    dark_mode: bool,
+) -> egui::ModalResponse<Option<PaletteAction>> {
+    let s = lang.strings();
+    let border = border_color(dark_mode);
+    let screen = ctx.content_rect();
+    let width = 540.0_f32.min(screen.width() - 24.0).max(0.0);
+    let top = screen.top() + (screen.height() * 0.1).clamp(12.0, 80.0);
+    let margin = PALETTE_FRAME_MARGIN + PALETTE_FRAME_STROKE;
+    let available = (screen.bottom() - top - 12.0 - 2.0 * margin
+        - PALETTE_SEARCH_BOX_HEIGHT - PALETTE_SEARCH_GAP).max(0.0);
+    let visible_rows = (((available + PALETTE_ROW_GAP)
+        / (PALETTE_ROW_HEIGHT + PALETTE_ROW_GAP)) as usize)
+        .clamp(1, PALETTE_MAX_VISIBLE_ROWS);
+    let edit_id = egui::Id::unique("yex_palette_query");
+    let id = egui::Id::unique("yex_palette_card");
+    let area = egui::Area::new(id)
+        .kind(egui::UiKind::Modal)
+        .order(egui::Order::Foreground)
+        .sense(Sense::hover())
+        .fixed_pos(egui::pos2(screen.center().x - width * 0.5, top))
+        .default_size(egui::vec2(width, 0.0))
+        .constrain(false)
+        .fade_in(false);
+
+    egui::Modal::new(id)
+        .area(area)
+        .backdrop_color(Color32::from_black_alpha(if dark_mode { 110 } else { 70 }))
+        .frame(egui::Frame::NONE
+            .fill(surface_raised(dark_mode))
+            .stroke(Stroke::new(PALETTE_FRAME_STROKE, border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .shadow(ctx.style_of(if dark_mode { egui::Theme::Dark } else { egui::Theme::Light }).visuals.window_shadow)
+            .inner_margin(Margin::same(PALETTE_FRAME_MARGIN as i8)))
+        .show(ctx, |ui| {
+            let inner_width = (width - 2.0 * margin).max(0.0);
+            ui.set_width(inner_width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let accent = ui.visuals().hyperlink_color;
+            let selection_fill = ui.visuals().selection.bg_fill;
+            let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
+            let (down, up, enter) = ui.input_mut(|input| (
+                input.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                input.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                input.consume_key(egui::Modifiers::NONE, Key::Enter),
+            ));
+            let reset_scroll = state.focus_input;
+            if state.focus_input && ui.is_visible() {
+                ui.memory_mut(|mem| mem.request_focus(edit_id));
+                state.focus_input = false;
+            }
+            let edit = ui.add_sized([inner_width, PALETTE_SEARCH_BOX_HEIGHT],
+                egui::TextEdit::singleline(&mut state.query)
+                    .id(edit_id)
+                    .margin(Margin::symmetric(10, 7))
+                    .background_color(text_edit_bg(dark_mode))
+                    .font(egui::FontId::proportional(14.0))
+                    .hint_text(s.palette_placeholder));
+            if edit.changed() {
+                state.filtered = palette::filter_and_rank(&state.entries, &state.query);
+                state.selected = 0;
+            }
+
+            let result_count = state.filtered.len();
+            ui.add_space(PALETTE_SEARCH_GAP);
+            if result_count == 0 {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(s.palette_empty).weak().size(13.0));
+                    ui.add_space(12.0);
+                });
+                return None;
+            }
+
+            if down {
+                state.selected = (state.selected + 1) % result_count;
+            }
+            if up {
+                state.selected = (state.selected + result_count - 1) % result_count;
+            }
+            let mut action = enter.then(|| state.entries[state.filtered[state.selected]].action.clone());
+            let rows = result_count.min(visible_rows) as f32;
+            let height = (rows * (PALETTE_ROW_HEIGHT + PALETTE_ROW_GAP) - PALETTE_ROW_GAP)
+                .min(available);
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt("yex_palette_results")
+                .min_scrolled_height(height)
+                .max_height(height)
+                .auto_shrink([false, false]);
+            if reset_scroll || edit.changed() {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = PALETTE_ROW_GAP;
+                for (pos, &entry_idx) in state.filtered.iter().enumerate() {
+                    let entry = &state.entries[entry_idx];
+                    let is_selected = pos == state.selected;
+                    let (row_rect, response) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), PALETTE_ROW_HEIGHT),
+                        Sense::click(),
+                    );
+
+                    if is_selected {
+                        ui.painter().rect_filled(
+                            row_rect,
+                            egui::CornerRadius::same(6),
+                            selection_fill,
+                        );
+                        if down || up {
+                            response.scroll_to_me(Some(Align::Center));
+                        }
+                    } else if response.hovered() {
+                        ui.painter().rect_filled(
+                            row_rect,
+                            egui::CornerRadius::same(6),
+                            hover_fill,
+                        );
+                    }
+
+                    // Icono de categoría a la izquierda
+                    let icon_rect = egui::Rect::from_center_size(
+                        egui::pos2(row_rect.left() + 18.0, row_rect.center().y),
+                        Vec2::splat(16.0),
+                    );
+                    let icon_color = if is_selected {
+                        accent
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    paint_palette_icon(
+                        ui.painter(),
+                        icon_rect,
+                        entry.category,
+                        icon_color,
+                    );
+
+                    // Atajo alineado a la derecha
+                    let mut right_limit = row_rect.right() - 10.0;
+                    if !entry.shortcut.is_empty() {
+                        let badge_galley = ui.painter().layout_no_wrap(
+                            entry.shortcut.to_owned(),
+                            egui::FontId::monospace(11.0),
+                            ui.visuals().weak_text_color(),
+                        );
+                        let badge_w = badge_galley.size().x + 10.0;
+                        let badge_rect = egui::Rect::from_center_size(
+                            egui::pos2(
+                                right_limit - badge_w * 0.5,
+                                row_rect.center().y,
+                            ),
+                            Vec2::new(badge_w, 20.0),
+                        );
+                        ui.painter().rect_filled(
+                            badge_rect,
+                            egui::CornerRadius::same(4),
+                            surface_base(dark_mode),
+                        );
+                        ui.painter().rect_stroke(
+                            badge_rect,
+                            egui::CornerRadius::same(4),
+                            Stroke::new(1.0, border.gamma_multiply(0.7)),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                badge_rect.center().x
+                                    - badge_galley.size().x * 0.5,
+                                badge_rect.center().y
+                                    - badge_galley.size().y * 0.5,
+                            ),
+                            badge_galley,
+                            ui.visuals().weak_text_color(),
+                        );
+                        right_limit = badge_rect.left() - 8.0;
+                    }
+
+                    // Título y subtítulo
+                    let text_left = row_rect.left() + 34.0;
+                    let text_width = (right_limit - text_left).max(40.0);
+                    let text_clip = egui::Rect::from_min_max(
+                        egui::pos2(text_left, row_rect.top()),
+                        egui::pos2(right_limit, row_rect.bottom()),
+                    );
+                    let mut title_job = egui::text::LayoutJob::single_section(
+                        entry.title.clone(),
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(13.0),
+                            color: ui.visuals().strong_text_color(),
+                            ..Default::default()
+                        },
+                    );
+                    title_job.wrap = egui::text::TextWrapping {
+                        max_width: text_width,
+                        max_rows: 1,
+                        break_anywhere: true,
+                        overflow_character: Some('…'),
+                    };
+                    let title_galley = ui.painter().layout_job(title_job);
+                    ui.painter().with_clip_rect(text_clip).galley(
+                        egui::pos2(text_left, row_rect.top() + 5.0),
+                        title_galley,
+                        ui.visuals().strong_text_color(),
+                    );
+
+                    let cat_label = match entry.category {
+                        PaletteCategory::Tab => s.palette_cat_tab,
+                        PaletteCategory::Drive => s.palette_cat_drive,
+                        PaletteCategory::QuickAccess => s.palette_cat_quick,
+                        PaletteCategory::Recent => s.palette_cat_recent,
+                        PaletteCategory::Action => s.palette_cat_action,
+                        PaletteCategory::Option => s.palette_cat_option,
+                    };
+                    let sub_text = if entry.subtitle.is_empty() {
+                        cat_label.to_owned()
+                    } else {
+                        format!("{cat_label} · {}", entry.subtitle)
+                    };
+                    let mut sub_job = egui::text::LayoutJob::single_section(
+                        sub_text,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(11.5),
+                            color: ui.visuals().weak_text_color(),
+                            ..Default::default()
+                        },
+                    );
+                    sub_job.wrap = egui::text::TextWrapping {
+                        max_width: text_width,
+                        max_rows: 1,
+                        break_anywhere: true,
+                        overflow_character: Some('…'),
+                    };
+                    let sub_galley = ui.painter().layout_job(sub_job);
+                    ui.painter().with_clip_rect(text_clip).galley(
+                        egui::pos2(text_left, row_rect.top() + 23.0),
+                        sub_galley,
+                        ui.visuals().weak_text_color(),
+                    );
+
+                    if response.clicked() {
+                        action = Some(entry.action.clone());
+                    }
+                }
+            });
+            action
+        })
 }
 
 pub(crate) struct BulkRenameState {
@@ -3560,32 +3509,60 @@ fn paint_palette_icon(
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn palette_height_recovers_base_after_short_search() {
-        let base_height = palette_total_height(10, false);
-        assert_eq!(
-            palette_list_height(10),
-            palette_list_height(PALETTE_MAX_VISIBLE_ROWS)
-        );
-        assert_eq!(
-            palette_list_height(PALETTE_MAX_VISIBLE_ROWS),
-            PALETTE_MAX_VISIBLE_ROWS as f32 * PALETTE_ROW_HEIGHT
-                + (PALETTE_MAX_VISIBLE_ROWS as f32 - 1.0) * PALETTE_ROW_GAP
-        );
-
-        let two_results_height = palette_total_height(2, false);
-        assert!(two_results_height < base_height);
-        assert_eq!(
-            palette_list_height(2),
-            2.0 * PALETTE_ROW_HEIGHT + PALETTE_ROW_GAP
-        );
-
-        assert_eq!(palette_total_height(10, false), base_height);
-        assert_eq!(palette_total_height(12, false), base_height);
-        assert_eq!(palette_list_height(1), PALETTE_ROW_HEIGHT);
+    fn palette_frames_keep_search_visible_and_restore_eight_rows() {
+        let ctx = egui::Context::default();
+        let mut state = PaletteState::new((0..10).map(|row| {
+            let title = if row < 2 { format!("Zebra {row}") } else { format!("Other {row}") };
+            PaletteEntry::new(title, "Subtitle", "", PaletteCategory::Action, PaletteAction::NewTab)
+        }).collect());
+        let mut frame = |events| {
+            let mut rects = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 650.0))),
+                events,
+                ..Default::default()
+            }, |ui| {
+                let modal = draw_palette(ui.ctx(), &mut state, Lang::En, true);
+                let edit = ctx.read_response(egui::Id::unique("yex_palette_query")).unwrap();
+                rects = Some((modal.response.rect, edit.rect, edit.has_focus(), state.filtered.len()));
+            });
+            output.textures_delta.clear();
+            (rects.unwrap(), output)
+        };
+        frame(vec![]);
+        let ((large, edit, focused, count), output) = frame(vec![]);
+        assert!(focused);
+        assert!(edit.height() > 20.0 && large.contains_rect(edit));
+        assert_eq!(count, 10);
+        let subtitles: Vec<_> = output.shapes.iter().filter_map(|shape| {
+            match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text().contains("Subtitle")
+                    && shape.clip_rect.contains_rect(text.galley.rect.translate(text.pos.to_vec2())) => Some(text.pos.y),
+                _ => None,
+            }
+        }).collect();
+        assert_eq!(subtitles.len(), 8);
+        assert!(subtitles.iter().all(|&y| y > edit.bottom()));
+        let ((small, edit_small, _, count), _) = frame(vec![egui::Event::Text("Zebra".into())]);
+        assert_eq!(count, 2);
+        assert_eq!(edit, edit_small);
+        assert!((large.height() - small.height() - 6.0 * (PALETTE_ROW_HEIGHT + PALETTE_ROW_GAP)).abs() < 1.0,
+            "large={large:?}, small={small:?}");
+        let ((restored, edit_restored, _, count), _) = frame(vec![egui::Event::Key {
+            key: Key::A, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() },
+        }, egui::Event::Key {
+            key: Key::Backspace, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(count, 10);
+        assert_eq!(restored, large);
+        assert_eq!(edit_restored, edit);
     }
 }

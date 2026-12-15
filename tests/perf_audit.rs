@@ -33,12 +33,10 @@ const DESKTOP_CREATEWINDOW: u32 = 0x0002;
 const DESKTOP_ENUMERATE: u32 = 0x0040;
 const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
 const DESKTOP_READOBJECTS: u32 = 0x0001;
-const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
 const GENERIC_ALL_DESKTOP: u32 = DESKTOP_CREATEWINDOW
     | DESKTOP_ENUMERATE
     | DESKTOP_WRITEOBJECTS
-    | DESKTOP_READOBJECTS
-    | DESKTOP_SWITCHDESKTOP;
+    | DESKTOP_READOBJECTS;
 
 const GR_GDIOBJECTS: u32 = 0;
 const GR_USEROBJECTS: u32 = 1;
@@ -133,6 +131,7 @@ unsafe extern "system" {
     ) -> Bool;
     fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
     fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+    fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, max: i32) -> i32;
     fn GetGuiResources(h_process: Handle, ui_flags: u32) -> u32;
 }
 
@@ -178,9 +177,10 @@ fn wide_null(value: impl AsRef<OsStr>) -> Vec<u16> {
         .collect()
 }
 
-struct EnumState {
+struct EnumState<'a> {
     target_pid: u32,
-    found_visible: bool,
+    title: &'a str,
+    window: Hwnd,
 }
 
 unsafe extern "system" fn enum_desktop_proc(hwnd: Hwnd, lparam: isize) -> Bool {
@@ -190,8 +190,12 @@ unsafe extern "system" fn enum_desktop_proc(hwnd: Hwnd, lparam: isize) -> Bool {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
     if pid == state.target_pid && unsafe { IsWindowVisible(hwnd) } != 0 {
-        state.found_visible = true;
-        return 0;
+        let mut title = [0u16; 128];
+        let length = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+        if String::from_utf16_lossy(&title[..length.max(0) as usize]).contains(state.title) {
+            state.window = hwnd;
+            return 0;
+        }
     }
     1
 }
@@ -247,15 +251,21 @@ impl HiddenDesktop {
         };
         assert!(
             !handle.is_null(),
-            "CreateDesktopW falló para el escritorio oculto «{name}»"
+            "CreateDesktopW falló para el escritorio oculto «{name}»: {}",
+            std::io::Error::last_os_error()
         );
-        Self { name_wide, handle }
+        Self { name_wide: wide_null(format!(r"winsta0\{name}")), handle }
     }
 
-    fn has_visible_window(&self, pid: u32) -> bool {
+    fn visible_window(&self, pid: u32) -> Option<Hwnd> {
+        self.window_with_title(pid, "yex")
+    }
+
+    fn window_with_title(&self, pid: u32, title: &str) -> Option<Hwnd> {
         let mut state = EnumState {
             target_pid: pid,
-            found_visible: false,
+            title,
+            window: ptr::null_mut(),
         };
         unsafe {
             EnumDesktopWindows(
@@ -264,7 +274,7 @@ impl HiddenDesktop {
                 (&mut state as *mut EnumState) as isize,
             );
         }
-        state.found_visible
+        (!state.window.is_null()).then_some(state.window)
     }
 }
 
@@ -284,7 +294,22 @@ struct LaunchedProcess {
 
 impl LaunchedProcess {
     fn spawn_in_desktop(exe: &Path, folder: &Path, desktop: &mut HiddenDesktop) -> Self {
-        let mut cmd_wide = wide_null(format!("\"{}\" \"{}\"", exe.display(), folder.display()));
+        Self::spawn_with_args(exe, &[folder.as_os_str()], desktop)
+    }
+
+    fn spawn_with_args(exe: &Path, args: &[&OsStr], desktop: &mut HiddenDesktop) -> Self {
+        // The arguments are fixed switches or Windows file paths with no final separator.
+        let mut cmd = std::ffi::OsString::new();
+        for arg in std::iter::once(exe.as_os_str()).chain(args.iter().copied()) {
+            if !cmd.is_empty() {
+                cmd.push(" ");
+            }
+            cmd.push("\"");
+            cmd.push(arg);
+            cmd.push("\"");
+        }
+        let mut cmd_wide = wide_null(cmd);
+        let exe_wide = wide_null(exe);
         let si = StartupInfoW {
             cb: std::mem::size_of::<StartupInfoW>() as u32,
             lp_reserved: ptr::null_mut(),
@@ -313,7 +338,7 @@ impl LaunchedProcess {
         };
         let ok = unsafe {
             CreateProcessW(
-                ptr::null(),
+                exe_wide.as_ptr(),
                 cmd_wide.as_mut_ptr(),
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -325,7 +350,7 @@ impl LaunchedProcess {
                 &mut pi,
             )
         };
-        assert!(ok != 0, "CreateProcessW falló al lanzar {}", exe.display());
+        assert!(ok != 0, "CreateProcessW falló al lanzar {}: {}", exe.display(), std::io::Error::last_os_error());
         Self {
             handle: pi.h_process,
             thread_handle: pi.h_thread,
@@ -508,7 +533,7 @@ fn perf_audit_hidden_desktop_and_benchmarks() {
     let mut ready_ms = None;
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if desktop.has_visible_window(proc.pid) {
+        if desktop.visible_window(proc.pid).is_some() {
             ready_ms = Some(startup_t0.elapsed().as_secs_f64() * 1000.0);
             break;
         }
@@ -691,3 +716,7 @@ fn perf_audit_hidden_desktop_and_benchmarks() {
         "posible fuga de USER Objects en reposo"
     );
 }
+
+#[cfg(feature = "hidden-qa")]
+#[path = "hidden_qa/suite.rs"]
+mod hidden_qa;

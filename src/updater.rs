@@ -271,8 +271,19 @@ fn strip_bullet(line: &str) -> Option<&str> {
 
 fn clean_inline_markdown(text: &str) -> String {
     let text = strip_autolink_brackets(&replace_markdown_links(text));
-    let text = text.replace("**", "").replace("__", "").replace('`', "");
-    text.trim().to_owned()
+    let mut cleaned = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(open) = rest.find('`') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('`') else {
+            break;
+        };
+        cleaned.push_str(&rest[..open].replace("**", "").replace("__", ""));
+        cleaned.push_str(&after_open[..close]);
+        rest = &after_open[close + 1..];
+    }
+    cleaned.push_str(&rest.replace("**", "").replace("__", ""));
+    cleaned.trim().to_owned()
 }
 
 fn strip_autolink_brackets(text: &str) -> String {
@@ -754,6 +765,12 @@ mod tests {
         assert!(!cleaned.contains("**"));
         assert!(!cleaned.contains("###"));
         assert!(!cleaned.contains("- fix"));
+    }
+
+    #[test]
+    fn release_notes_keep_punctuation_inside_code() {
+        let raw = "- **Fix** `__init__` and `a ** b`";
+        assert_eq!(clean_release_notes(raw), "• Fix __init__ and a ** b");
     }
 
     #[test]

@@ -1,7 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -55,6 +54,9 @@ const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
 const DEBOUNCE_REPAINT: Duration = Duration::from_millis(50);
 
 pub struct YexApp {
+    home_dir: PathBuf,
+    #[cfg(feature = "hidden-qa")]
+    qa_snapshot: Option<isize>,
     pub(crate) ctx: egui::Context,
     pub(crate) config: Config,
     pub(crate) tabs: Vec<Tab>,
@@ -139,24 +141,43 @@ pub struct YexApp {
     pub(crate) ui_suspended: Arc<AtomicBool>,
 }
 
+pub(crate) struct Startup {
+    config: Config,
+    quick_links: Vec<QuickLink>,
+    home_dir: PathBuf,
+    system_dark: bool,
+    system_lang: Lang,
+}
+
+impl Startup {
+    pub(crate) fn load() -> Self {
+        Self {
+            config: Config::load(),
+            quick_links: default_quick_links(),
+            home_dir: user_home().or_else(|| env::current_dir().ok()).unwrap_or_else(|| PathBuf::from(r"C:\")),
+            system_dark: detect_system_dark(),
+            system_lang: Lang::detect_system(),
+        }
+    }
+}
+
 impl YexApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         initial_path: Option<PathBuf>,
         initial_select: Option<PathBuf>,
         system_fonts: crate::ui::fonts::SystemFonts,
+        startup: Startup,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
         crate::ui::fonts::install(&ctx, system_fonts);
         let file_watcher = FileWatcher::new(&ctx).ok();
-        let config = Config::load();
+        let Startup { config, quick_links, home_dir, system_dark, system_lang } = startup;
         let restore_session = initial_path.is_none()
             && config.restore_session
             && !config.last_session_tabs.is_empty();
         let session_tabs = config.last_session_tabs.clone();
-        let system_dark = detect_system_dark();
         let dark_mode = effective_dark(config.theme, system_dark);
-        let system_lang = Lang::detect_system();
         let lang = Lang::resolve(config.language, system_lang);
         apply_theme(&ctx, dark_mode);
 
@@ -177,10 +198,12 @@ impl YexApp {
             });
 
         let hwnd_raw = hwnd.unwrap_or(0);
-        let titlebar_hit_test = win_frame::install(hwnd_raw, dark_mode);
+        let titlebar_hit_test = win_frame::install(#[cfg(feature = "hidden-qa")] &ctx, hwnd_raw, dark_mode);
         let app_icon = load_app_icon_texture(&ctx);
 
         let mut app = Self {
+            #[cfg(feature = "hidden-qa")]
+            qa_snapshot: None,
             ctx,
             config,
             tabs: Vec::new(),
@@ -197,7 +220,8 @@ impl YexApp {
             native_drag_active: false,
             dragging_tab: None,
             tab_drag_delta: 0.0,
-            quick_links: default_quick_links(),
+            quick_links,
+            home_dir,
             favorites,
             notice: None,
             dark_mode,
@@ -265,7 +289,7 @@ impl YexApp {
             ui_suspended: Arc::new(AtomicBool::new(false)),
         };
 
-        let initial = initial_path.unwrap_or_else(initial_directory);
+        let initial = initial_path.unwrap_or_else(|| app.home_dir.clone());
         app.open_new_tab(initial);
         if let Some(select) = initial_select
             && let Some(tab) = app.tabs.first_mut()
@@ -276,6 +300,20 @@ impl YexApp {
             fs_ops::spawn_filter_session_tabs(app.ctx.clone(), app.fs_tx.clone(), session_tabs);
         }
         app.request_drives();
+        #[cfg(feature = "hidden-qa")]
+        if let Some(config) = crate::hidden_qa::config_path() {
+            let missing = config.with_file_name("qa-only-missing-integrations");
+            app.available_integrations = AvailableIntegrations {
+                seven_zip_fm: Some(missing.join("7zFM.exe")),
+                seven_zip_g: Some(missing.join("7zG.exe")),
+                vlc: Some(missing.join("vlc.exe")),
+                vscode: Some(missing.join("Code.exe")),
+                notepad_plus_plus: Some(missing.join("notepad++.exe")),
+                windows_defender: Some(missing.join("MpCmdRun.exe")),
+                terminal: true,
+            };
+            return app;
+        }
         app.refresh_available_integrations();
         app.start_integration_detection(false);
         if app.config.auto_check_updates && !updater::is_packaged_msix() {
@@ -312,7 +350,7 @@ impl YexApp {
             .tabs
             .get(self.active_tab)
             .and_then(|tab| tab.current_dir().map(Path::to_path_buf))
-            .unwrap_or_else(initial_directory);
+            .unwrap_or_else(|| self.home_dir.clone());
         self.open_new_tab(path);
     }
 
@@ -942,8 +980,14 @@ impl YexApp {
                         });
                     }
                 }
-                FsMessage::FileCreated { path, result } => match result {
+                FsMessage::FileCreated { request_id, path, result } => {
+                    let matching_dialog = matches!(&self.dialog, Some(Dialog::NewNotepadFile { request_id: Some(current), .. }) if *current == request_id);
+                    match result {
                     Ok(()) => {
+                        if matching_dialog {
+                            self.dialog = None;
+                            self.restore_view_focus();
+                        }
                         let name = path
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
@@ -962,8 +1006,28 @@ impl YexApp {
                             });
                         }
                     }
-                    Err(error) => self.set_error(error),
-                },
+                    Err(error) => {
+                        let duplicate = error.kind() == std::io::ErrorKind::AlreadyExists;
+                        let message = if duplicate {
+                            self.lang.strings().bulk_rename_conflict_exists.to_owned()
+                        } else {
+                            error.to_string()
+                        };
+                        if matching_dialog && let Some(Dialog::NewNotepadFile {
+                            request_id, input, create_error, existing_names_lower, ..
+                        }) = &mut self.dialog {
+                            *request_id = None;
+                            *create_error = Some(message);
+                            if duplicate {
+                                existing_names_lower.insert(input.trim().to_lowercase());
+                            }
+                        } else {
+                            self.set_error(message);
+                        }
+                    }
+                    }
+                }
+
                 FsMessage::OperationProgress {
                     op_id,
                     done,
@@ -1051,7 +1115,7 @@ impl YexApp {
                                 self.file_clipboard = None;
                             }
                             if operation.clear_native_file_list_on_success {
-                                native_clipboard::clear_file_list_if_present();
+                                native_clipboard::spawn_clear_file_list();
                                 self.file_clipboard = None;
                             }
                         }
@@ -1085,7 +1149,7 @@ impl YexApp {
                             self.file_clipboard = None;
                         }
                         if operation.clear_native_file_list_on_success {
-                            native_clipboard::clear_file_list_if_present();
+                            native_clipboard::spawn_clear_file_list();
                             self.file_clipboard = None;
                         }
                         if !operation.prune_clipboard_paths.is_empty()
@@ -1140,6 +1204,24 @@ impl YexApp {
                     }
                     self.refresh_tabs_for_dirs(&refresh_dirs);
                 }
+                FsMessage::SystemThemeRead { dark } => {
+                    self.system_dark = dark;
+                    if self.config.theme == ThemeMode::System && self.dark_mode != dark {
+                        self.dark_mode = dark;
+                        apply_theme(&self.ctx, dark);
+                        win_frame::apply_dark_mode(self.window_hwnd, dark);
+                    }
+                }
+                FsMessage::TabDetached { tab_id } => {
+                    if self.tabs.len() > 1
+                        && let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id)
+                    {
+                        self.close_tab(index);
+                    }
+                }
+                FsMessage::ClipboardRead { target_dir, native } => {
+                    self.complete_paste(target_dir, native);
+                }
                 FsMessage::Notice { text, is_error } => {
                     self.notice = Some(Notice { text, is_error });
                 }
@@ -1164,9 +1246,9 @@ impl YexApp {
                 IntegrationMessage::Notice { text, is_error } => {
                     self.set_notice(text, is_error);
                 }
-                IntegrationMessage::DefenderFinished { path, result } => {
+                IntegrationMessage::DefenderFinished { paths, result } => {
                     self.defender_scanning = false;
-                    self.defender_result = Some(DefenderResultState { path, result });
+                    self.defender_result = Some(DefenderResultState { paths, result });
                 }
             }
         }
@@ -2130,6 +2212,8 @@ impl YexApp {
             input: suggested,
             existing_names_lower,
             focus: true,
+            request_id: None,
+            create_error: None,
         });
     }
 
@@ -2156,8 +2240,11 @@ impl YexApp {
         fs_ops::spawn_create_folder(self.ctx.clone(), self.fs_tx.clone(), op_id, parent, name);
     }
 
-    pub(crate) fn execute_create_file(&mut self, parent: PathBuf, name: String) {
-        fs_ops::spawn_create_file(self.ctx.clone(), self.fs_tx.clone(), parent, name);
+    pub(crate) fn execute_create_file(&mut self, parent: PathBuf, name: String) -> u64 {
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        fs_ops::spawn_create_file(self.ctx.clone(), self.fs_tx.clone(), request_id, parent, name);
+        request_id
     }
 
     pub(crate) fn pinned_path_keys(&self) -> HashSet<String> {
@@ -2219,9 +2306,7 @@ impl YexApp {
             ContextAction::NewNotepadFile { parent } => self.open_new_notepad_file_dialog(parent),
             ContextAction::OpenNewTab { path } => self.open_new_tab(path),
             ContextAction::OpenNewWindow { path } => {
-                if let Err(error) = open_new_window(&path) {
-                    self.set_error(error);
-                }
+                fs_ops::spawn_new_window(self.ctx.clone(), self.fs_tx.clone(), path, None);
             }
             ContextAction::TogglePin(path) => self.toggle_pin(path),
             ContextAction::Properties(paths) => self.open_properties(paths),
@@ -2307,7 +2392,7 @@ impl YexApp {
             let parent = archive_path
                 .parent()
                 .map(Path::to_path_buf)
-                .unwrap_or_else(initial_directory);
+                .unwrap_or_else(|| self.home_dir.clone());
             let stem = archive_path
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -2391,18 +2476,11 @@ impl YexApp {
         let toggle_palette = self
             .ctx
             .input_mut(|input| input.consume_key(Modifiers::CTRL, Key::K));
-        if toggle_palette
-            && self.dialog.is_none()
-            && !self.settings_open
-            && self.properties.is_none()
-            && self.smb_login.is_none()
-            && self.conflicts.is_empty()
-            && self.close_confirmation.is_none()
-            && self.bulk_rename.is_none()
-            && self.extract_archive.is_none()
-        {
+        if toggle_palette && (self.palette.is_some() || !self.overlay_open()) {
             if self.palette.is_some() {
                 self.palette = None;
+                self.ctx.memory_mut(|mem| mem.surrender_focus(egui::Id::unique("yex_palette_query")));
+                self.restore_view_focus();
             } else {
                 self.open_palette();
             }
@@ -2446,10 +2524,8 @@ impl YexApp {
                 .active()
                 .current_dir()
                 .map(Path::to_path_buf)
-                .unwrap_or_else(initial_directory);
-            if let Err(error) = open_new_window(&path) {
-                self.set_error(error);
-            }
+                .unwrap_or_else(|| self.home_dir.clone());
+            fs_ops::spawn_new_window(self.ctx.clone(), self.fs_tx.clone(), path, None);
         }
         if close_tab {
             let index = self.active_tab;
@@ -3442,9 +3518,6 @@ impl YexApp {
 
         // 1. Pestañas abiertas
         for (idx, tab) in self.tabs.iter().enumerate() {
-            if idx == self.active_tab && self.tabs.len() == 1 {
-                continue;
-            }
             let title = tab.title(lang);
             let sub = match &tab.location {
                 TabLocation::Path(path) => path.display().to_string(),
@@ -3490,7 +3563,7 @@ impl YexApp {
         // 3. Acceso rápido, favoritos y Papelera
         for link in &self.quick_links {
             entries.push(PaletteEntry::new(
-                link.label.clone(),
+                crate::ui::sidebar::quick_link_label(link, lang),
                 link.path.display().to_string(),
                 "",
                 PaletteCategory::QuickAccess,
@@ -3547,22 +3620,17 @@ impl YexApp {
             PaletteCategory::Option,
             PaletteAction::SetThemeDark(false),
         ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_view_details,
-            s.toolbar_view_mode,
-            "vista detalles tabla lista details view table",
-            "",
-            PaletteCategory::Option,
-            PaletteAction::SetViewMode(ViewMode::Details),
-        ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_view_grid,
-            s.toolbar_view_mode,
-            "vista iconos cuadricula miniaturas grid icons thumbnails",
-            "",
-            PaletteCategory::Option,
-            PaletteAction::SetViewMode(ViewMode::LargeIcons),
-        ));
+        for (mode, keywords) in [
+            (ViewMode::Details, "vista detalles tabla details view table"),
+            (ViewMode::List, "vista lista list view"),
+            (ViewMode::SmallIcons, "vista iconos pequeños small icons"),
+            (ViewMode::LargeIcons, "vista iconos cuadricula miniaturas grid large icons thumbnails"),
+        ] {
+            entries.push(PaletteEntry::with_keywords(
+                lang.view_mode_label(mode), s.toolbar_view_mode, keywords,
+                "", PaletteCategory::Option, PaletteAction::SetViewMode(mode),
+            ));
+        }
         entries.push(PaletteEntry::with_keywords(
             s.palette_act_toggle_hidden,
             s.settings_tab_files,
@@ -3627,54 +3695,54 @@ impl YexApp {
             PaletteCategory::Action,
             PaletteAction::Reload,
         ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_new_text_file,
-            "",
-            "nuevo archivo texto crear file txt notas",
-            "",
-            PaletteCategory::Action,
-            PaletteAction::NewTextFile,
-        ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_new_folder,
-            "",
-            "nueva carpeta crear folder mkdir",
-            "Ctrl+Shift+N",
-            PaletteCategory::Action,
-            PaletteAction::NewFolder,
-        ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_sort_name,
-            "",
-            "ordenar nombre sort name",
-            "",
-            PaletteCategory::Action,
-            PaletteAction::SortBy(SortColumn::Name),
-        ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_sort_size,
-            "",
-            "ordenar tamano size",
-            "",
-            PaletteCategory::Action,
-            PaletteAction::SortBy(SortColumn::Size),
-        ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_sort_modified,
-            "",
-            "ordenar fecha modificacion date modified",
-            "",
-            PaletteCategory::Action,
-            PaletteAction::SortBy(SortColumn::Modified),
-        ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_sort_kind,
-            "",
-            "ordenar tipo extension kind type",
-            "",
-            PaletteCategory::Action,
-            PaletteAction::SortBy(SortColumn::Kind),
-        ));
+        if self.active().current_dir().is_some() {
+            entries.push(PaletteEntry::with_keywords(
+                s.palette_act_new_text_file,
+                "",
+                "nuevo archivo texto crear file txt notas",
+                "",
+                PaletteCategory::Action,
+                PaletteAction::NewTextFile,
+            ));
+            entries.push(PaletteEntry::with_keywords(
+                s.palette_act_new_folder,
+                "",
+                "nueva carpeta crear folder mkdir",
+                "Ctrl+Shift+N",
+                PaletteCategory::Action,
+                PaletteAction::NewFolder,
+            ));
+        }
+        let sort_options = [
+            (s.palette_act_sort_name, "ordenar nombre sort name", SortColumn::Name),
+            (s.palette_act_sort_size, "ordenar tamano size", SortColumn::Size),
+            (s.palette_act_sort_modified, "ordenar fecha modificacion date modified", SortColumn::Modified),
+            (s.palette_act_sort_created, "ordenar fecha creacion date created", SortColumn::Created),
+            (s.palette_act_sort_kind, "ordenar tipo extension kind type", SortColumn::Kind),
+        ];
+        for (label, keywords, column) in sort_options {
+            let tab = self.active();
+            let applicable = if tab.is_recycle_bin() {
+                matches!(column, SortColumn::Name | SortColumn::Size)
+            } else if tab.is_archive() {
+                matches!(column, SortColumn::Name | SortColumn::Size | SortColumn::Modified)
+            } else {
+                true
+            };
+            if applicable {
+                entries.push(PaletteEntry::with_keywords(
+                    label, "", keywords, "", PaletteCategory::Action, PaletteAction::SortBy(column),
+                ));
+            }
+        }
+        for (label, section) in [
+            (s.settings_tab_files, SettingsSection::Files),
+            (s.settings_tab_integrations, SettingsSection::Integrations),
+            (s.settings_tab_quick_access, SettingsSection::QuickAccess),
+        ] {
+            entries.push(PaletteEntry::new(label, s.toolbar_settings, "", PaletteCategory::Option,
+                PaletteAction::OpenSettings(Some(section))));
+        }
         entries.push(PaletteEntry::with_keywords(
             s.palette_act_settings,
             "",
@@ -3774,10 +3842,8 @@ impl YexApp {
                     .active()
                     .current_dir()
                     .map(Path::to_path_buf)
-                    .unwrap_or_else(initial_directory);
-                if let Err(error) = open_new_window(&path) {
-                    self.set_error(error);
-                }
+                    .unwrap_or_else(|| self.home_dir.clone());
+                fs_ops::spawn_new_window(self.ctx.clone(), self.fs_tx.clone(), path, None);
             }
             PaletteAction::OpenTerminalHere => {
                 let dir = self
@@ -3789,7 +3855,7 @@ impl YexApp {
                             .archive_location()
                             .and_then(|(arch, _)| arch.parent().map(Path::to_path_buf))
                     })
-                    .unwrap_or_else(initial_directory);
+                    .unwrap_or_else(|| self.home_dir.clone());
                 self.run_integration_action(IntegrationAction::Terminal {
                     dir,
                     shell: integrations::TerminalShell::PowerShell,
@@ -3808,9 +3874,23 @@ impl YexApp {
                 }
             }
             PaletteAction::SortBy(column) => {
-                let idx = self.active_tab;
-                if !self.tabs[idx].is_recycle_bin() && !self.tabs[idx].is_archive() {
-                    self.tabs[idx].set_sort(column);
+                use crate::state::tab::{ArchiveSortColumn, TrashSortColumn};
+                let tab = self.active_mut();
+                if tab.is_recycle_bin() {
+                    match column {
+                        SortColumn::Name => tab.set_trash_sort(TrashSortColumn::Name),
+                        SortColumn::Size => tab.set_trash_sort(TrashSortColumn::Size),
+                        _ => {}
+                    }
+                } else if tab.is_archive() {
+                    match column {
+                        SortColumn::Name => tab.set_archive_sort(ArchiveSortColumn::Name),
+                        SortColumn::Size => tab.set_archive_sort(ArchiveSortColumn::Size),
+                        SortColumn::Modified => tab.set_archive_sort(ArchiveSortColumn::Modified),
+                        _ => {}
+                    }
+                } else {
+                    tab.set_sort(column);
                 }
             }
             PaletteAction::OpenSettings(section) => {
@@ -4002,6 +4082,11 @@ impl YexApp {
 }
 
 impl eframe::App for YexApp {
+    #[cfg(feature = "hidden-qa")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        crate::hidden_qa::feed(ctx, input, &mut self.qa_snapshot);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let minimized = self
             .ctx
@@ -4051,6 +4136,10 @@ impl eframe::App for YexApp {
             self.restore_view_focus();
         }
         self.sync_file_watcher();
+        #[cfg(feature = "hidden-qa")]
+        if let Some(revision) = self.qa_snapshot.take() {
+            crate::hidden_qa::publish(self, revision);
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -4123,23 +4212,6 @@ pub(crate) struct PreviewState {
 pub(crate) struct Notice {
     pub(crate) text: String,
     pub(crate) is_error: bool,
-}
-
-fn initial_directory() -> PathBuf {
-    user_home()
-        .or_else(|| env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("C:\\"))
-}
-
-/// Inicia otra instancia de yex en la carpeta indicada.
-pub(crate) fn open_new_window(path: &Path) -> Result<(), String> {
-    let exe = env::current_exe()
-        .map_err(|err| format!("No se pudo localizar el ejecutable de yex: {err}"))?;
-    Command::new(exe)
-        .arg(path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("No se pudo abrir una ventana nueva: {err}"))
 }
 
 fn status_divider(ui: &mut egui::Ui, color: Color32) {
@@ -4269,6 +4341,7 @@ mod tests {
             size: 0,
             created: None,
             modified: None,
+            is_mpeg_ts: false,
             relative_location: None,
         }
     }
@@ -4299,7 +4372,7 @@ mod tests {
             ..Default::default()
         };
         assert!(entry_integrations_visible(&video, &vlc));
-        assert!(entry_integrations_visible(&folder, &vlc));
+        assert!(!entry_integrations_visible(&folder, &vlc));
         assert!(!entry_integrations_visible(&text, &vlc));
 
         let notepad = AvailableIntegrations {
@@ -4481,6 +4554,7 @@ mod tests {
             size: 25,
             created: None,
             modified: None,
+            is_mpeg_ts: false,
             relative_location: Some("docs".to_owned()),
         }];
         tab.rebuild_order();

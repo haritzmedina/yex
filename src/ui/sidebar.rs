@@ -225,7 +225,7 @@ fn sidebar_drive_row(
     response
 }
 
-fn quick_link_label(link: &QuickLink, lang: Lang) -> &str {
+pub(crate) fn quick_link_label(link: &QuickLink, lang: Lang) -> &str {
     let s = lang.strings();
     match link.icon {
         LinkIcon::Home => s.sidebar_home,

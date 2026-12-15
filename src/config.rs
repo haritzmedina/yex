@@ -263,6 +263,10 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
 }
 
 pub fn config_path() -> PathBuf {
+    #[cfg(feature = "hidden-qa")]
+    if let Some(path) = crate::hidden_qa::config_path() {
+        return path;
+    }
     let base = dirs::config_dir()
         .or_else(|| env::var_os("APPDATA").map(PathBuf::from))
         .or_else(|| {

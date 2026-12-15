@@ -3,6 +3,7 @@
 //! y ejecución segura de cadenas de renombrado en hilo worker.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -262,73 +263,65 @@ fn replace_text(input: &str, find: &str, replace: &str, case_sensitive: bool) ->
 pub(crate) fn execute_batch_rename(
     pairs: &[(PathBuf, PathBuf)],
 ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    let effective: Vec<(PathBuf, PathBuf)> = pairs
-        .iter()
-        .filter(|(from, to)| from != to)
-        .cloned()
-        .collect();
-    if effective.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .unwrap_or_default()
+        .as_nanos();
     let pid = std::process::id();
+    let mut staged = Vec::new();
 
-    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(effective.len());
-    for (idx, (from, to)) in effective.iter().enumerate() {
-        let Some(parent) = from.parent() else {
-            rollback_staged(&staged);
-            return Err(format!("Ruta sin carpeta padre: {}", from.display()));
-        };
-        let temp_path = unique_temp_path(parent, pid, stamp, idx);
-        if let Err(err) = fs::rename(from, &temp_path) {
-            rollback_staged(&staged);
-            return Err(format!(
-                "No se pudo renombrar «{}»: {err}",
-                from.display()
-            ));
+    for (idx, (from, to)) in pairs.iter().filter(|(from, to)| from != to).enumerate() {
+        let temp = from.with_file_name(format!(".yex-ren-{pid}-{stamp}-{idx}.tmp"));
+        if let Err(error) = rename_without_replacing(from, &temp) {
+            let mut message = format!("No se pudo renombrar «{}»: {error}", from.display());
+            restore_staged(&staged, &mut message);
+            return Err(message);
         }
-        staged.push((from.clone(), temp_path, to.clone()));
+        staged.push((from.clone(), temp, to.clone()));
     }
 
-    let mut completed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
     for (idx, (from, temp, to)) in staged.iter().enumerate() {
-        if let Err(err) = fs::rename(temp, to) {
-            for (done_from, done_to) in completed.iter().rev() {
-                let _ = fs::rename(done_to, done_from);
+        if let Err(error) = rename_without_replacing(temp, to) {
+            let mut message = format!(
+                "No se pudo renombrar «{}» a «{}»: {error}", from.display(), to.display()
+            );
+            // First free the original names held by destinations in a chain or cycle.
+            for (_, done_temp, done_to) in staged[..idx].iter().rev() {
+                restore_path(done_to, done_temp, &mut message);
             }
-            for (rem_from, rem_temp, _) in staged[idx..].iter().rev() {
-                let _ = fs::rename(rem_temp, rem_from);
-            }
-            return Err(format!(
-                "No se pudo renombrar «{}» a «{}»: {err}",
-                from.display(),
-                to.display()
-            ));
+            restore_staged(&staged, &mut message);
+            return Err(message);
         }
-        completed.push((from.clone(), to.clone()));
     }
 
-    Ok(completed)
+    Ok(staged.into_iter().map(|(from, _, to)| (from, to)).collect())
 }
 
-fn rollback_staged(staged: &[(PathBuf, PathBuf, PathBuf)]) {
+fn restore_staged(staged: &[(PathBuf, PathBuf, PathBuf)], message: &mut String) {
     for (from, temp, _) in staged.iter().rev() {
-        let _ = fs::rename(temp, from);
+        restore_path(temp, from, message);
     }
 }
 
-fn unique_temp_path(parent: &Path, pid: u32, stamp: u128, idx: usize) -> PathBuf {
-    for attempt in 0u32..1000 {
-        let candidate = parent.join(format!(".yex-ren-{pid}-{stamp}-{idx}-{attempt}.tmp"));
-        if !candidate.exists() {
-            return candidate;
-        }
+fn restore_path(current: &Path, original: &Path, message: &mut String) {
+    if let Err(error) = rename_without_replacing(current, original) {
+        use std::fmt::Write as _;
+        let _ = write!(message, "\n{} → {}: {error}", current.display(), original.display());
     }
-    parent.join(format!(".yex-ren-{pid}-{stamp}-{idx}.tmp"))
+}
+
+fn rename_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let from = wide(from);
+    let to = wide(to);
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 pub(crate) fn spawn_batch_rename(
@@ -451,6 +444,27 @@ mod tests {
         );
         assert_eq!(rows[1].new_name, "final_B.txt");
         assert_eq!(rows[1].status, BulkRenameStatus::Changed);
+    }
+
+    #[test]
+    fn failed_batch_restores_chain_and_preserves_a_new_destination() {
+        let dir = std::env::temp_dir().join(format!("yex-rename-rollback-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let c = dir.join("c");
+        let occupied = dir.join("occupied");
+        for (path, data) in [(&a, b"A"), (&b, b"B"), (&c, b"C"), (&occupied, b"D")] {
+            fs::write(path, data).unwrap();
+        }
+        let result = execute_batch_rename(&[(a.clone(), b.clone()), (b.clone(), c.clone()),
+            (c.clone(), occupied.clone())]);
+        assert!(result.is_err());
+        for (path, data) in [(&a, b"A"), (&b, b"B"), (&c, b"C"), (&occupied, b"D")] {
+            assert_eq!(fs::read(path).unwrap(), data);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

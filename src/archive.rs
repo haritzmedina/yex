@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{ Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread;
@@ -266,7 +266,7 @@ pub(crate) fn spawn_open_entry(
 ) {
     thread::spawn(move || {
         let result = extract_single_to_temp(&archive_path, &inner_path)
-            .and_then(|extracted| open::that_detached(&extracted).map_err(|err| err.to_string()));
+            .and_then(|extracted| crate::shell::open_path_native(&extracted));
         let _ = tx.send(ArchiveMessage::Opened {
             error: result.err(),
         });
@@ -564,8 +564,13 @@ pub(crate) fn extract_entries(
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|err| err.to_string())?;
             }
-            let mut out = File::create(&out_path).map_err(|err| err.to_string())?;
-            io::copy(&mut entry, &mut out).map_err(|err| err.to_string())?;
+            let mut out = File::options().write(true).create_new(true).open(&out_path)
+                .map_err(|err| format!("{}: {err}", out_path.display()))?;
+            if let Err(error) = io::copy(&mut entry, &mut out) {
+                drop(out);
+                let _ = fs::remove_file(&out_path);
+                return Err(format!("{}: {error}", out_path.display()));
+            }
             extracted += 1;
         }
     }
@@ -579,8 +584,7 @@ fn safe_join(base: &Path, relative: &str) -> Option<PathBuf> {
         if segment.is_empty() || segment == "." || segment == ".." {
             return None;
         }
-        let p = Path::new(segment);
-        if p.components().any(|c| !matches!(c, Component::Normal(_))) {
+        if crate::fs_ops::validate_entry_name(segment).is_err() {
             return None;
         }
         out.push(segment);

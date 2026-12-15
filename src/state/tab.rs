@@ -1200,6 +1200,7 @@ mod tests {
             size: 0,
             created: None,
             modified: None,
+            is_mpeg_ts: false,
             relative_location: None,
         }
     }

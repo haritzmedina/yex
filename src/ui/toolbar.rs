@@ -7,7 +7,7 @@ use eframe::egui::{
     self, Align, Color32, CursorIcon, Key, Layout, Margin, Sense, Stroke, TextStyle, Vec2,
 };
 
-use crate::app::{YexApp, open_new_window};
+use crate::app::YexApp;
 use crate::config::ViewMode;
 use crate::i18n::Lang;
 use crate::network;
@@ -73,6 +73,14 @@ impl YexApp {
         let raised = surface_raised(dark_mode);
         let border = border_color(dark_mode);
         let preview_visible = self.preview.visible;
+
+        let active_tab_id = self.active().id;
+        let active_changed = ui.data_mut(|data| {
+            let id = egui::Id::unique("yex_titlebar_active_tab");
+            let previous = data.get_temp::<u64>(id);
+            data.insert_temp(id, active_tab_id);
+            previous != Some(active_tab_id)
+        });
 
         let mut window_minimize = false;
         let mut window_toggle_max = false;
@@ -197,6 +205,9 @@ impl YexApp {
                                     lang,
                                 );
                                 if is_active {
+                                    if active_changed && !tabs_rect.contains_rect(tab_rect) {
+                                        response.scroll_to_me(Some(Align::Center));
+                                    }
                                     let clipped = tab_rect.intersect(tabs_rect);
                                     if clipped.width() > 2.0 {
                                         active_tab_rect = Some(clipped);
@@ -806,11 +817,7 @@ impl YexApp {
                 && index < self.tabs.len()
                 && let Some(path) = self.tabs[index].current_dir().map(Path::to_path_buf)
             {
-                if let Err(error) = open_new_window(&path) {
-                    self.set_error(error);
-                } else if self.tabs.len() > 1 {
-                    self.close_tab(index);
-                }
+                crate::fs_ops::spawn_new_window(self.ctx.clone(), self.fs_tx.clone(), path, Some(self.tabs[index].id));
             }
         }
         if let Some(index) = activate_tab

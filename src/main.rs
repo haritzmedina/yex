@@ -7,6 +7,8 @@ mod cli;
 mod config;
 mod file_icons;
 mod fs_ops;
+#[cfg(feature = "hidden-qa")]
+mod hidden_qa;
 mod i18n;
 mod integrations;
 mod native_clipboard;
@@ -33,6 +35,16 @@ use cli::Launch;
 use ui::fonts;
 
 fn main() -> eframe::Result {
+    #[cfg(feature = "hidden-qa")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|arg| arg == "--qa-hidden") {
+            let path = PathBuf::from(args.next().expect("QA sandbox path"));
+            hidden_qa::start(&path);
+            return run_gui(Some(path.join("files")), None);
+        }
+    }
+
     let launch = match cli::parse(std::env::args_os().skip(1)) {
         Ok(launch) => launch,
         Err(error) => {
@@ -62,6 +74,7 @@ fn main() -> eframe::Result {
 
 fn run_gui(initial_path: Option<PathBuf>, initial_select: Option<PathBuf>) -> eframe::Result {
     let system_fonts = fonts::load_system_fonts();
+    let startup = app::Startup::load();
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("yex")
@@ -81,6 +94,7 @@ fn run_gui(initial_path: Option<PathBuf>, initial_select: Option<PathBuf>) -> ef
                 initial_path,
                 initial_select,
                 system_fonts,
+                startup,
             )))
         }),
     )

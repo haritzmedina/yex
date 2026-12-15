@@ -98,11 +98,13 @@ impl TitlebarHitTest {
 
 struct SubclassState {
     orig_wndproc: WNDPROC,
+    #[cfg(feature = "hidden-qa")]
+    ctx: eframe::egui::Context,
     hit_test: Arc<TitlebarHitTest>,
 }
 
 /// Instala el subclass Win32 y configura DWM para la ventana principal.
-pub(crate) fn install(hwnd_raw: isize, dark_mode: bool) -> Option<Arc<TitlebarHitTest>> {
+pub(crate) fn install(#[cfg(feature = "hidden-qa")] ctx: &eframe::egui::Context, hwnd_raw: isize, dark_mode: bool) -> Option<Arc<TitlebarHitTest>> {
     if hwnd_raw == 0 {
         return None;
     }
@@ -125,6 +127,8 @@ pub(crate) fn install(hwnd_raw: isize, dark_mode: bool) -> Option<Arc<TitlebarHi
 
     let state = Box::new(SubclassState {
         orig_wndproc: None,
+        #[cfg(feature = "hidden-qa")]
+        ctx: ctx.clone(),
         hit_test: Arc::clone(&hit_test),
     });
     let state_ptr = Box::into_raw(state);
@@ -248,6 +252,12 @@ unsafe extern "system" fn custom_wndproc(
         return 0;
     }
     let orig_wndproc = unsafe { (*state_ptr).orig_wndproc };
+
+    #[cfg(feature = "hidden-qa")]
+    if msg == crate::hidden_qa::MESSAGE && crate::hidden_qa::enqueue(wparam, lparam) {
+        unsafe { &*state_ptr }.ctx.request_repaint();
+        return 0;
+    }
 
     match msg {
         WM_NCCALCSIZE if wparam != 0 => {

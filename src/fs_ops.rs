@@ -129,6 +129,7 @@ pub struct EntryInfo {
     /// Carpeta contenedora relativa a la raíz de búsqueda. Sólo se usa al
     /// mostrar resultados recursivos.
     pub relative_location: Option<String>,
+    pub is_mpeg_ts: bool,
 }
 
 /// Datos completos para el diálogo de propiedades. En carpetas, `size` es el
@@ -183,6 +184,9 @@ pub struct DirectoryError {
 /// Eventos que llegan al hilo principal desde los trabajadores.
 #[derive(Debug)]
 pub enum FsMessage {
+    SystemThemeRead { dark: bool },
+    TabDetached { tab_id: u64 },
+    ClipboardRead { target_dir: PathBuf, native: Option<(Vec<PathBuf>, bool)> },
     DirectoryLoaded {
         tab_id: u64,
         request_id: u64,
@@ -214,8 +218,9 @@ pub enum FsMessage {
         result: Result<(), String>,
     },
     FileCreated {
+        request_id: u64,
         path: PathBuf,
-        result: Result<(), String>,
+        result: Result<(), std::io::Error>,
     },
     OperationProgress {
         op_id: u64,
@@ -919,6 +924,22 @@ fn load_properties(path: &Path, cancel: &AtomicBool) -> Option<Result<Properties
     Some(Ok(data))
 }
 
+pub fn spawn_new_window(ctx: egui::Context, tx: Sender<FsMessage>, path: PathBuf, detach_tab: Option<u64>) {
+    thread::spawn(move || {
+        let launched = std::env::current_exe().and_then(|exe| Command::new(exe).arg(path).spawn());
+        if let Err(error) = launched {
+            let _ = tx.send(FsMessage::Notice {
+                text: format!("No se pudo abrir una ventana nueva: {error}"),
+                is_error: true,
+            });
+            ctx.request_repaint();
+        } else if let Some(tab_id) = detach_tab {
+            let _ = tx.send(FsMessage::TabDetached { tab_id });
+            ctx.request_repaint();
+        }
+    });
+}
+
 /// Abre un archivo con la aplicación predeterminada de Windows sin bloquear la UI.
 pub fn spawn_open_path(ctx: egui::Context, tx: Sender<FsMessage>, path: PathBuf) {
     thread::spawn(move || {
@@ -1005,28 +1026,18 @@ pub fn spawn_create_folder(
 }
 
 /// Crea un archivo vacío y avisa al hilo principal con la ruta resultante.
-pub fn spawn_create_file(ctx: egui::Context, tx: Sender<FsMessage>, parent: PathBuf, name: String) {
+pub fn spawn_create_file(ctx: egui::Context, tx: Sender<FsMessage>, request_id: u64, parent: PathBuf, name: String) {
     thread::spawn(move || {
         let path = parent.join(&name);
         let result = create_empty_file(&parent, &name);
-        let _ = tx.send(FsMessage::FileCreated { path, result });
+        let _ = tx.send(FsMessage::FileCreated { request_id, path, result });
         ctx.request_repaint();
     });
 }
 
-fn create_empty_file(parent: &Path, name: &str) -> Result<(), String> {
-    validate_entry_name(name)?;
-    let path = parent.join(name);
-    if path.exists() {
-        return Err(format!("Ya existe «{}».", path.display()));
-    }
-
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map(|_| ())
-        .map_err(|err| format!("No se pudo crear «{}»: {err}", path.display()))
+fn create_empty_file(parent: &Path, name: &str) -> std::io::Result<()> {
+    validate_entry_name(name).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    fs::OpenOptions::new().write(true).create_new(true).open(parent.join(name)).map(|_| ())
 }
 
 /// Copia texto (normalmente rutas) al portapapeles del sistema.
@@ -2508,6 +2519,7 @@ fn read_directory(
         entries.push(EntryInfo {
             name_lower: name.to_lowercase(),
             name,
+            is_mpeg_ts: !is_dir && crate::integrations::file_is_mpeg_ts(&entry_path),
             path: entry_path,
             is_dir,
             size,
@@ -2570,6 +2582,7 @@ fn read_server_shares(
                 created: None,
                 modified: None,
                 relative_location: None,
+                is_mpeg_ts: false,
             }
         })
         .collect();
@@ -2622,6 +2635,7 @@ pub(crate) fn entry_info_from_metadata(
     EntryInfo {
         name_lower: name.to_lowercase(),
         name,
+        is_mpeg_ts: !is_dir && crate::integrations::file_is_mpeg_ts(&path),
         path,
         is_dir,
         size: if is_dir { 0 } else { metadata.len() },

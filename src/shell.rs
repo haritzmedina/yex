@@ -15,10 +15,12 @@ pub fn normalize_shell_path(path: &Path) -> PathBuf {
         return path.to_path_buf();
     };
 
-    let candidate = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+    let candidate = if rest.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\")) {
         format!(r"\\{}", &rest[4..])
-    } else {
+    } else if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
         rest.to_owned()
+    } else {
+        return path.to_path_buf();
     };
 
     if candidate.encode_utf16().count() < MAX_STANDARD_PATH {
@@ -81,14 +83,9 @@ pub fn open_path_native(path: &Path) -> Result<(), String> {
         if ok != 0 {
             return Ok(());
         }
-        return Err(format!(
-            "No se pudo abrir «{}»: {}",
-            normalized.display(),
-            std::io::Error::last_os_error()
-        ));
     }
 
-    // Respaldo seguro solo si falla la resolución del PIDL.
+    // Reintenta con la ruta estándar si el Shell no acepta el PIDL.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_ASYNCOK;
