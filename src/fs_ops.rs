@@ -25,8 +25,6 @@ use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -197,6 +195,7 @@ pub enum FsMessage {
     },
     WindowsPinsImported {
         result: Result<Vec<PathBuf>, String>,
+        silent: bool,
     },
     PropertiesLoaded {
         request_id: u64,
@@ -472,66 +471,17 @@ fn drive_type_from_api(_path: &Path) -> u32 {
     DRIVE_UNKNOWN
 }
 
-/// Ejecuta una única consulta PowerShell para leer los accesos fijados en Explorer.
-pub fn spawn_import_windows_pins(ctx: egui::Context, tx: Sender<FsMessage>) {
-    thread::spawn(move || {
-        let result = import_windows_pins();
-        let _ = tx.send(FsMessage::WindowsPinsImported { result });
-        ctx.request_repaint();
-    });
-}
-
-fn import_windows_pins() -> Result<Vec<PathBuf>, String> {
-    let script = concat!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
-        "(New-Object -ComObject Shell.Application).Namespace(",
-        "'shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() ",
-        "| ForEach-Object { $_.Path }"
-    );
-
-    let mut command = Command::new("powershell.exe");
-    command.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        script,
-    ]);
-
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-
-    let output = command
-        .output()
-        .map_err(|err| format!("No se pudo ejecutar PowerShell: {err}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.lines().next().unwrap_or("sin detalles").trim();
-        return Err(format!("PowerShell falló: {detail}"));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut seen = HashSet::new();
-    let mut paths = Vec::new();
-
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let path = PathBuf::from(line);
-        if !path.is_dir() {
-            continue;
-        }
-        let key = path.to_string_lossy().to_lowercase();
-        if seen.insert(key) {
-            paths.push(path);
-        }
-    }
-
-    Ok(paths)
+/// Consulta el Acceso rápido de Windows mediante Shell COM en un hilo worker
+/// (sin bloquear la UI ni lanzar procesos externos).
+pub fn spawn_import_windows_pins(ctx: egui::Context, tx: Sender<FsMessage>, silent: bool) {
+    thread::Builder::new()
+        .name("yex-pins-import".to_owned())
+        .spawn(move || {
+            let result = crate::shell::query_windows_quick_access_pins();
+            let _ = tx.send(FsMessage::WindowsPinsImported { result, silent });
+            ctx.request_repaint();
+        })
+        .ok();
 }
 
 /// Indica si una ruta es la raíz de una unidad o de un recurso de red.

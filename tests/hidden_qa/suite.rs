@@ -681,3 +681,130 @@ fn real_code_exe_opens_a_folder_on_hidden_desktop() {
     drop(code);
     drop(desktop_thread);
 }
+
+#[test]
+#[ignore = "captures v1.2.0 release screenshots and verifies Settings update status"]
+fn capture_v120_screenshots() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let sandbox_root = std::env::temp_dir().join(format!("yex_v120_shots_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sandbox_root);
+    fs::create_dir_all(&sandbox_root).unwrap();
+    fs::write(
+        sandbox_root.join("config.toml"),
+        "language = \"es\"\ntheme = \"dark\"\nauto_check_updates = false\nrestore_session = false\nhide_known_extensions = false\n",
+    )
+    .unwrap();
+
+    let exe = std::env::var_os("YEX_QA_EXE").map_or_else(release_exe_path, PathBuf::from);
+    let mut desktop = HiddenDesktop::create("yex_qa_hidden");
+    let process = LaunchedProcess::spawn_with_args(
+        &exe,
+        &[
+            OsStr::new("--qa-hidden"),
+            sandbox_root.as_os_str(),
+            repo_root.as_os_str(),
+        ],
+        &mut desktop,
+    );
+    let desktop_thread = DesktopThread::attach(desktop.handle);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let window = loop {
+        if let Some(window) = desktop.visible_window(process.pid) {
+            break window;
+        }
+        assert!(Instant::now() < deadline, "hidden yex failed to start");
+        thread::sleep(Duration::from_millis(30));
+    };
+
+    let mut ui = UiDriver {
+        window,
+        root: &sandbox_root,
+        revision: 0,
+    };
+    ui.until("repo folder loaded", |f| {
+        label(f, "Cargo.toml") && label(f, "ACCESOS RÁPIDOS")
+    });
+    thread::sleep(Duration::from_millis(500));
+    ui.frame();
+
+    let report = std::env::temp_dir()
+        .join("yex_qa_reports")
+        .join("v120-shots");
+    fs::create_dir_all(&report).unwrap();
+
+    // 1. Dark mode screenshot (README + Store)
+    let dark_shot = repo_root.join("docs").join("screenshots").join("yex-dark.png");
+    ui.capture(&dark_shot);
+    let store_dir = repo_root.join("dist").join("store-submission");
+    fs::copy(&dark_shot, store_dir.join("01-dark-mode.png")).unwrap();
+    fs::copy(&dark_shot, store_dir.join("es").join("01-dark-mode.png")).unwrap();
+
+    // 2. Open Settings via Ctrl+K -> "Abrir ajustes" -> Enter
+    ui.key(75, true);
+    ui.until("palette open", |f| f["palette"]["focus"] == true);
+    ui.text("Abrir ajustes");
+    ui.until("settings command", |f| {
+        f["palette"]["query"] == "Abrir ajustes" && f["palette"]["count"].as_u64().unwrap() > 0
+    });
+    ui.key(13, false);
+    let mut frame = ui.until("settings modal open", |f| {
+        label(f, "Apariencia") && label(f, "Actualizaciones")
+    });
+
+    // 3. Settings -> Updates: click "Buscar actualizaciones ahora" and verify single status
+    ui.click(&frame, "Actualizaciones", 3);
+    frame = ui.until("updates section", |f| {
+        label(f, "Buscar actualizaciones ahora")
+    });
+    ui.click(&frame, "Buscar actualizaciones ahora", 3);
+    ui.until("update check started", |f| {
+        label(f, "Comprobando...") || label(f, "Estás en la última versión.")
+    });
+    ui.until("update check finished", |f| {
+        !label(f, "Comprobando...") && !label(f, "Buscando actualizaciones...")
+    });
+    thread::sleep(Duration::from_millis(200));
+    frame = ui.frame();
+    let count_up_to_date = frame["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry[0] == "Estás en la última versión.")
+        .count();
+    assert!(
+        count_up_to_date <= 1,
+        "update status must not be duplicated in Settings (found {count_up_to_date})"
+    );
+    ui.capture(&report.join("settings-updates.png"));
+
+    // 4. Switch to Appearance: verify update status does NOT leak to footer
+    ui.click(&frame, "Apariencia", 3);
+    frame = ui.until("appearance section", |f| label(f, "Claro") && label(f, "Oscuro"));
+    assert!(
+        !label(&frame, "Estás en la última versión."),
+        "update status must not remain visible in Appearance section"
+    );
+    let settings_shot = store_dir.join("03-settings-or-properties.png");
+    ui.capture(&settings_shot);
+    fs::copy(&settings_shot, store_dir.join("es").join("03-settings.png")).unwrap();
+    fs::copy(&settings_shot, report.join("settings-appearance.png")).unwrap();
+
+    // 5. Switch to Light mode, close Settings, capture light screenshot
+    ui.click(&frame, "Claro", 3);
+    ui.frame();
+    ui.key(27, false);
+    ui.until("settings closed", |f| !label(f, "Actualizaciones"));
+    thread::sleep(Duration::from_millis(300));
+    ui.frame();
+    let light_shot = store_dir.join("02-light-mode.png");
+    ui.capture(&light_shot);
+    fs::copy(&light_shot, store_dir.join("es").join("02-light-mode.png")).unwrap();
+
+    assert_ne!(unsafe { PostMessageW(window, WM_CLOSE, 0, 0) }, 0);
+    assert_eq!(unsafe { WaitForSingleObject(process.handle, 5000) }, 0);
+    drop(process);
+    drop(desktop_thread);
+    drop(desktop);
+    let _ = fs::remove_dir_all(&sandbox_root);
+    println!("v1.2.0 screenshots captured and Settings verified cleanly.");
+}

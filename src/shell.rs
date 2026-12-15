@@ -299,6 +299,265 @@ fn to_wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
         .collect()
 }
 
+/// Carpetas estándar del usuario que ya se muestran en la sección
+/// *ACCESOS RÁPIDOS* y no deben duplicarse dentro de *FIJADOS*.
+pub fn standard_quick_access_dirs() -> Vec<PathBuf> {
+    [
+        dirs::desktop_dir(),
+        dirs::download_dir(),
+        dirs::document_dir(),
+        dirs::picture_dir(),
+        dirs::audio_dir(),
+        dirs::video_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|path| !path.as_os_str().is_empty())
+    .collect()
+}
+
+/// Fusiona en `existing` las carpetas fijadas detectadas en Windows Explorer,
+/// excluyendo carpetas estándar y evitando duplicados sin distinguir mayúsculas.
+pub fn merge_windows_pins(
+    existing: &mut Vec<PathBuf>,
+    discovered: Vec<PathBuf>,
+    excluded_standard_dirs: &[PathBuf],
+) -> usize {
+    let before = existing.len();
+    for path in discovered {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        if excluded_standard_dirs
+            .iter()
+            .any(|std_dir| crate::util::same_path(std_dir, &path))
+        {
+            continue;
+        }
+        if existing
+            .iter()
+            .any(|pinned| crate::util::same_path(pinned, &path))
+        {
+            continue;
+        }
+        existing.push(path);
+    }
+    existing.len() - before
+}
+
+/// Consulta la carpeta virtual de Acceso rápido de Windows (`shell:::{679f85cb-...}`)
+/// mediante Shell COM y devuelve únicamente las carpetas fijadas por el usuario.
+#[cfg(windows)]
+pub fn query_windows_quick_access_pins() -> Result<Vec<PathBuf>, String> {
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree,
+    };
+    use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName,
+        SIGDN_FILESYSPATH,
+    };
+    use windows::core::{Interface, w};
+
+    let initialized = unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    };
+    let _com_guard = ComGuard {
+        should_uninitialize: initialized.is_ok(),
+    };
+
+    let mut pkey_is_pinned = PROPERTYKEY::default();
+    unsafe { PSGetPropertyKeyFromName(w!("System.Home.IsPinned"), &mut pkey_is_pinned) }
+        .map_err(|err| format!("No se pudo resolver System.Home.IsPinned: {err}"))?;
+
+    let quick_access: IShellItem = unsafe {
+        SHCreateItemFromParsingName(
+            w!(r"shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"),
+            None,
+        )
+    }
+    .map_err(|err| format!("No se pudo abrir Acceso rápido de Windows: {err}"))?;
+
+    let enumerator: IEnumShellItems = unsafe { quick_access.BindToHandler(None, &BHID_EnumItems) }
+        .map_err(|err| format!("No se pudo enumerar Acceso rápido de Windows: {err}"))?;
+
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    let mut batch: [Option<IShellItem>; 16] = Default::default();
+
+    loop {
+        let mut fetched = 0u32;
+        let hr = unsafe { enumerator.Next(&mut batch, Some(&mut fetched)) };
+        if hr.is_err() || fetched == 0 {
+            break;
+        }
+        for slot in batch.iter_mut().take(fetched as usize) {
+            let Some(item) = slot.take() else {
+                continue;
+            };
+            let is_pinned = item
+                .cast::<IShellItem2>()
+                .ok()
+                .and_then(|item2| unsafe { item2.GetBool(&pkey_is_pinned) }.ok())
+                .is_some_and(|flag| flag.as_bool());
+            if !is_pinned {
+                continue;
+            }
+            let Ok(pwstr) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
+                continue;
+            };
+            let raw = unsafe { pwstr.to_string() }.unwrap_or_default();
+            unsafe {
+                CoTaskMemFree(Some(pwstr.0 as *const c_void));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let path = normalize_shell_path(Path::new(trimmed));
+            if !path.is_dir() {
+                continue;
+            }
+            let key = path.to_string_lossy().to_lowercase();
+            if seen.insert(key) {
+                paths.push(path);
+            }
+        }
+    }
+
+    Ok(paths)
+}
+
+#[cfg(not(windows))]
+pub fn query_windows_quick_access_pins() -> Result<Vec<PathBuf>, String> {
+    Ok(Vec::new())
+}
+
+/// Lanza en un hilo worker la sincronización *best-effort* de fijar/desfijar una
+/// carpeta en el Acceso rápido de Windows Explorer (`pintohome` / `unpinfromhome`).
+pub fn spawn_sync_windows_pin(path: PathBuf, pin: bool) {
+    std::thread::Builder::new()
+        .name("yex-pin-sync".to_owned())
+        .spawn(move || {
+            if let Err(err) = sync_windows_quick_access_pin(&path, pin) {
+                eprintln!(
+                    "yex: no se pudo {} «{}» en Acceso rápido de Windows: {err}",
+                    if pin { "fijar" } else { "desfijar" },
+                    path.display()
+                );
+            }
+        })
+        .ok();
+}
+
+#[cfg(windows)]
+fn sync_windows_quick_access_pin(path: &Path, pin: bool) -> Result<(), String> {
+    use std::ffi::c_void;
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree,
+    };
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName,
+        SHGetIDListFromObject, SIGDN_FILESYSPATH,
+    };
+    use windows::core::w;
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+
+    let normalized = normalize_shell_path(path);
+    let verb_name = if pin { "pintohome" } else { "unpinfromhome" };
+    let verb = to_wide(verb_name);
+
+    let initialized = unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    };
+    let _com_guard = ComGuard {
+        should_uninitialize: initialized.is_ok(),
+    };
+
+    // Para desfijar, Windows registra el verbo `unpinfromhome` sobre el elemento
+    // dentro de la carpeta virtual de Acceso rápido.
+    if !pin
+        && let Ok(quick_access) = unsafe {
+            SHCreateItemFromParsingName::<_, _, IShellItem>(
+                w!(r"shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"),
+                None,
+            )
+        }
+        && let Ok(enumerator) =
+            unsafe { quick_access.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) }
+    {
+        let mut batch: [Option<IShellItem>; 16] = Default::default();
+        'search: loop {
+            let mut fetched = 0u32;
+            if unsafe { enumerator.Next(&mut batch, Some(&mut fetched)) }.is_err() || fetched == 0 {
+                break;
+            }
+            for slot in batch.iter_mut().take(fetched as usize) {
+                let Some(item) = slot.take() else {
+                    continue;
+                };
+                let Ok(pwstr) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
+                    continue;
+                };
+                let raw = unsafe { pwstr.to_string() }.unwrap_or_default();
+                unsafe {
+                    CoTaskMemFree(Some(pwstr.0 as *const c_void));
+                }
+                let candidate = normalize_shell_path(Path::new(raw.trim()));
+                if !crate::util::same_path(&candidate, &normalized) {
+                    continue;
+                }
+                if let Ok(pidl) = unsafe { SHGetIDListFromObject(&item) }
+                    && !pidl.is_null()
+                {
+                    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+                    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+                    info.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI;
+                    info.lpIDList = pidl as *mut c_void;
+                    info.lpVerb = verb.as_ptr();
+                    info.nShow = 0; // SW_HIDE
+                    let ok = unsafe { ShellExecuteExW(&mut info) };
+                    unsafe {
+                        CoTaskMemFree(Some(pidl as *const c_void));
+                    }
+                    if ok != 0 {
+                        return Ok(());
+                    }
+                }
+                break 'search;
+            }
+        }
+    }
+
+    let file = to_wide(&normalized);
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.nShow = 0; // SW_HIDE
+
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "ShellExecuteExW({verb_name}) falló: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn sync_windows_quick_access_pin(_path: &Path, _pin: bool) -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +590,34 @@ mod tests {
 
         let long_unc = PathBuf::from(format!(r"\\?\UNC\servidor\share\{long_segment}\foto.png"));
         assert_eq!(normalize_shell_path(&long_unc), long_unc);
+    }
+
+    #[test]
+    fn merge_windows_pins_excludes_standard_and_deduplicates_case_insensitively() {
+        let mut existing = vec![PathBuf::from(r"E:\DevelopProjects\yex")];
+        let excluded = vec![
+            PathBuf::from(r"C:\Users\Demo\Desktop"),
+            PathBuf::from(r"C:\Users\Demo\Downloads"),
+            PathBuf::from(r"C:\Users\Demo\Documents"),
+        ];
+        let discovered = vec![
+            PathBuf::from(r"c:\users\demo\desktop\"),
+            PathBuf::from(r"C:\Users\Demo\Downloads"),
+            PathBuf::from(r"e:\developprojects\yex\"),
+            PathBuf::from(r"D:\Work\ClientA"),
+            PathBuf::from(r"d:\work\clienta"),
+            PathBuf::from(r"D:\Work\ClientB"),
+        ];
+
+        let added = merge_windows_pins(&mut existing, discovered, &excluded);
+        assert_eq!(added, 2);
+        assert_eq!(
+            existing,
+            vec![
+                PathBuf::from(r"E:\DevelopProjects\yex"),
+                PathBuf::from(r"D:\Work\ClientA"),
+                PathBuf::from(r"D:\Work\ClientB"),
+            ]
+        );
     }
 }

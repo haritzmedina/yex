@@ -40,8 +40,9 @@ fn main() -> eframe::Result {
         let mut args = std::env::args_os().skip(1);
         if args.next().is_some_and(|arg| arg == "--qa-hidden") {
             let path = PathBuf::from(args.next().expect("QA sandbox path"));
+            let initial = args.next().map(PathBuf::from).unwrap_or_else(|| path.join("files"));
             hidden_qa::start(&path);
-            return run_gui(Some(path.join("files")), None);
+            return run_gui(Some(initial), None);
         }
     }
 

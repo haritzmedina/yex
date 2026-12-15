@@ -69,6 +69,7 @@ pub struct YexApp {
     pub(crate) remote_drives: HashSet<char>,
     pub(crate) drives_loading: bool,
     pub(crate) file_watcher: Option<FileWatcher>,
+    pub(crate) network_poll_last: Option<Instant>,
     pub(crate) native_paste_down: bool,
     pub(crate) native_drag_active: bool,
     pub(crate) dragging_tab: Option<usize>,
@@ -216,6 +217,7 @@ impl YexApp {
             remote_drives: HashSet::new(),
             drives_loading: false,
             file_watcher,
+            network_poll_last: None,
             native_paste_down: false,
             native_drag_active: false,
             dragging_tab: None,
@@ -316,6 +318,7 @@ impl YexApp {
         }
         app.refresh_available_integrations();
         app.start_integration_detection(false);
+        app.import_windows_pins(true);
         if app.config.auto_check_updates && !updater::is_packaged_msix() {
             app.start_update_check(true);
         }
@@ -481,11 +484,12 @@ impl YexApp {
             tab.cancel_search();
             tab.search = SearchState::default();
 
+            tab.pending_request = None;
+            tab.pending_preserve_state = false;
             if let TabLocation::Archive { inner_path, .. } = &location
                 && same_archive_file
             {
                 tab.loading = false;
-                tab.pending_request = None;
                 tab.refresh_archive_directory(inner_path);
                 reused_archive = true;
             } else {
@@ -713,7 +717,11 @@ impl YexApp {
                         }
                     }
                 }
-                TrashBinMessage::ActionFinished { summary, result } => {
+                TrashBinMessage::ActionFinished {
+                    summary,
+                    result,
+                    restored_dirs,
+                } => {
                     self.trash_busy = false;
                     match result {
                         Ok(()) => {
@@ -721,6 +729,9 @@ impl YexApp {
                                 self.set_notice(summary, false);
                             }
                             reload_trash = true;
+                            if !restored_dirs.is_empty() {
+                                self.refresh_tabs_for_dirs(&restored_dirs);
+                            }
                         }
                         Err(error) => {
                             self.set_error(error);
@@ -804,42 +815,44 @@ impl YexApp {
         fs_ops::spawn_load_drives(self.ctx.clone(), self.fs_tx.clone());
     }
 
-    pub(crate) fn import_windows_pins(&mut self) {
+    pub(crate) fn import_windows_pins(&mut self, silent: bool) {
         if self.importing_pins {
             return;
         }
         self.importing_pins = true;
-        fs_ops::spawn_import_windows_pins(self.ctx.clone(), self.fs_tx.clone());
+        fs_ops::spawn_import_windows_pins(self.ctx.clone(), self.fs_tx.clone(), silent);
     }
 
     pub(crate) fn poll_fs_messages(&mut self) {
         while let Ok(message) = self.fs_rx.try_recv() {
             match message {
-                FsMessage::WindowsPinsImported { result } => {
+                FsMessage::WindowsPinsImported { result, silent } => {
                     self.importing_pins = false;
                     match result {
                         Ok(paths) => {
-                            let before = self.config.favorites.len();
-                            for path in paths {
-                                if !self
-                                    .config
-                                    .favorites
-                                    .iter()
-                                    .any(|pinned| same_path(pinned, &path))
-                                {
-                                    self.config.favorites.push(path);
-                                }
-                            }
-                            let added = self.config.favorites.len() - before;
+                            let standard = crate::shell::standard_quick_access_dirs();
+                            let added = crate::shell::merge_windows_pins(
+                                &mut self.config.favorites,
+                                paths,
+                                &standard,
+                            );
                             if added > 0 {
                                 self.favorites = favorites_from_config(&self.config);
                                 self.config.save_async();
-                                self.set_notice(self.lang.pins_imported_notice(added), false);
-                            } else {
+                                if !silent {
+                                    self.set_notice(self.lang.pins_imported_notice(added), false);
+                                }
+                            } else if !silent {
                                 self.set_notice(self.lang.strings().notice_no_new_pins, false);
                             }
                         }
-                        Err(error) => self.set_error(error),
+                        Err(error) => {
+                            if !silent {
+                                self.set_error(error);
+                            } else {
+                                eprintln!("yex: sincronización inicial de fijados omitida: {error}");
+                            }
+                        }
                     }
                 }
                 FsMessage::SessionTabsLoaded { paths } => {
@@ -906,11 +919,15 @@ impl YexApp {
                         }
 
                         tab.pending_request = None;
+                        let preserve_state = std::mem::take(&mut tab.pending_preserve_state);
                         tab.loading = false;
                         match result {
                             Ok(entries) => {
                                 tab.error = None;
                                 tab.set_entries(entries);
+                                if preserve_state {
+                                    tab.prune_selection_to_visible();
+                                }
                                 tab.select_pending();
                             }
                             Err(error) => {
@@ -977,6 +994,7 @@ impl YexApp {
                         self.notice = Some(Notice {
                             text: error,
                             is_error: true,
+                            kind: NoticeKind::General,
                         });
                     }
                 }
@@ -1223,7 +1241,11 @@ impl YexApp {
                     self.complete_paste(target_dir, native);
                 }
                 FsMessage::Notice { text, is_error } => {
-                    self.notice = Some(Notice { text, is_error });
+                    self.notice = Some(Notice {
+                        text,
+                        is_error,
+                        kind: NoticeKind::General,
+                    });
                 }
             }
         }
@@ -1323,6 +1345,15 @@ impl YexApp {
         self.notice = Some(Notice {
             text: text.into(),
             is_error,
+            kind: NoticeKind::General,
+        });
+    }
+
+    pub(crate) fn set_update_notice(&mut self, text: impl Into<String>, is_error: bool) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            is_error,
+            kind: NoticeKind::Update,
         });
     }
 
@@ -1359,26 +1390,29 @@ impl YexApp {
                     Ok(Some(info)) => {
                         self.update_info = Some(info.clone());
                         self.update_status = UpdateStatus::Available;
-                        if !silent {
-                            self.set_notice(self.lang.update_available_notice(&info.tag), false);
+                        if !silent && !self.settings_open {
+                            self.set_update_notice(
+                                self.lang.update_available_notice(&info.tag),
+                                false,
+                            );
                         }
                     }
                     Ok(None) => {
                         self.update_info = None;
                         self.update_status = UpdateStatus::UpToDate;
-                        if !silent {
-                            self.set_notice(self.lang.strings().settings_up_to_date, false);
+                        if !silent && !self.settings_open {
+                            self.set_update_notice(self.lang.strings().settings_up_to_date, false);
                         }
                     }
                     Err(error) => {
                         self.update_status = UpdateStatus::Error(error);
-                        if !silent {
-                            self.set_error(self.lang.strings().update_check_failed);
+                        if !silent && !self.settings_open {
+                            self.set_update_notice(self.lang.strings().update_check_failed, true);
                         }
                     }
                 },
                 UpdateMessage::DownloadFailed(error) => {
-                    self.set_error(self.lang.update_failed_notice(&error));
+                    self.set_update_notice(self.lang.update_failed_notice(&error), true);
                     self.update_status = UpdateStatus::Error(error);
                 }
                 UpdateMessage::InstallerStarted => {
@@ -1626,12 +1660,36 @@ impl YexApp {
             }
         }
 
-        for (index, path) in reloads {
-            self.load_tab(index, path, false);
+        for (index, _path) in reloads {
+            self.refresh_tab_in_place(index);
         }
         for index in restart_searches {
             self.restart_search_for_tab(index);
         }
+    }
+
+    /// Refresca una pestaña de carpeta real en segundo plano preservando la
+    /// selección actual (cuando siga existiendo), el filtro y la posición de scroll.
+    pub(crate) fn refresh_tab_in_place(&mut self, tab_index: usize) {
+        let Some(tab) = self.tabs.get_mut(tab_index) else {
+            return;
+        };
+        let Some(path) = tab.current_dir().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let tab_id = tab.id;
+        tab.pending_request = Some(request_id);
+        tab.pending_preserve_state = true;
+        fs_ops::spawn_load_dir(
+            self.ctx.clone(),
+            self.fs_tx.clone(),
+            tab_id,
+            request_id,
+            path,
+            self.visibility_options(),
+        );
     }
 
     pub(crate) fn poll_file_watcher(&mut self) {
@@ -1662,7 +1720,50 @@ impl YexApp {
         if self.tabs[index].search.active {
             self.restart_search_for_tab(index);
         } else {
-            self.reload_tab(index);
+            self.refresh_tab_in_place(index);
+        }
+    }
+
+    /// Comprobador ligero cada 5 s para rutas de red/SMB (donde ReadDirectoryChangesW
+    /// no siempre notifica), activo únicamente cuando la ventana tiene el foco y no
+    /// está minimizada. En rutas locales o sin foco no programa repintados (0 % CPU).
+    pub(crate) fn poll_network_active_tab(&mut self, ctx: &egui::Context) {
+        const NETWORK_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+        let is_network_active = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.current_dir())
+            .is_some_and(|dir| crate::network::is_network_path(dir, &self.remote_drives));
+
+        if !is_network_active {
+            self.network_poll_last = None;
+            return;
+        }
+
+        let (focused, minimized) = ctx.input(|input| {
+            (
+                input.focused,
+                input.viewport().minimized.unwrap_or(false),
+            )
+        });
+        if !focused || minimized {
+            self.network_poll_last = None;
+            return;
+        }
+
+        let now = Instant::now();
+        let last = *self.network_poll_last.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed >= NETWORK_POLL_INTERVAL {
+            self.network_poll_last = Some(now);
+            let index = self.active_tab;
+            if !self.tabs[index].loading && !self.tabs[index].search.active {
+                self.refresh_tab_in_place(index);
+            }
+            ctx.request_repaint_after(NETWORK_POLL_INTERVAL);
+        } else {
+            ctx.request_repaint_after(NETWORK_POLL_INTERVAL - elapsed);
         }
     }
 
@@ -2272,6 +2373,13 @@ impl YexApp {
 
         self.favorites = favorites_from_config(&self.config);
         self.config.save_async();
+
+        #[cfg(not(feature = "hidden-qa"))]
+        crate::shell::spawn_sync_windows_pin(path.clone(), !already_pinned);
+        #[cfg(feature = "hidden-qa")]
+        if crate::hidden_qa::config_path().is_none() {
+            crate::shell::spawn_sync_windows_pin(path.clone(), !already_pinned);
+        }
 
         let name = path
             .file_name()
@@ -4108,6 +4216,7 @@ impl eframe::App for YexApp {
         self.poll_archive_messages();
         self.thumbnails.poll(&self.ctx);
         self.poll_file_watcher();
+        self.poll_network_active_tab(ui.ctx());
         self.handle_shortcuts();
 
         self.show_top_bar(ui);
@@ -4208,10 +4317,17 @@ pub(crate) struct PreviewState {
     pub(crate) pending_since: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    General,
+    Update,
+}
+
 #[derive(Debug)]
 pub(crate) struct Notice {
     pub(crate) text: String,
     pub(crate) is_error: bool,
+    pub(crate) kind: NoticeKind,
 }
 
 fn status_divider(ui: &mut egui::Ui, color: Color32) {

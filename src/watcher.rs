@@ -23,6 +23,7 @@ pub struct FileWatcher {
     receiver: Receiver<DebounceEventResult>,
     watched: Vec<PathBuf>,
     remote_drives: HashSet<char>,
+    dirty: bool,
 }
 
 impl FileWatcher {
@@ -79,6 +80,7 @@ impl FileWatcher {
             receiver,
             watched: Vec::new(),
             remote_drives: HashSet::new(),
+            dirty: false,
         })
     }
 
@@ -89,8 +91,8 @@ impl FileWatcher {
         }
         self.remote_drives = remote_drives;
         // Fuerza a reenviar la lista para dejar de vigilar unidades que acaban
-        // de identificarse como remotas.
-        self.watched.clear();
+        // de identificarse como remotas, incluso si la lista resultante queda vacía.
+        self.dirty = true;
     }
 
     /// Solicita al hilo observador que sincronice los paneles visibles.
@@ -99,7 +101,8 @@ impl FileWatcher {
     /// duplicados y compara con la lista anterior antes de enviar el mensaje.
     pub fn update_paths(&mut self, desired: &[PathBuf]) {
         let wanted = filter_watched_paths(desired, &self.remote_drives);
-        let unchanged = wanted.len() == self.watched.len()
+        let unchanged = !self.dirty
+            && wanted.len() == self.watched.len()
             && wanted.iter().all(|path| {
                 self.watched
                     .iter()
@@ -109,6 +112,7 @@ impl FileWatcher {
             return;
         }
 
+        self.dirty = false;
         self.watched = wanted.clone();
         let _ = self.path_tx.send((wanted, self.remote_drives.clone()));
     }
@@ -178,5 +182,50 @@ mod tests {
         );
 
         assert_eq!(wanted, vec![PathBuf::from(r"C:\temp")]);
+    }
+
+    #[test]
+    fn watcher_detects_debounced_file_change_and_pauses_on_virtual_view() {
+        let dir = std::env::temp_dir().join(format!(
+            "yex-watcher-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let ctx = eframe::egui::Context::default();
+        let mut watcher = FileWatcher::new(&ctx).expect("create file watcher");
+        watcher.update_paths(std::slice::from_ref(&dir));
+        // Da margen al hilo worker para registrar el directorio.
+        std::thread::sleep(Duration::from_millis(120));
+
+        let sample = dir.join("created.txt");
+        std::fs::write(&sample, b"hello").expect("write temp file");
+
+        let mut detected = false;
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(80));
+            let affected = watcher.poll();
+            if affected.iter().any(|path| same_path(path, &dir)) {
+                detected = true;
+                break;
+            }
+        }
+        assert!(detected, "expected debounced change event for watched directory");
+
+        // Simula cambio a vista virtual (Papelera / .zip): lista vacía detiene el watcher.
+        watcher.update_paths(&[]);
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = watcher.poll();
+
+        std::fs::write(dir.join("ignored.txt"), b"ignored").expect("write second temp file");
+        std::thread::sleep(Duration::from_millis(450));
+        assert!(
+            watcher.poll().is_empty(),
+            "virtual view should not receive local folder events"
+        );
+
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

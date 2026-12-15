@@ -3197,10 +3197,10 @@ fn trash_entry_context_menu(
             entries
                 .iter()
                 .filter(|candidate| selected.contains(&candidate.id_key))
-                .map(|candidate| candidate.original_path.clone())
+                .map(TrashEntry::original_parent_dir)
                 .collect()
         } else {
-            vec![entry.original_path.clone()]
+            vec![entry.original_parent_dir()]
         }
     };
 

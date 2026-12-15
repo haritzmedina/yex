@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square&logo=windows)](https://github.com/haritzmedina/yex/releases/latest)
 
-[Website](https://haritzmedina.com/yex/) · [Releases](https://github.com/haritzmedina/yex/releases) · [Privacy](PRIVACY.md)
+[Website](https://haritzmedina.com/yex/) · [Microsoft Store](https://apps.microsoft.com/detail/9p3xm8bprh5q) · [Releases](https://github.com/haritzmedina/yex/releases) · [Privacy](PRIVACY.md)
 
 </div>
 
@@ -22,13 +22,20 @@
 
 ## Why yex
 
-- **Blazing fast:** cold start in `<361 ms` on large folders.
-- **Zero idle cost:** `0%` CPU at rest.
-- **Built for real work:** tabs, split view and integrated Recycle Bin.
-- **Native Windows 11 experience:** modern context menu, SMB/UNC support and system icons.
-- **100% local:** no telemetry, no accounts, no background services.
+- **Blazing fast:** cold start in `<361 ms` on large folders with zero UI-thread I/O.
+- **Zero idle cost:** `0%` CPU at rest, including automatic folder refresh via OS filesystem events.
+- **Titlebar-integrated tabs:** native Windows 11 tab strip in the title bar with Recycle Bin tab and virtual `.zip` browsing.
+- **Power features built in:** quick command palette (`Ctrl+K`), bulk rename (`F2`), smart context menu, recursive search, and preview pane (`Alt+P`).
+- **Native Windows 11 experience:** modern context menu, Windows Quick Access pin sync, SMB/UNC network shares, and system icons.
+- **7 languages & 100% local:** English, Spanish, Basque, French, German, Portuguese, and Italian — no telemetry, no accounts, no background services.
 
 ## Installation
+
+### Microsoft Store
+
+[![Get it from Microsoft](https://img.shields.io/badge/Microsoft%20Store-Get%20yex-0078d4?style=flat-square&logo=microsoft)](https://apps.microsoft.com/detail/9p3xm8bprh5q)
+
+The MSIX package also registers the modern Windows 11 context menu (*Open with yex*) and the `yex` terminal alias.
 
 ### Installer (`.exe`)
 
@@ -43,10 +50,6 @@ Download [`yex-portable.zip`](https://github.com/haritzmedina/yex/releases/lates
 ```powershell
 winget install hmsoft.yex
 ```
-
-### Microsoft Store
-
-Coming soon — the MSIX package will also register the modern Windows 11 context menu and the `yex` terminal alias.
 
 ## Quick CLI
 
@@ -73,5 +76,6 @@ The binary lands in `target\release\yex.exe`.
 
 - [Privacy policy](PRIVACY.md)
 - [MIT License](LICENSE)
+- [Microsoft Store](https://apps.microsoft.com/detail/9p3xm8bprh5q)
 - [Website](https://haritzmedina.com/yex/)
 - [Releases](https://github.com/haritzmedina/yex/releases)

@@ -10,7 +10,7 @@ use eframe::egui::{self, Align, Color32, Key, Layout, Margin, RichText, Sense, S
 use trash::TrashItem;
 use zeroize::Zeroize;
 
-use crate::app::YexApp;
+use crate::app::{Notice, NoticeKind, YexApp};
 use crate::bulk_rename::{
     self, BulkNumberFormat, BulkRenameConflict, BulkRenameMode, BulkRenameOptions,
     BulkRenamePreviewRow, BulkRenameSource, BulkRenameStatus,
@@ -219,6 +219,13 @@ fn validate_create_name(
         return Some(exists_msg.to_owned());
     }
     None
+}
+
+/// Devuelve el aviso global que debe mostrarse en el pie del modal de Ajustes.
+/// Los avisos de estado de actualizaciones se muestran únicamente dentro de la
+/// pestaña *Actualizaciones* para evitar duplicados o fugas a otras secciones.
+pub(crate) fn settings_footer_notice(notice: Option<&Notice>) -> Option<&Notice> {
+    notice.filter(|n| n.kind != NoticeKind::Update)
 }
 
 fn property_card_row(ui: &mut egui::Ui, label: &str, value: &str, divider: bool) {
@@ -1521,7 +1528,9 @@ impl YexApp {
                                         }
                                     }
 
-                                    if let Some(notice) = &self.notice {
+                                    if let Some(notice) =
+                                        settings_footer_notice(self.notice.as_ref())
+                                    {
                                         ui.add_space(10.0);
                                         ui.separator();
                                         let color = if notice.is_error {
@@ -1641,7 +1650,7 @@ impl YexApp {
         }
 
         if import_pins {
-            self.import_windows_pins();
+            self.import_windows_pins(false);
         }
 
         if detect_integrations {
@@ -3564,5 +3573,32 @@ mod tests {
         assert_eq!(count, 10);
         assert_eq!(restored, large);
         assert_eq!(edit_restored, edit);
+    }
+
+    #[test]
+    fn settings_footer_hides_update_notices_to_prevent_duplication() {
+        let update_info = Notice {
+            text: "Estás en la última versión.".to_owned(),
+            is_error: false,
+            kind: NoticeKind::Update,
+        };
+        let update_err = Notice {
+            text: "No se pudo comprobar.".to_owned(),
+            is_error: true,
+            kind: NoticeKind::Update,
+        };
+        let general = Notice {
+            text: "2 fijados importados".to_owned(),
+            is_error: false,
+            kind: NoticeKind::General,
+        };
+
+        assert!(settings_footer_notice(Some(&update_info)).is_none());
+        assert!(settings_footer_notice(Some(&update_err)).is_none());
+        assert_eq!(
+            settings_footer_notice(Some(&general)).map(|n| n.text.as_str()),
+            Some("2 fijados importados")
+        );
+        assert!(settings_footer_notice(None).is_none());
     }
 }
