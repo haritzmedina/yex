@@ -25,10 +25,10 @@ use crate::preview::{self, PreviewContent, PreviewData, PreviewMessage};
 use crate::search::{self, SearchMessage, SearchTask};
 use crate::shell;
 use crate::state::clipboard::{ClipboardShortcut, FileClipboard, clipboard_shortcut_from_events};
-use crate::state::tab::{ContextAction, SearchState, Tab, TabAction};
+use crate::state::tab::{ContextAction, SearchState, Tab, TabAction, TabLocation, TrashAction};
 use crate::taskbar::TransferTelemetry;
 use crate::thumbnails::ThumbnailCache;
-use crate::trash_bin::TrashBinMessage;
+use crate::trash_bin::{self, TrashBinMessage, TrashSize};
 use crate::ui::modals::{
     CloseConfirmationState, ConflictState, DefenderResultState, Dialog, PropertiesState,
     SettingsSection, SmbLoginState,
@@ -38,7 +38,6 @@ use crate::ui::theme::{
     apply_theme, border_color, content_bg, detect_system_dark, effective_dark, surface_base,
 };
 use crate::ui::toolbar::ToolbarAction;
-use crate::ui::trash_bin::TrashBinState;
 use crate::ui::views::{DragPayload, pinned_key};
 use crate::undo::{self, UndoAction};
 use crate::updater::{self, UpdateInfo, UpdateMessage, UpdateStatus};
@@ -117,7 +116,7 @@ pub struct YexApp {
     pub(crate) update_info: Option<UpdateInfo>,
     pub(crate) update_dialog_open: bool,
     pub(crate) update_close_allowed: bool,
-    pub(crate) trash_bin: Option<TrashBinState>,
+    pub(crate) trash_busy: bool,
     pub(crate) trash_bin_tx: Sender<TrashBinMessage>,
     pub(crate) trash_bin_rx: Receiver<TrashBinMessage>,
     pub(crate) transfer_registry: Arc<Mutex<Vec<Arc<TransferTelemetry>>>>,
@@ -232,7 +231,7 @@ impl YexApp {
             update_info: None,
             update_dialog_open: false,
             update_close_allowed: false,
-            trash_bin: None,
+            trash_busy: false,
             trash_bin_tx,
             trash_bin_rx,
             transfer_registry: Arc::new(Mutex::new(Vec::new())),
@@ -271,21 +270,25 @@ impl YexApp {
     }
 
     pub(crate) fn open_new_tab(&mut self, path: PathBuf) {
+        self.open_new_tab_location(TabLocation::Path(path));
+    }
+
+    pub(crate) fn open_new_tab_location(&mut self, location: TabLocation) {
         let tab_id = self.next_tab_id;
         self.next_tab_id = self.next_tab_id.wrapping_add(1);
 
-        self.tabs.push(Tab::new(tab_id, path.clone()));
+        self.tabs.push(Tab::new_location(tab_id, location.clone()));
         self.tabs.last_mut().expect("tab").folders_first = self.config.folders_first;
         self.active_tab = self.tabs.len() - 1;
         let tab_index = self.active_tab;
-        self.load_tab(tab_index, path, false);
+        self.load_tab_location(tab_index, location, false);
     }
 
     pub(crate) fn new_tab(&mut self) {
         let path = self
             .tabs
             .get(self.active_tab)
-            .map(|tab| tab.current_dir.clone())
+            .and_then(|tab| tab.current_dir().map(Path::to_path_buf))
             .unwrap_or_else(initial_directory);
         self.open_new_tab(path);
     }
@@ -437,7 +440,7 @@ impl YexApp {
             let path = self
                 .tabs
                 .get(original)
-                .map(|tab| tab.current_dir.clone())
+                .and_then(|tab| tab.current_dir().map(Path::to_path_buf))
                 .unwrap_or_else(initial_directory);
             self.open_new_tab(path);
             let new_tab = self.active_tab;
@@ -450,19 +453,28 @@ impl YexApp {
     }
 
     pub(crate) fn reload_tab(&mut self, tab_index: usize) {
-        let Some(path) = self.tabs.get(tab_index).map(|tab| tab.current_dir.clone()) else {
+        let Some(location) = self.tabs.get(tab_index).map(|tab| tab.location.clone()) else {
             return;
         };
-        self.load_tab(tab_index, path, false);
+        self.load_tab_location(tab_index, location, false);
     }
 
     pub(crate) fn navigate_tab(&mut self, tab_index: usize, path: PathBuf) {
-        self.load_tab(tab_index, path, true);
+        self.load_tab_location(tab_index, TabLocation::Path(path), true);
+    }
+
+    pub(crate) fn load_tab(&mut self, tab_index: usize, path: PathBuf, push_history: bool) {
+        self.load_tab_location(tab_index, TabLocation::Path(path), push_history);
     }
 
     /// Inicia una carga en segundo plano. Las respuestas antiguas se descartan
     /// comparando el id de petición guardado en la pestaña.
-    pub(crate) fn load_tab(&mut self, tab_index: usize, path: PathBuf, push_history: bool) {
+    pub(crate) fn load_tab_location(
+        &mut self,
+        tab_index: usize,
+        location: TabLocation,
+        push_history: bool,
+    ) {
         if tab_index >= self.tabs.len() {
             return;
         }
@@ -474,19 +486,10 @@ impl YexApp {
 
         {
             let tab = &mut self.tabs[tab_index];
+            tab.record_navigation(&location, push_history);
 
-            if tab.history.is_empty() {
-                tab.history.push(path.clone());
-                tab.history_index = 0;
-            } else if push_history && path != tab.current_dir {
-                let keep = (tab.history_index + 1).min(tab.history.len());
-                tab.history.truncate(keep);
-                tab.history.push(path.clone());
-                tab.history_index = tab.history.len() - 1;
-            }
-
-            tab.current_dir = path.clone();
-            tab.path_input = path.display().to_string();
+            tab.location = location.clone();
+            tab.path_input = location.display_input();
             tab.path_edit_mode = false;
             tab.path_select_all = false;
             tab.focus_path_input = false;
@@ -496,6 +499,7 @@ impl YexApp {
             tab.type_ahead_at = None;
             tab.pending_select = None;
             tab.entries.clear();
+            tab.trash_entries.clear();
             tab.order.clear();
             tab.visible.clear();
             tab.selected.clear();
@@ -514,56 +518,182 @@ impl YexApp {
         }
 
         self.notice = None;
-        fs_ops::spawn_load_dir(
-            self.ctx.clone(),
-            self.fs_tx.clone(),
-            tab_id,
-            request_id,
-            path,
-            self.visibility_options(),
-        );
+        match location {
+            TabLocation::Path(path) => {
+                fs_ops::spawn_load_dir(
+                    self.ctx.clone(),
+                    self.fs_tx.clone(),
+                    tab_id,
+                    request_id,
+                    path,
+                    self.visibility_options(),
+                );
+            }
+            TabLocation::RecycleBin => {
+                trash_bin::spawn_list(
+                    self.ctx.clone(),
+                    self.trash_bin_tx.clone(),
+                    tab_id,
+                    request_id,
+                );
+            }
+        }
     }
 
     pub(crate) fn navigate_active(&mut self, path: PathBuf) {
-        self.load_tab(self.active_tab, path, true);
+        self.load_tab_location(self.active_tab, TabLocation::Path(path), true);
+    }
+
+    pub(crate) fn navigate_active_location(&mut self, location: TabLocation) {
+        self.load_tab_location(self.active_tab, location, true);
     }
 
     pub(crate) fn reload_active(&mut self) {
-        let path = self.active().current_dir.clone();
-        self.load_tab(self.active_tab, path, false);
+        let location = self.active().location.clone();
+        self.load_tab_location(self.active_tab, location, false);
+    }
+
+    pub(crate) fn reload_recycle_bin_tabs(&mut self) {
+        let indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab)| tab.is_recycle_bin().then_some(index))
+            .collect();
+        for index in indices {
+            self.load_tab_location(index, TabLocation::RecycleBin, false);
+        }
     }
 
     pub(crate) fn go_back(&mut self) {
-        let tab = self.active();
-        if tab.history_index == 0 {
-            return;
-        }
-
-        let new_index = tab.history_index - 1;
-        let Some(path) = tab.history.get(new_index).cloned() else {
+        let Some(location) = self.active_mut().step_back() else {
             return;
         };
-
-        self.active_mut().history_index = new_index;
-        self.load_tab(self.active_tab, path, false);
+        self.load_tab_location(self.active_tab, location, false);
     }
 
     pub(crate) fn go_forward(&mut self) {
-        let tab = self.active();
-        let new_index = tab.history_index + 1;
-        let Some(path) = tab.history.get(new_index).cloned() else {
+        let Some(location) = self.active_mut().step_forward() else {
             return;
         };
-
-        self.active_mut().history_index = new_index;
-        self.load_tab(self.active_tab, path, false);
+        self.load_tab_location(self.active_tab, location, false);
     }
 
     pub(crate) fn go_up(&mut self) {
-        let Some(parent) = network::parent_path(&self.active().current_dir) else {
+        let Some(parent) = self.active().current_dir().and_then(network::parent_path) else {
             return;
         };
         self.navigate_active(parent);
+    }
+
+    pub(crate) fn poll_trash_bin_messages(&mut self) {
+        let mut reload_trash = false;
+        while let Ok(message) = self.trash_bin_rx.try_recv() {
+            match message {
+                TrashBinMessage::Loaded {
+                    tab_id,
+                    request_id,
+                    result,
+                } => {
+                    let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+                        continue;
+                    };
+                    if tab.pending_request != Some(request_id) || !tab.is_recycle_bin() {
+                        continue;
+                    }
+                    tab.pending_request = None;
+                    tab.loading = false;
+                    match result {
+                        Ok(entries) => {
+                            tab.error = None;
+                            tab.set_trash_entries(entries);
+                        }
+                        Err(error) => {
+                            tab.trash_entries.clear();
+                            tab.order.clear();
+                            tab.visible.clear();
+                            tab.selected.clear();
+                            tab.anchor = None;
+                            tab.error = Some(error);
+                        }
+                    }
+                }
+                TrashBinMessage::ActionFinished { summary, result } => {
+                    self.trash_busy = false;
+                    match result {
+                        Ok(()) => {
+                            if !summary.is_empty() {
+                                self.set_notice(summary, false);
+                            }
+                            reload_trash = true;
+                        }
+                        Err(error) => {
+                            self.set_error(error);
+                        }
+                    }
+                }
+            }
+        }
+        if reload_trash {
+            self.reload_recycle_bin_tabs();
+        }
+    }
+
+    pub(crate) fn execute_trash_restore(&mut self, items: Vec<trash::TrashItem>) {
+        if self.trash_busy || items.is_empty() {
+            return;
+        }
+        self.trash_busy = true;
+        trash_bin::spawn_restore(
+            self.ctx.clone(),
+            self.trash_bin_tx.clone(),
+            items,
+            self.lang,
+        );
+    }
+
+    pub(crate) fn execute_trash_purge(&mut self, items: Vec<trash::TrashItem>) {
+        if self.trash_busy || items.is_empty() {
+            return;
+        }
+        self.trash_busy = true;
+        trash_bin::spawn_purge(
+            self.ctx.clone(),
+            self.trash_bin_tx.clone(),
+            items,
+            self.lang,
+        );
+    }
+
+    pub(crate) fn execute_trash_empty(&mut self) {
+        if self.trash_busy {
+            return;
+        }
+        self.trash_busy = true;
+        trash_bin::spawn_empty(self.ctx.clone(), self.trash_bin_tx.clone(), self.lang);
+    }
+
+    pub(crate) fn handle_trash_action(&mut self, tab_index: usize, action: TrashAction) {
+        match action {
+            TrashAction::Restore(items) => self.execute_trash_restore(items),
+            TrashAction::ConfirmPurge(items) => {
+                if !self.trash_busy && !items.is_empty() {
+                    self.dialog = Some(Dialog::ConfirmTrashPurge { items });
+                }
+            }
+            TrashAction::ConfirmEmpty => {
+                if !self.trash_busy
+                    && let Some(tab) = self.tabs.get(tab_index)
+                    && !tab.trash_entries.is_empty()
+                {
+                    self.dialog = Some(Dialog::ConfirmTrashEmpty {
+                        count: tab.trash_entries.len(),
+                    });
+                }
+            }
+            TrashAction::CopyOriginalLocations(paths) => self.copy_paths_text(paths),
+            TrashAction::Refresh => self.reload_tab(tab_index),
+        }
     }
 
     pub(crate) fn open_entry(&mut self, path: PathBuf, is_dir: bool) {
@@ -917,6 +1047,9 @@ impl YexApp {
                     }
 
                     self.refresh_tabs_for_dirs(&outcome.refresh_dirs);
+                    if operation.title == self.lang.strings().notice_trashing {
+                        self.reload_recycle_bin_tabs();
+                    }
                     self.record_undo(outcome.undo.clone());
                     self.show_operation_outcome(&outcome);
                 }
@@ -1315,18 +1448,21 @@ impl YexApp {
         let mut reloads = Vec::new();
         let mut restart_searches = Vec::new();
         for (index, tab) in self.tabs.iter().enumerate() {
+            let Some(current_dir) = tab.current_dir() else {
+                continue;
+            };
             if tab.search.active {
                 if dirs
                     .iter()
-                    .any(|directory| path_is_within(directory, &tab.current_dir))
+                    .any(|directory| path_is_within(directory, current_dir))
                 {
                     restart_searches.push(index);
                 }
             } else if dirs
                 .iter()
-                .any(|directory| same_path(directory, &tab.current_dir))
+                .any(|directory| same_path(directory, current_dir))
             {
-                reloads.push((index, tab.current_dir.clone()));
+                reloads.push((index, current_dir.to_path_buf()));
             }
         }
 
@@ -1354,9 +1490,12 @@ impl YexApp {
                 continue;
             }
             let tab = &self.tabs[index];
+            let Some(current_dir) = tab.current_dir() else {
+                continue;
+            };
             if affected
                 .iter()
-                .any(|directory| same_path(directory, &tab.current_dir))
+                .any(|directory| same_path(directory, current_dir))
             {
                 reloads.push(index);
             }
@@ -1384,11 +1523,12 @@ impl YexApp {
         let mut paths = Vec::new();
         for index in [left, right] {
             if let Some(tab) = self.tabs.get(index)
+                && let Some(current_dir) = tab.current_dir()
                 && !paths
                     .iter()
-                    .any(|existing: &PathBuf| same_path(existing, &tab.current_dir))
+                    .any(|existing: &PathBuf| same_path(existing, current_dir))
             {
-                paths.push(tab.current_dir.clone());
+                paths.push(current_dir.to_path_buf());
             }
         }
         if let Some(watcher) = &mut self.file_watcher {
@@ -1477,8 +1617,10 @@ impl YexApp {
         self.next_request_id = self.next_request_id.wrapping_add(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let tab = &mut self.tabs[index];
+        let Some(root) = tab.current_dir().map(Path::to_path_buf) else {
+            return;
+        };
         let tab_id = tab.id;
-        let root = tab.current_dir.clone();
 
         tab.cancel_search();
         tab.search = SearchState {
@@ -1889,6 +2031,7 @@ impl YexApp {
             TabAction::Open { path, is_dir } => self.open_entry_in_tab(tab_index, path, is_dir),
             TabAction::Retry => self.reload_tab(tab_index),
             TabAction::Context(action) => self.apply_context_action(action, tab_index),
+            TabAction::Trash(action) => self.handle_trash_action(tab_index, action),
             TabAction::SetColumns(columns) => {
                 if self.config.columns.size != columns.size
                     || self.config.columns.modified != columns.modified
@@ -1950,7 +2093,6 @@ impl YexApp {
             || self.settings_open
             || self.properties.is_some()
             || self.smb_login.is_some()
-            || self.trash_bin.is_some()
             || !self.conflicts.is_empty()
             || self.close_confirmation.is_some()
         {
@@ -1977,7 +2119,11 @@ impl YexApp {
             self.new_tab();
         }
         if new_window {
-            let path = self.active().current_dir.clone();
+            let path = self
+                .active()
+                .current_dir()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(initial_directory);
             if let Err(error) = open_new_window(&path) {
                 self.set_error(error);
             }
@@ -2011,7 +2157,7 @@ impl YexApp {
         if focus_path {
             let tab = self.active_mut();
             tab.path_edit_mode = true;
-            tab.path_input = tab.current_dir.display().to_string();
+            tab.path_input = tab.location.display_input();
             tab.path_select_all = true;
             tab.focus_path_input = true;
         }
@@ -2036,7 +2182,7 @@ impl YexApp {
         if toggle_preview {
             self.toggle_preview();
         }
-        if toggle_search {
+        if toggle_search && !self.active().is_recycle_bin() {
             let index = self.active_tab;
             let active = !self.tabs[index].search.active;
             self.tabs[index].set_search_active(active);
@@ -2127,6 +2273,7 @@ impl YexApp {
             }
 
             let active_tab = self.active_tab;
+            let in_recycle_bin = self.tabs[active_tab].is_recycle_bin();
             if move_up {
                 self.tabs[active_tab].move_selection(-1);
             }
@@ -2142,43 +2289,56 @@ impl YexApp {
             if select_all {
                 self.tabs[active_tab].select_all_visible();
             }
-            if open
-                && let Some((path, is_dir)) = self.tabs[active_tab]
-                    .selected_entry()
-                    .map(|entry| (entry.path.clone(), entry.is_dir))
-            {
-                self.open_entry(path, is_dir);
-            }
-
-            if rename {
-                self.rename_selected();
-            }
-            if permanent_delete {
-                self.delete_selection(true);
-            } else if delete {
-                self.delete_selection(false);
-            }
-            if new_folder {
-                let parent = self.active().current_dir.clone();
-                self.open_new_folder_dialog(parent);
-            }
-            if properties {
-                let mut selected: Vec<PathBuf> =
-                    self.tabs[active_tab].selected.iter().cloned().collect();
-                selected.sort_by_key(|path| path.to_string_lossy().to_lowercase());
-                if selected.is_empty() {
-                    self.open_properties(self.tabs[active_tab].current_dir.clone());
-                } else {
-                    self.open_native_properties(selected);
+            if in_recycle_bin {
+                if (permanent_delete || delete) && !self.trash_busy {
+                    let items = self.tabs[active_tab].selected_trash_items();
+                    if !items.is_empty() {
+                        self.dialog = Some(Dialog::ConfirmTrashPurge { items });
+                    }
                 }
-            }
+            } else {
+                if open
+                    && let Some((path, is_dir)) = self.tabs[active_tab]
+                        .selected_entry()
+                        .map(|entry| (entry.path.clone(), entry.is_dir))
+                {
+                    self.open_entry(path, is_dir);
+                }
 
-            match clipboard_shortcut {
-                Some(ClipboardShortcut::Copy) => self.copy_selection(false),
-                Some(ClipboardShortcut::Cut) => self.copy_selection(true),
-                Some(ClipboardShortcut::Paste) => self.paste_clipboard(),
-                Some(ClipboardShortcut::ShiftDelete) => self.delete_selection(true),
-                None => {}
+                if rename {
+                    self.rename_selected();
+                }
+                if permanent_delete {
+                    self.delete_selection(true);
+                } else if delete {
+                    self.delete_selection(false);
+                }
+                if new_folder
+                    && let Some(parent) = self.active().current_dir().map(Path::to_path_buf)
+                {
+                    self.open_new_folder_dialog(parent);
+                }
+                if properties {
+                    let mut selected: Vec<PathBuf> =
+                        self.tabs[active_tab].selected.iter().cloned().collect();
+                    selected.sort_by_key(|path| path.to_string_lossy().to_lowercase());
+                    if selected.is_empty() {
+                        if let Some(dir) = self.tabs[active_tab].current_dir().map(Path::to_path_buf)
+                        {
+                            self.open_properties(dir);
+                        }
+                    } else {
+                        self.open_native_properties(selected);
+                    }
+                }
+
+                match clipboard_shortcut {
+                    Some(ClipboardShortcut::Copy) => self.copy_selection(false),
+                    Some(ClipboardShortcut::Cut) => self.copy_selection(true),
+                    Some(ClipboardShortcut::Paste) => self.paste_clipboard(),
+                    Some(ClipboardShortcut::ShiftDelete) => self.delete_selection(true),
+                    None => {}
+                }
             }
         }
     }
@@ -2192,10 +2352,12 @@ impl YexApp {
             ToolbarAction::Navigate(path) => self.navigate_active(path),
             ToolbarAction::OpenSettings => self.open_settings(),
             ToolbarAction::ToggleSearch => {
-                let index = self.active_tab;
-                let active = !self.tabs[index].search.active;
-                self.tabs[index].set_search_active(active);
-                self.sync_search();
+                if !self.active().is_recycle_bin() {
+                    let index = self.active_tab;
+                    let active = !self.tabs[index].search.active;
+                    self.tabs[index].set_search_active(active);
+                    self.sync_search();
+                }
             }
             ToolbarAction::TogglePreview => self.toggle_preview(),
         }
@@ -2296,7 +2458,12 @@ impl YexApp {
                                 ui.label(RichText::new(s.status_preparing).size(12.0).weak());
                             }
                         } else if tab.loading {
-                            ui.label(RichText::new(s.view_reading_folder).size(12.0).weak());
+                            let label = if tab.is_recycle_bin() {
+                                s.trash_reading
+                            } else {
+                                s.view_reading_folder
+                            };
+                            ui.label(RichText::new(label).size(12.0).weak());
                         } else if tab.error.is_some() {
                             let color = ui.visuals().error_fg_color;
                             ui.label(
@@ -2305,6 +2472,43 @@ impl YexApp {
                                     .color(color)
                                     .strong(),
                             );
+                        } else if tab.is_recycle_bin() {
+                            let total = tab.trash_entries.len();
+                            let shown = tab.visible.len();
+                            let count_text = if tab.filter.is_empty() {
+                                lang.count_elements(total)
+                            } else {
+                                lang.elements_of_total(shown, total)
+                            };
+                            ui.label(RichText::new(count_text).size(12.0));
+
+                            if !tab.selected.is_empty() {
+                                status_divider(ui, border);
+                                ui.label(
+                                    RichText::new(lang.count_selected(tab.selected.len()))
+                                        .size(12.0),
+                                );
+
+                                let (selected_sized, selected_bytes) = tab
+                                    .trash_entries
+                                    .iter()
+                                    .filter(|entry| tab.selected.contains(&entry.id_key))
+                                    .fold((0usize, 0u64), |(count, bytes), entry| match entry.size
+                                    {
+                                        TrashSize::Bytes(size) => {
+                                            (count + 1, bytes.saturating_add(size))
+                                        }
+                                        _ => (count, bytes),
+                                    });
+                                if selected_sized > 0 {
+                                    status_divider(ui, border);
+                                    ui.label(
+                                        RichText::new(format_size(selected_bytes))
+                                            .size(12.0)
+                                            .weak(),
+                                    );
+                                }
+                            }
                         } else if tab.search.active {
                             if tab.filter.trim().is_empty() {
                                 ui.label(
@@ -2792,13 +2996,9 @@ impl YexApp {
             .tabs
             .iter()
             .enumerate()
-            .map(|(index, tab)| {
-                (
-                    index,
-                    tab.current_dir.clone(),
-                    tab.filter.clone(),
-                    tab.search.active,
-                )
+            .filter_map(|(index, tab)| {
+                let path = tab.current_dir()?.to_path_buf();
+                Some((index, path, tab.filter.clone(), tab.search.active))
             })
             .collect();
 
@@ -2829,7 +3029,6 @@ impl YexApp {
             || self.update_dialog_open
             || self.properties.is_some()
             || self.smb_login.is_some()
-            || self.trash_bin.is_some()
             || !self.conflicts.is_empty()
             || self.defender_result.is_some()
             || self.close_confirmation.is_some()
@@ -2942,8 +3141,9 @@ impl YexApp {
         self.config.last_session_tabs = self
             .tabs
             .iter()
-            .filter(|tab| seen.insert(tab.current_dir.to_string_lossy().to_lowercase()))
-            .map(|tab| tab.current_dir.clone())
+            .filter_map(|tab| tab.current_dir())
+            .filter(|dir| seen.insert(dir.to_string_lossy().to_lowercase()))
+            .map(Path::to_path_buf)
             .collect();
         self.config.save_blocking();
     }
@@ -3042,7 +3242,6 @@ impl eframe::App for YexApp {
             self.show_defender_result();
             self.show_smb_login();
             self.show_conflict();
-            self.show_trash_bin();
         }
         self.show_close_confirmation();
         self.maybe_start_native_drag(frame);

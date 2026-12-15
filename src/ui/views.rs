@@ -13,10 +13,13 @@ use crate::config::{ColumnSettings, ViewMode};
 use crate::fs_ops::EntryInfo;
 use crate::i18n::Lang;
 use crate::integrations::{self, AvailableIntegrations, IntegrationAction, TerminalShell};
-use crate::state::tab::{ContextAction, Marquee, SortColumn, Tab, TabAction, TabUiOptions};
+use crate::state::tab::{
+    ContextAction, Marquee, SortColumn, Tab, TabAction, TabUiOptions, TrashAction, TrashSortColumn,
+};
 use crate::thumbnails::{self, ThumbnailCache};
+use crate::trash_bin::{TrashEntry, TrashSize};
 use crate::ui::icons::{paint_entry_icon, paint_sort_indicator};
-use crate::ui::theme::{content_bg, pane_frame};
+use crate::ui::theme::{border_color, content_bg, pane_frame, surface_raised};
 use crate::util::{format_optional_datetime, format_size, path_key, same_volume};
 
 const ROW_HEIGHT: f32 = 27.0;
@@ -71,6 +74,29 @@ fn paint_entry_visual(
 ) {
     if !entry.is_dir
         && let Some(texture) = thumbnails.file_icon(ctx, &entry.path, large)
+    {
+        painter.image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return;
+    }
+
+    paint_entry_icon(painter, rect, entry.is_dir, &entry.name, dark_mode);
+}
+
+fn paint_trash_entry_visual(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    entry: &TrashEntry,
+    dark_mode: bool,
+    thumbnails: &mut ThumbnailCache,
+) {
+    if !entry.is_dir
+        && let Some(texture) = thumbnails.file_icon_by_name(ctx, &entry.name, false)
     {
         painter.image(
             texture.id(),
@@ -227,6 +253,7 @@ impl YexApp {
             pinned: &pinned_keys,
             integrations: &integrations,
             lang: self.lang,
+            trash_busy: self.trash_busy,
         };
         let dark_mode = self.dark_mode;
         let content = content_bg(dark_mode);
@@ -310,8 +337,11 @@ impl YexApp {
 
         let pane_rect = ui.available_rect_before_wrap();
         if show_header {
-            let title = self.tabs[tab_index].title();
-            let path = self.tabs[tab_index].current_dir.display().to_string();
+            let title = self.tabs[tab_index].title(options.lang);
+            let path = self.tabs[tab_index]
+                .current_dir()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|| options.lang.strings().trash_title.to_owned());
             let accent = if focused {
                 ui.visuals().hyperlink_color
             } else {
@@ -345,7 +375,7 @@ impl YexApp {
         }
 
         let tab_id = self.tabs[tab_index].id;
-        let current_dir = self.tabs[tab_index].current_dir.clone();
+        let current_dir = self.tabs[tab_index].current_dir().map(Path::to_path_buf)?;
 
         if external_files_active(ui.ctx()) && external_pointer_over(ui.ctx(), pane_rect) {
             let hovered_paths: Vec<PathBuf> = ui.input(|input| {
@@ -434,6 +464,10 @@ impl Tab {
         options: &TabUiOptions<'_>,
         thumbnails: &mut ThumbnailCache,
     ) -> Option<TabAction> {
+        if self.is_recycle_bin() {
+            return self.show_recycle_bin(ui, options, thumbnails);
+        }
+
         let lang = options.lang;
         let s = lang.strings();
 
@@ -520,13 +554,451 @@ impl Tab {
         self.show_entries(ui, options, thumbnails)
     }
 
+    fn show_recycle_bin(
+        &mut self,
+        ui: &mut egui::Ui,
+        options: &TabUiOptions<'_>,
+        thumbnails: &mut ThumbnailCache,
+    ) -> Option<TabAction> {
+        let lang = options.lang;
+        let s = lang.strings();
+
+        if let Some(action) = self.show_trash_action_bar(ui, options) {
+            return Some(action);
+        }
+        ui.add_space(4.0);
+
+        if self.loading {
+            ui.add_space((ui.available_height() * 0.30).max(24.0));
+            ui.vertical_centered(|ui| {
+                ui.spinner();
+                ui.add_space(6.0);
+                ui.label(RichText::new(s.trash_reading).weak());
+            });
+            return None;
+        }
+
+        if let Some(error) = &self.error {
+            let mut retry = false;
+            let error_color = ui.visuals().error_fg_color;
+            ui.add_space((ui.available_height() * 0.22).max(20.0));
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(s.trash_title).size(16.0).strong());
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(error).color(error_color)).wrap());
+                ui.add_space(10.0);
+                if ui.button(s.retry).clicked() {
+                    retry = true;
+                }
+            });
+            return retry.then_some(TabAction::Retry);
+        }
+
+        if self.visible.is_empty() {
+            return self.show_trash_empty_state(ui, options);
+        }
+
+        self.show_trash_table(ui, options, thumbnails)
+    }
+
+    fn show_trash_action_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        options: &TabUiOptions<'_>,
+    ) -> Option<TabAction> {
+        let s = options.lang.strings();
+        let dark_mode = ui.visuals().dark_mode;
+        let border = border_color(dark_mode);
+        let raised = surface_raised(dark_mode);
+        let has_entries = !self.trash_entries.is_empty();
+        let has_selection = !self.selected.is_empty();
+        let can_interact = !options.trash_busy && !self.loading;
+        let mut action: Option<TrashAction> = None;
+
+        egui::Frame::NONE
+            .fill(raised)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 26.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        let restore_label = if has_selection {
+                            s.trash_restore
+                        } else {
+                            s.trash_restore_all
+                        };
+                        let restore_enabled =
+                            can_interact && (has_selection || has_entries);
+                        if ui
+                            .add_enabled(
+                                restore_enabled,
+                                egui::Button::new(RichText::new(restore_label).size(12.5))
+                                    .min_size(Vec2::new(0.0, 24.0)),
+                            )
+                            .clicked()
+                        {
+                            let items = if has_selection {
+                                self.selected_trash_items()
+                            } else {
+                                self.trash_entries
+                                    .iter()
+                                    .map(|entry| entry.item.clone())
+                                    .collect()
+                            };
+                            if !items.is_empty() {
+                                action = Some(TrashAction::Restore(items));
+                            }
+                        }
+
+                        let delete_enabled = can_interact && has_selection;
+                        if ui
+                            .add_enabled(
+                                delete_enabled,
+                                egui::Button::new(
+                                    RichText::new(s.trash_delete_permanent).size(12.5),
+                                )
+                                .min_size(Vec2::new(0.0, 24.0)),
+                            )
+                            .clicked()
+                        {
+                            let items = self.selected_trash_items();
+                            if !items.is_empty() {
+                                action = Some(TrashAction::ConfirmPurge(items));
+                            }
+                        }
+
+                        if options.trash_busy {
+                            ui.add_space(4.0);
+                            ui.spinner();
+                            ui.label(RichText::new(s.trash_processing).size(12.0).weak());
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let empty_enabled = can_interact && has_entries;
+                            let error_color = ui.visuals().error_fg_color;
+                            let text = if empty_enabled {
+                                RichText::new(s.trash_empty).size(12.5).color(error_color)
+                            } else {
+                                RichText::new(s.trash_empty).size(12.5)
+                            };
+                            let mut button = egui::Button::new(text).min_size(Vec2::new(0.0, 24.0));
+                            if empty_enabled {
+                                button = button
+                                    .fill(Color32::from_rgba_unmultiplied(
+                                        239,
+                                        68,
+                                        68,
+                                        if dark_mode { 24 } else { 18 },
+                                    ))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(
+                                            239,
+                                            68,
+                                            68,
+                                            if dark_mode { 95 } else { 85 },
+                                        ),
+                                    ));
+                            }
+                            if ui.add_enabled(empty_enabled, button).clicked() {
+                                action = Some(TrashAction::ConfirmEmpty);
+                            }
+                        });
+                    },
+                );
+            });
+
+        action.map(TabAction::Trash)
+    }
+
+    fn show_trash_empty_state(
+        &mut self,
+        ui: &mut egui::Ui,
+        options: &TabUiOptions<'_>,
+    ) -> Option<TabAction> {
+        let lang = options.lang;
+        let s = lang.strings();
+        let message = if self.filter.is_empty() {
+            s.trash_is_empty.to_owned()
+        } else {
+            lang.filter_no_matches(&self.filter)
+        };
+
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+        if response.clicked() {
+            self.selected.clear();
+            self.anchor = None;
+        }
+        if ui.is_rect_visible(rect) {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                message,
+                FontId::proportional(14.0),
+                ui.visuals().weak_text_color(),
+            );
+        }
+
+        let mut action = None;
+        response.context_menu(|ui| {
+            if ui.button(s.refresh).clicked() {
+                action = Some(TrashAction::Refresh);
+                ui.close();
+            }
+        });
+
+        action.map(TabAction::Trash)
+    }
+
+    fn show_trash_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        options: &TabUiOptions<'_>,
+        thumbnails: &mut ThumbnailCache,
+    ) -> Option<TabAction> {
+        let mut sort_click: Option<TrashSortColumn> = None;
+        let mut row_click: Option<(usize, Modifiers)> = None;
+        let mut context_click: Option<(usize, bool)> = None;
+        let mut trash_action: Option<TrashAction> = None;
+        let modifiers = ui.input(|input| input.modifiers);
+        let compact = ui.available_width() < 620.0;
+
+        let name_sort =
+            (self.trash_sort_column == TrashSortColumn::Name).then_some(self.trash_sort_ascending);
+        let location_sort = (self.trash_sort_column == TrashSortColumn::OriginalLocation)
+            .then_some(self.trash_sort_ascending);
+        let deleted_sort = (self.trash_sort_column == TrashSortColumn::Deleted)
+            .then_some(self.trash_sort_ascending);
+        let size_sort =
+            (self.trash_sort_column == TrashSortColumn::Size).then_some(self.trash_sort_ascending);
+
+        let content_rect = ui.available_rect_before_wrap();
+        let mut item_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
+        let selection_fill = ui.visuals().selection.bg_fill;
+        let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
+        let table_clip = ui.clip_rect();
+        let table_left = content_rect.left();
+        let table_right = content_rect.right();
+
+        let entries = &self.trash_entries;
+        let scroll_row = if self.scroll_to_selected {
+            self.anchor.as_ref().and_then(|anchor| {
+                self.visible.iter().position(|&index| {
+                    entries
+                        .get(index)
+                        .is_some_and(|entry| &entry.id_key == anchor)
+                })
+            })
+        } else {
+            None
+        };
+        let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
+
+        let collect_marquee_rects =
+            self.marquee.is_some() || ui.input(|input| input.pointer.primary_down());
+        let mut table = TableBuilder::new(ui)
+            .id_salt(("yex_trash_table", self.id))
+            .striped(false)
+            .resizable(true)
+            .sense(Sense::click())
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .cell_margin(Margin::symmetric(8, 3))
+            .auto_shrink([false, false])
+            .min_scrolled_height(0.0)
+            .column(
+                Column::initial(if compact { 160.0 } else { 250.0 })
+                    .at_least(120.0)
+                    .clip(true),
+            )
+            .column(
+                Column::remainder()
+                    .at_least(if compact { 160.0 } else { 300.0 })
+                    .clip(true),
+            )
+            .column(
+                Column::initial(if compact { 130.0 } else { 165.0 }).at_least(110.0),
+            )
+            .column(
+                Column::initial(if compact { 80.0 } else { 110.0 }).at_least(70.0),
+            );
+
+        if scroll_to_top {
+            table = table.vertical_scroll_offset(0.0);
+        } else if let Some(row) = scroll_row {
+            table = table.scroll_to_row(row, Some(Align::Center));
+        }
+
+        let visible = &self.visible;
+        let selected = &self.selected;
+        let s = options.lang.strings();
+
+        table
+            .header(HEADER_HEIGHT, |mut header| {
+                header.col(|ui| {
+                    if trash_sort_header(ui, s.col_name, name_sort, false) {
+                        sort_click = Some(TrashSortColumn::Name);
+                    }
+                });
+                header.col(|ui| {
+                    if trash_sort_header(ui, s.trash_col_original_location, location_sort, false) {
+                        sort_click = Some(TrashSortColumn::OriginalLocation);
+                    }
+                });
+                header.col(|ui| {
+                    if trash_sort_header(ui, s.trash_col_deleted, deleted_sort, true) {
+                        sort_click = Some(TrashSortColumn::Deleted);
+                    }
+                });
+                header.col(|ui| {
+                    if trash_sort_header(ui, s.col_size, size_sort, true) {
+                        sort_click = Some(TrashSortColumn::Size);
+                    }
+                });
+            })
+            .body(|body| {
+                body.rows(ROW_HEIGHT, visible.len(), |mut row| {
+                    let visible_position = row.index();
+                    let Some(entry) = visible
+                        .get(visible_position)
+                        .and_then(|&index| entries.get(index))
+                    else {
+                        return;
+                    };
+
+                    let display_name = display_file_name(
+                        &entry.name,
+                        entry.is_dir,
+                        options.hide_known_extensions,
+                    );
+                    let is_selected = selected.contains(&entry.id_key);
+
+                    row.col(|ui| {
+                        let row_rect = egui::Rect::from_min_max(
+                            egui::pos2(table_left + 2.0, ui.max_rect().top() + 1.0),
+                            egui::pos2(table_right - 2.0, ui.max_rect().bottom() - 1.0),
+                        );
+                        let fill = if is_selected {
+                            Some(selection_fill)
+                        } else if ui.ctx().rect_contains_pointer(ui.layer_id(), row_rect) {
+                            Some(hover_fill)
+                        } else {
+                            None
+                        };
+                        if let Some(fill) = fill {
+                            ui.ctx()
+                                .layer_painter(ui.layer_id())
+                                .with_clip_rect(table_clip)
+                                .rect_filled(row_rect, egui::CornerRadius::same(4), fill);
+                        }
+
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            paint_trash_entry_visual(
+                                ui.ctx(),
+                                ui.painter(),
+                                icon_rect,
+                                entry,
+                                ui.visuals().dark_mode,
+                                thumbnails,
+                            );
+                            let response = ui.add(
+                                egui::Label::new(display_name.as_str())
+                                    .truncate()
+                                    .selectable(false),
+                            );
+                            response.on_hover_text(entry.original_path.display().to_string());
+                        });
+                    });
+
+                    row.col(|ui| {
+                        let response = ui.add(
+                            egui::Label::new(RichText::new(entry.original_location.as_str()).weak())
+                                .truncate()
+                                .selectable(false),
+                        );
+                        response.on_hover_text(entry.original_path.display().to_string());
+                    });
+
+                    row.col(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.monospace(format_trash_deleted(entry.item.time_deleted));
+                        });
+                    });
+
+                    row.col(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let size_text = format_trash_size(entry.size, options.lang);
+                            if matches!(entry.size, TrashSize::Unknown) {
+                                ui.weak(size_text);
+                            } else {
+                                ui.monospace(size_text);
+                            }
+                        });
+                    });
+
+                    let response = row.response();
+                    if collect_marquee_rects {
+                        item_rects.push((entry.id_key.clone(), response.rect));
+                    }
+                    if response.clicked() {
+                        row_click = Some((visible_position, modifiers));
+                    }
+                    if response.secondary_clicked() {
+                        context_click = Some((visible_position, is_selected));
+                    }
+
+                    response.context_menu(|ui| {
+                        if let Some(action) = trash_entry_context_menu(
+                            ui,
+                            entry,
+                            is_selected,
+                            selected,
+                            entries,
+                            options,
+                        ) {
+                            trash_action = Some(action);
+                            ui.close();
+                        }
+                    });
+                });
+            });
+
+        self.scroll_to_selected = false;
+        self.handle_marquee(
+            ui,
+            content_rect,
+            &item_rects,
+            content_rect.top() + HEADER_HEIGHT + 2.0,
+        );
+
+        if let Some(column) = sort_click {
+            self.set_trash_sort(column);
+        }
+        if let Some((position, was_selected)) = context_click
+            && !was_selected
+        {
+            self.select_row(position, Modifiers::NONE);
+        }
+        if let Some((position, modifiers)) = row_click {
+            self.select_row(position, modifiers);
+        }
+
+        trash_action.map(TabAction::Trash)
+    }
+
     pub(crate) fn show_entries(
         &mut self,
         ui: &mut egui::Ui,
         options: &TabUiOptions<'_>,
         thumbnails: &mut ThumbnailCache,
     ) -> Option<TabAction> {
-        let current_dir = self.current_dir.clone();
+        let current_dir = self.current_dir().map(Path::to_path_buf)?;
         let content_rect = ui.available_rect_before_wrap();
         let background = ui.interact(
             content_rect,
@@ -573,7 +1045,7 @@ impl Tab {
         } else {
             lang.filter_no_matches(&self.filter)
         };
-        let current_dir = self.current_dir.clone();
+        let current_dir = self.current_dir().map(Path::to_path_buf)?;
 
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
         if response.clicked() {
@@ -736,7 +1208,7 @@ impl Tab {
 
         let visible = &self.visible;
         let selected = &self.selected;
-        let current_dir = &self.current_dir;
+        let current_dir = self.current_dir().map(Path::to_path_buf)?;
         let row_height = if search_active { 36.0 } else { ROW_HEIGHT };
 
         let s = options.lang.strings();
@@ -1012,7 +1484,7 @@ impl Tab {
                             entry,
                             row_is_selected,
                             selected,
-                            current_dir,
+                            &current_dir,
                             options,
                         ) {
                             context_action = Some(action);
@@ -1072,7 +1544,7 @@ impl Tab {
         let mut context_action: Option<ContextAction> = None;
         let mut drop_action: Option<TabAction> = None;
         let modifiers = ui.input(|input| input.modifiers);
-        let current_dir = self.current_dir.clone();
+        let current_dir = self.current_dir().map(Path::to_path_buf)?;
         let selected = &self.selected;
         let entries = if search_active {
             &self.search.results
@@ -1303,7 +1775,7 @@ impl Tab {
         let mut context_action: Option<ContextAction> = None;
         let mut drop_action: Option<TabAction> = None;
         let modifiers = ui.input(|input| input.modifiers);
-        let current_dir = self.current_dir.clone();
+        let current_dir = self.current_dir().map(Path::to_path_buf)?;
         let selected = &self.selected;
         let entries = if search_active {
             &self.search.results
@@ -1797,6 +2269,127 @@ fn sort_header(
     });
 
     response.clicked()
+}
+
+fn trash_sort_header(
+    ui: &mut egui::Ui,
+    label: &str,
+    sorted: Option<bool>,
+    right_aligned: bool,
+) -> bool {
+    let response = if right_aligned {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if let Some(ascending) = sorted {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                paint_sort_indicator(
+                    ui.painter(),
+                    rect.shrink(1.5),
+                    ascending,
+                    ui.visuals().hyperlink_color,
+                );
+            }
+            ui.add(egui::Button::new(RichText::new(label).strong()).frame(false))
+        })
+        .inner
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let response = ui.add(egui::Button::new(RichText::new(label).strong()).frame(false));
+            if let Some(ascending) = sorted {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                paint_sort_indicator(
+                    ui.painter(),
+                    rect.shrink(1.5),
+                    ascending,
+                    ui.visuals().hyperlink_color,
+                );
+            }
+            response
+        })
+        .inner
+    };
+    response.clicked()
+}
+
+fn trash_entry_context_menu(
+    ui: &mut egui::Ui,
+    entry: &TrashEntry,
+    row_is_selected: bool,
+    selected: &HashSet<PathBuf>,
+    entries: &[TrashEntry],
+    options: &TabUiOptions<'_>,
+) -> Option<TrashAction> {
+    let s = options.lang.strings();
+    let mut action = None;
+    let can_act = !options.trash_busy;
+
+    let collect_items = || -> Vec<trash::TrashItem> {
+        if row_is_selected {
+            entries
+                .iter()
+                .filter(|candidate| selected.contains(&candidate.id_key))
+                .map(|candidate| candidate.item.clone())
+                .collect()
+        } else {
+            vec![entry.item.clone()]
+        }
+    };
+
+    let collect_original_paths = || -> Vec<PathBuf> {
+        if row_is_selected {
+            entries
+                .iter()
+                .filter(|candidate| selected.contains(&candidate.id_key))
+                .map(|candidate| candidate.original_path.clone())
+                .collect()
+        } else {
+            vec![entry.original_path.clone()]
+        }
+    };
+
+    if ui
+        .add_enabled(can_act, egui::Button::new(s.trash_restore))
+        .clicked()
+    {
+        action = Some(TrashAction::Restore(collect_items()));
+    }
+    if ui.button(s.trash_copy_original_location).clicked() {
+        action = Some(TrashAction::CopyOriginalLocations(collect_original_paths()));
+    }
+    ui.separator();
+    let error_color = ui.visuals().error_fg_color;
+    let delete_label = if can_act {
+        RichText::new(s.trash_delete_permanent).color(error_color)
+    } else {
+        RichText::new(s.trash_delete_permanent)
+    };
+    if ui
+        .add_enabled(can_act, egui::Button::new(delete_label))
+        .clicked()
+    {
+        action = Some(TrashAction::ConfirmPurge(collect_items()));
+    }
+
+    action
+}
+
+fn format_trash_size(size: TrashSize, lang: Lang) -> String {
+    match size {
+        TrashSize::Bytes(bytes) => format_size(bytes),
+        TrashSize::Entries(entries) => lang.count_elements(entries),
+        TrashSize::Unknown => "—".to_owned(),
+    }
+}
+
+fn format_trash_deleted(seconds: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%d/%m/%Y %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".to_owned())
 }
 
 fn entry_kind_label(entry: &EntryInfo, lang: Lang) -> String {

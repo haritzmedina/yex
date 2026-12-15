@@ -99,6 +99,30 @@ impl FileIconCache {
         texture
     }
 
+    /// Devuelve el icono nativo de Windows asociado solo a la extensión del nombre
+    /// (`SHGFI_USEFILEATTRIBUTES`), sin tocar el disco. Útil para ubicaciones virtuales
+    /// como la Papelera de reciclaje.
+    pub fn texture_for_name(
+        &mut self,
+        ctx: &egui::Context,
+        name: &str,
+        large: bool,
+    ) -> Option<TextureHandle> {
+        let extension = Path::new(name)
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let key = (extension, large);
+        if let Some(cached) = self.extension_icons.get(&key) {
+            return cached.clone();
+        }
+
+        let data = load_extension_icon(&key.0, large);
+        let texture = data.map(|data| self.create_texture(ctx, data));
+        self.extension_icons.insert(key, texture.clone());
+        texture
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) {
         let mut messages = Vec::new();
         if let Some(rx) = &self.rx {

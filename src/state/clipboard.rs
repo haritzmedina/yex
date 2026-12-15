@@ -100,7 +100,9 @@ impl YexApp {
     }
 
     pub(crate) fn paste_clipboard(&mut self) {
-        let target_dir = self.active().current_dir.clone();
+        let Some(target_dir) = self.active().current_dir().map(std::path::Path::to_path_buf) else {
+            return;
+        };
         self.paste_into(target_dir);
     }
 

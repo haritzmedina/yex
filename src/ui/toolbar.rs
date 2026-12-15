@@ -11,9 +11,10 @@ use crate::app::{YexApp, open_new_window};
 use crate::config::ViewMode;
 use crate::i18n::Lang;
 use crate::network;
+use crate::state::tab::TabLocation;
 use crate::ui::icons::{
-    PanelIcon, ToolbarIcon, icon_button, paint_breadcrumb_separator, paint_panel_icon,
-    settings_button,
+    LinkIcon, PanelIcon, ToolbarIcon, icon_button, paint_breadcrumb_separator, paint_link_icon,
+    paint_panel_icon, settings_button,
 };
 use crate::ui::theme::{border_color, surface_base, surface_raised, text_edit_bg};
 
@@ -89,13 +90,20 @@ impl YexApp {
                                             let is_active = index == self.active_tab;
                                             let is_secondary =
                                                 self.split_view && index == self.secondary_tab;
-                                            let title = tab.title();
-                                            let tooltip = if is_active {
-                                                lang.tab_tooltip_active(&tab.current_dir)
-                                            } else if is_secondary {
-                                                lang.tab_tooltip_secondary(&tab.current_dir)
-                                            } else {
-                                                tab.current_dir.display().to_string()
+                                            let title = tab.title(lang);
+                                            let tooltip = match &tab.location {
+                                                TabLocation::Path(path) => {
+                                                    if is_active {
+                                                        lang.tab_tooltip_active(path)
+                                                    } else if is_secondary {
+                                                        lang.tab_tooltip_secondary(path)
+                                                    } else {
+                                                        path.display().to_string()
+                                                    }
+                                                }
+                                                TabLocation::RecycleBin => {
+                                                    s.trash_title.to_owned()
+                                                }
                                             };
 
                                             let (tab_rect, response, close_response) = tab_chip(
@@ -170,9 +178,13 @@ impl YexApp {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let tab = &mut self.tabs[self.active_tab];
 
-                                let can_back = tab.history_index > 0;
-                                let can_forward = tab.history_index + 1 < tab.history.len();
-                                let can_up = network::parent_path(&tab.current_dir).is_some();
+                                let is_recycle_bin = tab.is_recycle_bin();
+                                let can_back = tab.can_go_back();
+                                let can_forward = tab.can_go_forward();
+                                let can_up = tab
+                                    .current_dir()
+                                    .and_then(network::parent_path)
+                                    .is_some();
 
                                 if icon_button(
                                     ui,
@@ -261,20 +273,24 @@ impl YexApp {
                                         && (path_response.has_focus()
                                             || path_response.lost_focus());
                                     if submitted {
+                                        let base_dir = tab
+                                            .current_dir()
+                                            .map(Path::to_path_buf)
+                                            .unwrap_or_else(|| PathBuf::from(r"C:\"));
                                         if let Some(path) =
-                                            resolve_input_path(&tab.path_input, &tab.current_dir)
+                                            resolve_input_path(&tab.path_input, &base_dir)
                                         {
                                             toolbar_action = Some(ToolbarAction::Navigate(path));
                                         }
                                         tab.path_edit_mode = false;
-                                        tab.path_input = tab.current_dir.display().to_string();
+                                        tab.path_input = tab.location.display_input();
                                     } else if escape_pressed && path_response.has_focus() {
                                         tab.path_edit_mode = false;
-                                        tab.path_input = tab.current_dir.display().to_string();
+                                        tab.path_input = tab.location.display_input();
                                         path_response.surrender_focus();
                                     } else if path_response.lost_focus() {
                                         tab.path_edit_mode = false;
-                                        tab.path_input = tab.current_dir.display().to_string();
+                                        tab.path_input = tab.location.display_input();
                                     }
                                 } else {
                                     let (rect, background_response) = ui.allocate_exact_size(
@@ -301,32 +317,47 @@ impl YexApp {
                                     child.set_clip_rect(rect.shrink(1.0));
                                     child.spacing_mut().item_spacing.x = 1.0;
                                     let mut segment_clicked = false;
-                                    for (index, (label, path)) in
-                                        breadcrumb_segments(&tab.current_dir).iter().enumerate()
-                                    {
-                                        if index > 0 {
-                                            let (separator_rect, _) = child.allocate_exact_size(
-                                                Vec2::new(10.0, 22.0),
-                                                Sense::hover(),
-                                            );
-                                            paint_breadcrumb_separator(
-                                                child.painter(),
-                                                separator_rect.shrink(1.0),
-                                                child.visuals().weak_text_color(),
-                                            );
+                                    match &tab.location {
+                                        TabLocation::Path(current_dir) => {
+                                            for (index, (label, path)) in
+                                                breadcrumb_segments(current_dir).iter().enumerate()
+                                            {
+                                                if index > 0 {
+                                                    let (separator_rect, _) = child
+                                                        .allocate_exact_size(
+                                                            Vec2::new(10.0, 22.0),
+                                                            Sense::hover(),
+                                                        );
+                                                    paint_breadcrumb_separator(
+                                                        child.painter(),
+                                                        separator_rect.shrink(1.0),
+                                                        child.visuals().weak_text_color(),
+                                                    );
+                                                }
+                                                let response = breadcrumb_pill(&mut child, label);
+                                                if response.clicked() {
+                                                    segment_clicked = true;
+                                                    toolbar_action = Some(ToolbarAction::Navigate(
+                                                        path.clone(),
+                                                    ));
+                                                }
+                                                response.on_hover_text(path.display().to_string());
+                                            }
                                         }
-                                        let response = breadcrumb_pill(&mut child, label);
-                                        if response.clicked() {
-                                            segment_clicked = true;
-                                            toolbar_action =
-                                                Some(ToolbarAction::Navigate(path.clone()));
+                                        TabLocation::RecycleBin => {
+                                            let response =
+                                                trash_breadcrumb_pill(&mut child, s.trash_title);
+                                            if response.clicked() {
+                                                segment_clicked = true;
+                                                toolbar_action = Some(ToolbarAction::Reload);
+                                            }
+                                            response.on_hover_text(s.trash_subtitle);
                                         }
-                                        response.on_hover_text(path.display().to_string());
                                     }
 
                                     if background_response.clicked() && !segment_clicked {
                                         tab.path_edit_mode = true;
-                                        tab.path_input = tab.current_dir.display().to_string();
+                                        tab.path_input = tab.location.display_input();
                                         tab.path_select_all = true;
                                         tab.focus_path_input = true;
                                     }
@@ -349,31 +380,33 @@ impl YexApp {
                                         ToolbarIcon::ViewMode,
                                         &view_tooltip,
                                         s.toolbar_view_mode,
-                                        true,
+                                        !is_recycle_bin,
                                         false,
                                     );
-                                    egui::Popup::menu(&view_response).show(|ui| {
-                                        for mode in ViewMode::ALL {
-                                            if ui
-                                                .selectable_label(
-                                                    view_mode == mode,
-                                                    lang.view_mode_label(mode),
-                                                )
-                                                .clicked()
-                                            {
-                                                view_mode = mode;
-                                                ui.close();
+                                    if !is_recycle_bin {
+                                        egui::Popup::menu(&view_response).show(|ui| {
+                                            for mode in ViewMode::ALL {
+                                                if ui
+                                                    .selectable_label(
+                                                        view_mode == mode,
+                                                        lang.view_mode_label(mode),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    view_mode = mode;
+                                                    ui.close();
+                                                }
                                             }
-                                        }
-                                    });
+                                        });
+                                    }
 
                                     if icon_button(
                                         ui,
                                         ToolbarIcon::Preview,
                                         s.toolbar_preview_tooltip,
                                         s.toolbar_preview,
-                                        true,
-                                        preview_visible,
+                                        !is_recycle_bin,
+                                        preview_visible && !is_recycle_bin,
                                     )
                                     .clicked()
                                     {
@@ -385,8 +418,8 @@ impl YexApp {
                                         ToolbarIcon::Recursive,
                                         s.toolbar_recursive_tooltip,
                                         s.toolbar_recursive,
-                                        true,
-                                        search_active,
+                                        !is_recycle_bin,
+                                        search_active && !is_recycle_bin,
                                     )
                                     .clicked()
                                     {
@@ -497,8 +530,8 @@ impl YexApp {
         {
             match action {
                 TabMenuAction::Duplicate => {
-                    let path = self.tabs[index].current_dir.clone();
-                    self.open_new_tab(path);
+                    let location = self.tabs[index].location.clone();
+                    self.open_new_tab_location(location);
                 }
                 TabMenuAction::CloseOthers => self.close_other_tabs(index),
                 TabMenuAction::Close => self.close_tab(index),
@@ -517,8 +550,10 @@ impl YexApp {
             let delta = self.tab_drag_delta;
             self.dragging_tab = None;
             self.tab_drag_delta = 0.0;
-            if delta.abs() > 40.0 && index < self.tabs.len() {
-                let path = self.tabs[index].current_dir.clone();
+            if delta.abs() > 40.0
+                && index < self.tabs.len()
+                && let Some(path) = self.tabs[index].current_dir().map(Path::to_path_buf)
+            {
                 if let Err(error) = open_new_window(&path) {
                     self.set_error(error);
                 } else if self.tabs.len() > 1 {
@@ -656,6 +691,46 @@ fn breadcrumb_pill(ui: &mut egui::Ui, label: &str) -> egui::Response {
     painter.galley(
         egui::pos2(
             rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response
+}
+
+fn trash_breadcrumb_pill(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let icon_space = 18.0;
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new((icon_space + galley.size().x + 16.0).max(40.0), 22.0),
+        Sense::click(),
+    );
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(5),
+            ui.visuals().widgets.hovered.weak_bg_fill,
+        );
+    }
+    let color = if response.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        Vec2::splat(13.5),
+    );
+    paint_link_icon(LinkIcon::Trash, painter, icon_rect, color);
+    painter.galley(
+        egui::pos2(
+            rect.left() + 25.0,
             rect.center().y - galley.size().y / 2.0,
         ),
         galley,

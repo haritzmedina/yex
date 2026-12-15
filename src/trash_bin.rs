@@ -11,7 +11,7 @@ use trash::os_limited;
 
 use crate::i18n::Lang;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrashSize {
     Bytes(u64),
     Entries(usize),
@@ -21,18 +21,47 @@ pub enum TrashSize {
 #[derive(Clone, Debug)]
 pub struct TrashEntry {
     pub item: TrashItem,
+    pub id_key: PathBuf,
+    pub name: String,
+    pub name_lower: String,
+    pub original_location: String,
+    pub original_location_lower: String,
+    pub original_path: PathBuf,
+    pub is_dir: bool,
     pub size: TrashSize,
 }
 
 impl TrashEntry {
-    pub fn original_path(&self) -> PathBuf {
-        self.item.original_path()
+    pub fn from_item(item: TrashItem, size: TrashSize, is_dir: bool) -> Self {
+        let id_key = PathBuf::from(&item.id);
+        let name = item.name.to_string_lossy().into_owned();
+        let name_lower = name.to_lowercase();
+        let original_path = item.original_path();
+        let original_location = if item.original_parent.as_os_str().is_empty() {
+            original_path.display().to_string()
+        } else {
+            item.original_parent.display().to_string()
+        };
+        let original_location_lower = original_location.to_lowercase();
+        Self {
+            item,
+            id_key,
+            name,
+            name_lower,
+            original_location,
+            original_location_lower,
+            original_path,
+            is_dir,
+            size,
+        }
     }
 }
 
 #[derive(Debug)]
 pub enum TrashBinMessage {
     Loaded {
+        tab_id: u64,
+        request_id: u64,
         result: Result<Vec<TrashEntry>, String>,
     },
     ActionFinished {
@@ -41,10 +70,14 @@ pub enum TrashBinMessage {
     },
 }
 
-pub fn spawn_list(ctx: egui::Context, tx: Sender<TrashBinMessage>) {
+pub fn spawn_list(ctx: egui::Context, tx: Sender<TrashBinMessage>, tab_id: u64, request_id: u64) {
     thread::spawn(move || {
         let result = list_entries();
-        let _ = tx.send(TrashBinMessage::Loaded { result });
+        let _ = tx.send(TrashBinMessage::Loaded {
+            tab_id,
+            request_id,
+            result,
+        });
         ctx.request_repaint();
     });
 }
@@ -99,14 +132,17 @@ fn list_entries() -> Result<Vec<TrashEntry>, String> {
     let mut entries: Vec<TrashEntry> = items
         .into_iter()
         .map(|item| {
-            let size = match os_limited::metadata(&item) {
+            let (size, is_dir) = match os_limited::metadata(&item) {
                 Ok(metadata) => match metadata.size {
-                    trash::TrashItemSize::Bytes(bytes) => TrashSize::Bytes(bytes),
-                    trash::TrashItemSize::Entries(count) => TrashSize::Entries(count),
+                    trash::TrashItemSize::Bytes(bytes) => (
+                        TrashSize::Bytes(bytes),
+                        std::path::Path::new(&item.id).is_dir(),
+                    ),
+                    trash::TrashItemSize::Entries(count) => (TrashSize::Entries(count), true),
                 },
-                Err(_) => TrashSize::Unknown,
+                Err(_) => (TrashSize::Unknown, std::path::Path::new(&item.id).is_dir()),
             };
-            TrashEntry { item, size }
+            TrashEntry::from_item(item, size, is_dir)
         })
         .collect();
     entries.sort_by(|left, right| {
@@ -114,7 +150,7 @@ fn list_entries() -> Result<Vec<TrashEntry>, String> {
             .item
             .time_deleted
             .cmp(&left.item.time_deleted)
-            .then_with(|| left.item.name.cmp(&right.item.name))
+            .then_with(|| left.name_lower.cmp(&right.name_lower))
     });
     Ok(entries)
 }

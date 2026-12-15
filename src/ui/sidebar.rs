@@ -8,7 +8,7 @@ use crate::app::YexApp;
 use crate::config::Config;
 use crate::i18n::Lang;
 use crate::network;
-use crate::state::tab::ContextAction;
+use crate::state::tab::{ContextAction, TabLocation};
 use crate::ui::icons::{LinkIcon, paint_link_icon};
 use crate::ui::theme::{secondary_text_color, surface_base};
 use crate::ui::views::{FolderMenuOptions, folder_context_menu, pinned_key};
@@ -248,9 +248,12 @@ impl YexApp {
         let mut sidebar_action: Option<ContextAction> = None;
         let mut open_network_dialog = false;
         let mut open_trash = false;
+        let mut open_trash_new_tab = false;
         let mut remove_network_link: Option<PathBuf> = None;
         let network_links = self.config.network_links.clone();
-        let current_dir = self.active().current_dir.clone();
+        let active_location = self.active().location.clone();
+        let current_dir = active_location.as_path();
+        let is_trash_active = active_location.is_recycle_bin();
         let pinned_keys = self.pinned_path_keys();
         let integrations = self.available_integrations.clone();
         let has_clipboard = self.has_file_clipboard();
@@ -281,7 +284,7 @@ impl YexApp {
                                 ui,
                                 link.icon,
                                 label,
-                                same_path(&link.path, &current_dir),
+                                current_dir.is_some_and(|dir| same_path(&link.path, dir)),
                             );
                             if response.clicked() {
                                 navigate_to = Some(link.path.clone());
@@ -307,10 +310,23 @@ impl YexApp {
 
                         ui.add_space(2.0);
                         let trash_response =
-                            sidebar_row(ui, LinkIcon::Trash, s.sidebar_trash, false);
+                            sidebar_row(ui, LinkIcon::Trash, s.sidebar_trash, is_trash_active);
                         if trash_response.clicked() {
                             open_trash = true;
                         }
+                        if trash_response.middle_clicked() {
+                            open_trash_new_tab = true;
+                        }
+                        trash_response.context_menu(|ui| {
+                            if ui.button(s.open).clicked() {
+                                open_trash = true;
+                                ui.close();
+                            }
+                            if ui.button(s.open_new_tab).clicked() {
+                                open_trash_new_tab = true;
+                                ui.close();
+                            }
+                        });
                         trash_response.on_hover_text(s.sidebar_trash_tooltip);
 
                         if !self.favorites.is_empty() {
@@ -324,7 +340,7 @@ impl YexApp {
                                     ui,
                                     link.icon,
                                     &link.label,
-                                    same_path(&link.path, &current_dir),
+                                    current_dir.is_some_and(|dir| same_path(&link.path, dir)),
                                 );
                                 if response.clicked() {
                                     navigate_to = Some(link.path.clone());
@@ -401,7 +417,7 @@ impl YexApp {
                                     &label,
                                     usage.as_deref(),
                                     drive.used_fraction(),
-                                    same_path(&drive.path, &current_dir),
+                                    current_dir.is_some_and(|dir| same_path(&drive.path, dir)),
                                     drive.remote,
                                 );
                                 if response.clicked() {
@@ -460,7 +476,7 @@ impl YexApp {
                                     ui,
                                     LinkIcon::Network,
                                     &label,
-                                    same_path(path, &current_dir),
+                                    current_dir.is_some_and(|dir| same_path(path, dir)),
                                 )
                                 .on_hover_text(path.display().to_string());
                                 if response.clicked() {
@@ -496,7 +512,10 @@ impl YexApp {
             self.open_network_dialog();
         }
         if open_trash {
-            self.open_trash_bin();
+            self.navigate_active_location(TabLocation::RecycleBin);
+        }
+        if open_trash_new_tab {
+            self.open_new_tab_location(TabLocation::RecycleBin);
         }
         if let Some(path) = remove_network_link {
             self.config

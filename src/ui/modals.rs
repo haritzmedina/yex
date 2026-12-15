@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::Sender;
 
 use eframe::egui::{self, Align, Color32, Key, Layout, RichText, TextWrapMode, Vec2};
+use trash::TrashItem;
 use zeroize::Zeroize;
 
 use crate::app::YexApp;
@@ -147,6 +148,12 @@ pub(crate) enum Dialog {
     ConfirmDelete {
         paths: Vec<PathBuf>,
     },
+    ConfirmTrashPurge {
+        items: Vec<TrashItem>,
+    },
+    ConfirmTrashEmpty {
+        count: usize,
+    },
 }
 
 pub(crate) enum DialogSubmit {
@@ -155,6 +162,8 @@ pub(crate) enum DialogSubmit {
     NewNotepadFile { parent: PathBuf, name: String },
     ConnectNetwork { path: PathBuf, save: bool },
     ConfirmDelete { paths: Vec<PathBuf> },
+    ConfirmTrashPurge { items: Vec<TrashItem> },
+    ConfirmTrashEmpty,
 }
 
 fn property_card_row(ui: &mut egui::Ui, label: &str, value: &str, divider: bool) {
@@ -479,6 +488,65 @@ impl YexApp {
                             }
                         });
                     }
+                    Dialog::ConfirmTrashPurge { items } => {
+                        let error_color = ui.visuals().error_fg_color;
+                        ui.heading(s.trash_confirm_title);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(lang.trash_confirm_delete_question(items.len()))
+                                .color(error_color),
+                        );
+                        ui.add_space(8.0);
+                        for item in items.iter().take(6) {
+                            let name = item.name.to_string_lossy();
+                            ui.add(
+                                egui::Label::new(RichText::new(format!("· {name}")).weak())
+                                    .truncate(),
+                            );
+                        }
+                        if items.len() > 6 {
+                            ui.label(
+                                RichText::new(lang.and_more_items(items.len() - 6)).weak(),
+                            );
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let confirm = ui.add(egui::Button::new(
+                                RichText::new(s.trash_delete_permanent).color(error_color),
+                            ));
+                            modal_focus.set_first(&confirm);
+                            if confirm.clicked() {
+                                submit = Some(DialogSubmit::ConfirmTrashPurge {
+                                    items: items.clone(),
+                                });
+                            }
+                            if ui.button(s.cancel).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    }
+                    Dialog::ConfirmTrashEmpty { count } => {
+                        let error_color = ui.visuals().error_fg_color;
+                        ui.heading(s.trash_confirm_title);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(lang.trash_confirm_empty_question(*count))
+                                .color(error_color),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let confirm = ui.add(egui::Button::new(
+                                RichText::new(s.trash_empty).color(error_color),
+                            ));
+                            modal_focus.set_first(&confirm);
+                            if confirm.clicked() {
+                                submit = Some(DialogSubmit::ConfirmTrashEmpty);
+                            }
+                            if ui.button(s.cancel).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    }
                 }
                 modal_focus.finish(ui);
             },
@@ -522,6 +590,12 @@ impl YexApp {
             DialogSubmit::ConfirmDelete { paths } => {
                 self.execute_permanent_delete(paths);
             }
+            DialogSubmit::ConfirmTrashPurge { items } => {
+                self.execute_trash_purge(items);
+            }
+            DialogSubmit::ConfirmTrashEmpty => {
+                self.execute_trash_empty();
+            }
         }
     }
 
@@ -554,15 +628,16 @@ impl YexApp {
         let mut vscode_path = integrations.vscode.path.display().to_string();
         let mut detect_integrations = false;
         let mut import_pins = false;
-        let current_dir = self.active().current_dir.clone();
+        let current_dir = self.active().current_dir().map(std::path::Path::to_path_buf);
         let pinned_before = self.config.favorites.clone();
         let mut pin_current = false;
         let mut remove_pin: Option<PathBuf> = None;
-        let current_is_pinned = self
-            .config
-            .favorites
-            .iter()
-            .any(|path| same_path(path, &current_dir));
+        let current_is_pinned = current_dir.as_ref().is_none_or(|dir| {
+            self.config
+                .favorites
+                .iter()
+                .any(|path| same_path(path, dir))
+        });
         let mut section = self.settings_section;
         let available = self.available_integrations.clone();
         let detecting_integrations = self.detecting_integrations;
@@ -1199,7 +1274,10 @@ impl YexApp {
                                                             ),
                                                         )
                                                         .on_hover_text(
-                                                            current_dir.display().to_string(),
+                                                            current_dir
+                                                                .as_ref()
+                                                                .map(|dir| dir.display().to_string())
+                                                                .unwrap_or_default(),
                                                         )
                                                         .clicked()
                                                     {
@@ -1487,13 +1565,14 @@ impl YexApp {
         }
 
         if pin_current
+            && let Some(dir) = current_dir
             && !self
                 .config
                 .favorites
                 .iter()
-                .any(|pinned| same_path(pinned, &current_dir))
+                .any(|pinned| same_path(pinned, &dir))
         {
-            self.toggle_pin(current_dir);
+            self.toggle_pin(dir);
         }
 
         if close {

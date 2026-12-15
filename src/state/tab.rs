@@ -2,22 +2,67 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Modifiers};
 use globset::GlobMatcher;
+use trash::TrashItem;
 
 use crate::config::{ColumnSettings, ViewMode};
 use crate::fs_ops::EntryInfo;
 use crate::i18n::Lang;
 use crate::integrations::{AvailableIntegrations, IntegrationAction};
 use crate::search;
+use crate::trash_bin::{TrashEntry, TrashSize};
 use crate::util::same_path;
 
 const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(800);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TabLocation {
+    Path(PathBuf),
+    RecycleBin,
+}
+
+impl TabLocation {
+    pub(crate) fn is_recycle_bin(&self) -> bool {
+        matches!(self, Self::RecycleBin)
+    }
+
+    pub(crate) fn as_path(&self) -> Option<&Path> {
+        match self {
+            Self::Path(path) => Some(path.as_path()),
+            Self::RecycleBin => None,
+        }
+    }
+
+    pub(crate) fn display_input(&self) -> String {
+        match self {
+            Self::Path(path) => path.display().to_string(),
+            Self::RecycleBin => String::new(),
+        }
+    }
+
+    pub(crate) fn same_location(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::RecycleBin, Self::RecycleBin) => true,
+            (Self::Path(left), Self::Path(right)) => same_path(left, right),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum TrashAction {
+    Restore(Vec<TrashItem>),
+    ConfirmPurge(Vec<TrashItem>),
+    ConfirmEmpty,
+    CopyOriginalLocations(Vec<PathBuf>),
+    Refresh,
+}
 
 #[derive(Debug)]
 pub(crate) enum TabAction {
@@ -27,6 +72,7 @@ pub(crate) enum TabAction {
     },
     Retry,
     Context(ContextAction),
+    Trash(TrashAction),
     SetColumns(ColumnSettings),
     Drop {
         source_tab_id: u64,
@@ -83,6 +129,7 @@ pub(crate) struct TabUiOptions<'a> {
     pub(crate) pinned: &'a HashSet<String>,
     pub(crate) integrations: &'a AvailableIntegrations,
     pub(crate) lang: Lang,
+    pub(crate) trash_busy: bool,
 }
 
 #[derive(Default)]
@@ -117,11 +164,20 @@ pub(crate) enum SortColumn {
     Kind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrashSortColumn {
+    Name,
+    OriginalLocation,
+    Deleted,
+    Size,
+}
+
 pub(crate) struct Tab {
     pub(crate) id: u64,
-    pub(crate) current_dir: PathBuf,
+    pub(crate) location: TabLocation,
     pub(crate) path_input: String,
     pub(crate) entries: Vec<EntryInfo>,
+    pub(crate) trash_entries: Vec<TrashEntry>,
     pub(crate) order: Vec<usize>,
     pub(crate) visible: Vec<usize>,
     pub(crate) filter: String,
@@ -129,12 +185,14 @@ pub(crate) struct Tab {
     pub(crate) filter_glob: Option<GlobMatcher>,
     pub(crate) sort_column: SortColumn,
     pub(crate) sort_ascending: bool,
+    pub(crate) trash_sort_column: TrashSortColumn,
+    pub(crate) trash_sort_ascending: bool,
     pub(crate) folders_first: bool,
     pub(crate) selected: HashSet<PathBuf>,
     pub(crate) anchor: Option<PathBuf>,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
-    pub(crate) history: Vec<PathBuf>,
+    pub(crate) history: Vec<TabLocation>,
     pub(crate) history_index: usize,
     pub(crate) pending_request: Option<u64>,
     pub(crate) scroll_to_selected: bool,
@@ -152,12 +210,19 @@ pub(crate) struct Tab {
 }
 
 impl Tab {
+    #[cfg(test)]
     pub(crate) fn new(id: u64, path: PathBuf) -> Self {
+        Self::new_location(id, TabLocation::Path(path))
+    }
+
+    pub(crate) fn new_location(id: u64, location: TabLocation) -> Self {
         Self {
             id,
-            path_input: path.display().to_string(),
-            current_dir: path.clone(),
+            path_input: location.display_input(),
+            history: vec![location.clone()],
+            location,
             entries: Vec::new(),
+            trash_entries: Vec::new(),
             order: Vec::new(),
             visible: Vec::new(),
             filter: String::new(),
@@ -165,12 +230,13 @@ impl Tab {
             filter_glob: None,
             sort_column: SortColumn::Name,
             sort_ascending: true,
+            trash_sort_column: TrashSortColumn::Deleted,
+            trash_sort_ascending: false,
             folders_first: true,
             selected: HashSet::new(),
             anchor: None,
             loading: false,
             error: None,
-            history: vec![path],
             history_index: 0,
             pending_request: None,
             scroll_to_selected: false,
@@ -188,13 +254,23 @@ impl Tab {
         }
     }
 
-    pub(crate) fn title(&self) -> String {
-        let raw = self
-            .current_dir
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| self.current_dir.display().to_string());
+    pub(crate) fn is_recycle_bin(&self) -> bool {
+        self.location.is_recycle_bin()
+    }
+
+    pub(crate) fn current_dir(&self) -> Option<&Path> {
+        self.location.as_path()
+    }
+
+    pub(crate) fn title(&self, lang: Lang) -> String {
+        let raw = match &self.location {
+            TabLocation::Path(path) => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| path.display().to_string()),
+            TabLocation::RecycleBin => lang.strings().trash_title.to_owned(),
+        };
 
         const MAX_CHARS: usize = 28;
         if raw.chars().count() <= MAX_CHARS {
@@ -206,10 +282,55 @@ impl Tab {
         }
     }
 
+    pub(crate) fn can_go_back(&self) -> bool {
+        self.history_index > 0
+    }
+
+    pub(crate) fn can_go_forward(&self) -> bool {
+        self.history_index + 1 < self.history.len()
+    }
+
+    /// Registra una nueva ubicación en el historial si `push_history` está activo.
+    pub(crate) fn record_navigation(&mut self, location: &TabLocation, push_history: bool) {
+        if self.history.is_empty() {
+            self.history.push(location.clone());
+            self.history_index = 0;
+        } else if push_history && !location.same_location(&self.location) {
+            let keep = (self.history_index + 1).min(self.history.len());
+            self.history.truncate(keep);
+            self.history.push(location.clone());
+            self.history_index = self.history.len() - 1;
+        }
+    }
+
+    pub(crate) fn step_back(&mut self) -> Option<TabLocation> {
+        if self.history_index == 0 {
+            return None;
+        }
+        let new_index = self.history_index - 1;
+        let location = self.history.get(new_index)?.clone();
+        self.history_index = new_index;
+        Some(location)
+    }
+
+    pub(crate) fn step_forward(&mut self) -> Option<TabLocation> {
+        let new_index = self.history_index + 1;
+        let location = self.history.get(new_index)?.clone();
+        self.history_index = new_index;
+        Some(location)
+    }
+
     pub(crate) fn set_entries(&mut self, entries: Vec<EntryInfo>) {
         self.entries = entries;
         self.rebuild_order();
         self.rebuild_visible();
+    }
+
+    pub(crate) fn set_trash_entries(&mut self, entries: Vec<TrashEntry>) {
+        self.trash_entries = entries;
+        self.rebuild_order();
+        self.rebuild_visible();
+        self.prune_selection_to_visible();
     }
 
     /// Selecciona y hace visible el archivo solicitado al abrir la pestaña.
@@ -275,7 +396,48 @@ impl Tab {
         }
     }
 
+    pub(crate) fn item_key_at(&self, index: usize) -> Option<&PathBuf> {
+        if self.is_recycle_bin() {
+            self.trash_entries.get(index).map(|entry| &entry.id_key)
+        } else {
+            self.active_entries().get(index).map(|entry| &entry.path)
+        }
+    }
+
+    fn item_name_lower_at(&self, index: usize) -> Option<&str> {
+        if self.is_recycle_bin() {
+            self.trash_entries
+                .get(index)
+                .map(|entry| entry.name_lower.as_str())
+        } else {
+            self.active_entries()
+                .get(index)
+                .map(|entry| entry.name_lower.as_str())
+        }
+    }
+
     pub(crate) fn rebuild_order(&mut self) {
+        if self.is_recycle_bin() {
+            let column = self.trash_sort_column;
+            let ascending = self.trash_sort_ascending;
+            let folders_first = self.folders_first;
+            let entries = &self.trash_entries;
+            let order = &mut self.order;
+
+            order.clear();
+            order.extend(0..entries.len());
+            order.sort_by(|&left, &right| {
+                compare_trash_entries(
+                    &entries[left],
+                    &entries[right],
+                    column,
+                    ascending,
+                    folders_first,
+                )
+            });
+            return;
+        }
+
         let column = self.sort_column;
         let ascending = self.sort_ascending;
         let folders_first = self.folders_first;
@@ -302,6 +464,27 @@ impl Tab {
     pub(crate) fn rebuild_visible(&mut self) {
         self.visible.clear();
 
+        if self.is_recycle_bin() {
+            self.visible.reserve(self.order.len());
+            if self.filter_lower.is_empty() && self.filter_glob.is_none() {
+                self.visible.extend(self.order.iter().copied());
+            } else {
+                for &index in &self.order {
+                    let entry = &self.trash_entries[index];
+                    let matches = if let Some(glob) = &self.filter_glob {
+                        glob.is_match(&entry.name) || glob.is_match(&entry.original_location)
+                    } else {
+                        entry.name_lower.contains(&self.filter_lower)
+                            || entry.original_location_lower.contains(&self.filter_lower)
+                    };
+                    if matches {
+                        self.visible.push(index);
+                    }
+                }
+            }
+            return;
+        }
+
         if self.search.active {
             self.visible.extend(self.order.iter().copied());
             return;
@@ -327,7 +510,7 @@ impl Tab {
     }
 
     pub(crate) fn apply_filter(&mut self) {
-        if self.search.active {
+        if !self.is_recycle_bin() && self.search.active {
             return;
         }
 
@@ -343,15 +526,10 @@ impl Tab {
             return;
         }
 
-        let entries = if self.search.active {
-            &self.search.results
-        } else {
-            &self.entries
-        };
-        let visible_paths: HashSet<&PathBuf> = self
+        let visible_paths: HashSet<PathBuf> = self
             .visible
             .iter()
-            .filter_map(|&index| entries.get(index).map(|entry| &entry.path))
+            .filter_map(|&index| self.item_key_at(index).cloned())
             .collect();
 
         self.selected.retain(|path| visible_paths.contains(path));
@@ -376,26 +554,32 @@ impl Tab {
         self.rebuild_visible();
     }
 
+    pub(crate) fn set_trash_sort(&mut self, column: TrashSortColumn) {
+        if self.trash_sort_column == column {
+            self.trash_sort_ascending = !self.trash_sort_ascending;
+        } else {
+            self.trash_sort_column = column;
+            self.trash_sort_ascending = !matches!(column, TrashSortColumn::Deleted);
+        }
+
+        self.rebuild_order();
+        self.rebuild_visible();
+    }
+
     pub(crate) fn select_row(&mut self, visible_position: usize, modifiers: Modifiers) {
         let Some(entry_index) = self.visible.get(visible_position).copied() else {
             return;
         };
-        let entries = if self.search.active {
-            &self.search.results
-        } else {
-            &self.entries
-        };
-        let Some(entry) = entries.get(entry_index) else {
+        let Some(path) = self.item_key_at(entry_index).cloned() else {
             return;
         };
-        let path = entry.path.clone();
 
         if modifiers.shift {
             if let Some(anchor) = self.anchor.clone()
                 && let Some(anchor_position) = self
                     .visible
                     .iter()
-                    .position(|&index| entries.get(index).is_some_and(|e| e.path == anchor))
+                    .position(|&index| self.item_key_at(index) == Some(&anchor))
             {
                 let (start, end) = if anchor_position <= visible_position {
                     (anchor_position, visible_position)
@@ -403,12 +587,12 @@ impl Tab {
                     (visible_position, anchor_position)
                 };
 
+                let keys: Vec<PathBuf> = self.visible[start..=end]
+                    .iter()
+                    .filter_map(|&index| self.item_key_at(index).cloned())
+                    .collect();
                 self.selected.clear();
-                for &index in &self.visible[start..=end] {
-                    if let Some(entry) = entries.get(index) {
-                        self.selected.insert(entry.path.clone());
-                    }
-                }
+                self.selected.extend(keys);
                 return;
             }
 
@@ -428,6 +612,9 @@ impl Tab {
     }
 
     pub(crate) fn activate_row(&mut self, visible_position: usize) -> Option<TabAction> {
+        if self.is_recycle_bin() {
+            return None;
+        }
         let entry_index = *self.visible.get(visible_position)?;
         let entries = if self.search.active {
             &self.search.results
@@ -450,17 +637,10 @@ impl Tab {
             return;
         }
 
-        let entries = if self.search.active {
-            &self.search.results
-        } else {
-            &self.entries
-        };
         let current_position = self.anchor.as_ref().and_then(|anchor| {
-            self.visible.iter().position(|&index| {
-                entries
-                    .get(index)
-                    .is_some_and(|entry| &entry.path == anchor)
-            })
+            self.visible
+                .iter()
+                .position(|&index| self.item_key_at(index) == Some(anchor))
         });
 
         let new_position = match current_position {
@@ -477,10 +657,9 @@ impl Tab {
         };
 
         let entry_index = self.visible[new_position];
-        let Some(entry) = entries.get(entry_index) else {
+        let Some(path) = self.item_key_at(entry_index).cloned() else {
             return;
         };
-        let path = entry.path.clone();
         self.selected.clear();
         self.selected.insert(path.clone());
         self.anchor = Some(path);
@@ -494,15 +673,9 @@ impl Tab {
 
         let position = if last { self.visible.len() - 1 } else { 0 };
         let entry_index = self.visible[position];
-        let entries = if self.search.active {
-            &self.search.results
-        } else {
-            &self.entries
-        };
-        let Some(entry) = entries.get(entry_index) else {
+        let Some(path) = self.item_key_at(entry_index).cloned() else {
             return;
         };
-        let path = entry.path.clone();
         self.selected.clear();
         self.selected.insert(path.clone());
         self.anchor = Some(path);
@@ -514,30 +687,27 @@ impl Tab {
             return;
         }
 
-        let entries = if self.search.active {
-            &self.search.results
-        } else {
-            &self.entries
-        };
+        let keys: Vec<PathBuf> = self
+            .visible
+            .iter()
+            .filter_map(|&index| self.item_key_at(index).cloned())
+            .collect();
         self.selected.clear();
-        for &index in &self.visible {
-            if let Some(entry) = entries.get(index) {
-                self.selected.insert(entry.path.clone());
-            }
-        }
+        self.selected.extend(keys.iter().cloned());
 
         let anchor_is_visible = self
             .anchor
             .as_ref()
             .is_some_and(|anchor| self.selected.contains(anchor));
-        if !anchor_is_visible
-            && let Some(entry) = self.visible.first().and_then(|&index| entries.get(index))
-        {
-            self.anchor = Some(entry.path.clone());
+        if !anchor_is_visible && let Some(first) = keys.first() {
+            self.anchor = Some(first.clone());
         }
     }
 
     pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
+        if self.is_recycle_bin() {
+            return Vec::new();
+        }
         let entries = self.active_entries();
         self.order
             .iter()
@@ -548,7 +718,25 @@ impl Tab {
             .collect()
     }
 
+    pub(crate) fn selected_trash_items(&self) -> Vec<TrashItem> {
+        if !self.is_recycle_bin() {
+            return Vec::new();
+        }
+        self.order
+            .iter()
+            .filter_map(|&index| {
+                let entry = self.trash_entries.get(index)?;
+                self.selected
+                    .contains(&entry.id_key)
+                    .then(|| entry.item.clone())
+            })
+            .collect()
+    }
+
     pub(crate) fn selected_entry(&self) -> Option<&EntryInfo> {
+        if self.is_recycle_bin() {
+            return None;
+        }
         let anchor = self
             .anchor
             .as_ref()
@@ -559,7 +747,7 @@ impl Tab {
     }
 
     pub(crate) fn single_selection_path(&self) -> Option<PathBuf> {
-        if self.selected.len() != 1 {
+        if self.is_recycle_bin() || self.selected.len() != 1 {
             return None;
         }
         self.anchor
@@ -593,28 +781,21 @@ impl Tab {
             self.type_ahead.clone()
         };
 
-        let entries = if self.search.active {
-            &self.search.results
-        } else {
-            &self.entries
-        };
         let current_position = self.anchor.as_ref().and_then(|anchor| {
-            self.visible.iter().position(|&index| {
-                entries
-                    .get(index)
-                    .is_some_and(|entry| &entry.path == anchor)
-            })
+            self.visible
+                .iter()
+                .position(|&index| self.item_key_at(index) == Some(anchor))
         });
         let matches: Vec<(usize, PathBuf)> = self
             .visible
             .iter()
             .enumerate()
             .filter_map(|(position, &index)| {
-                let entry = entries.get(index)?;
-                entry
-                    .name_lower
+                let name_lower = self.item_name_lower_at(index)?;
+                let key = self.item_key_at(index)?;
+                name_lower
                     .starts_with(&prefix)
-                    .then(|| (position, entry.path.clone()))
+                    .then(|| (position, key.clone()))
             })
             .collect();
         if matches.is_empty() {
@@ -640,6 +821,54 @@ impl Tab {
         self.scroll_to_selected = true;
         true
     }
+}
+
+fn compare_trash_entries(
+    left: &TrashEntry,
+    right: &TrashEntry,
+    column: TrashSortColumn,
+    ascending: bool,
+    folders_first: bool,
+) -> Ordering {
+    let by_date = matches!(column, TrashSortColumn::Deleted);
+    let folders = if by_date || !folders_first {
+        Ordering::Equal
+    } else {
+        right.is_dir.cmp(&left.is_dir)
+    };
+    if folders != Ordering::Equal {
+        return folders;
+    }
+
+    let ordering = match column {
+        TrashSortColumn::Name => left.name_lower.cmp(&right.name_lower),
+        TrashSortColumn::OriginalLocation => left
+            .original_location_lower
+            .cmp(&right.original_location_lower)
+            .then_with(|| left.name_lower.cmp(&right.name_lower)),
+        TrashSortColumn::Deleted => left
+            .item
+            .time_deleted
+            .cmp(&right.item.time_deleted)
+            .then_with(|| left.name_lower.cmp(&right.name_lower)),
+        TrashSortColumn::Size => compare_trash_size(left.size, right.size)
+            .then_with(|| left.name_lower.cmp(&right.name_lower)),
+    };
+
+    if ascending {
+        ordering
+    } else {
+        ordering.reverse()
+    }
+}
+
+fn compare_trash_size(left: TrashSize, right: TrashSize) -> Ordering {
+    let key = |size: TrashSize| match size {
+        TrashSize::Unknown => (0u8, 0u64),
+        TrashSize::Entries(count) => (1u8, count as u64),
+        TrashSize::Bytes(bytes) => (2u8, bytes),
+    };
+    key(left).cmp(&key(right))
 }
 
 fn compare_entries(
@@ -807,5 +1036,189 @@ mod tests {
             tab.selected.iter().next().map(|path| path.file_name()),
             Some(Some(std::ffi::OsStr::new("otro.txt")))
         );
+    }
+
+    fn trash_entry(
+        id: &str,
+        name: &str,
+        original_parent: &str,
+        time_deleted: i64,
+        size: TrashSize,
+        is_dir: bool,
+    ) -> TrashEntry {
+        TrashEntry::from_item(
+            TrashItem {
+                id: std::ffi::OsString::from(id),
+                name: std::ffi::OsString::from(name),
+                original_parent: PathBuf::from(original_parent),
+                time_deleted,
+            },
+            size,
+            is_dir,
+        )
+    }
+
+    #[test]
+    fn recycle_bin_history_navigates_back_and_forward() {
+        let docs = TabLocation::Path(PathBuf::from(r"C:\Users\demo\Documents"));
+        let downloads = TabLocation::Path(PathBuf::from(r"C:\Users\demo\Downloads"));
+        let mut tab = Tab::new_location(1, docs.clone());
+
+        assert!(!tab.can_go_back());
+        assert!(!tab.can_go_forward());
+
+        tab.record_navigation(&TabLocation::RecycleBin, true);
+        tab.location = TabLocation::RecycleBin;
+        assert!(tab.is_recycle_bin());
+        assert!(tab.can_go_back());
+        assert!(!tab.can_go_forward());
+        assert_eq!(tab.title(Lang::Es), "Papelera de reciclaje");
+        assert_eq!(tab.title(Lang::En), "Recycle Bin");
+
+        tab.record_navigation(&downloads, true);
+        tab.location = downloads.clone();
+        assert!(!tab.is_recycle_bin());
+        assert_eq!(tab.history.len(), 3);
+
+        let back1 = tab.step_back().expect("back to Recycle Bin");
+        assert_eq!(back1, TabLocation::RecycleBin);
+        tab.location = back1;
+        assert!(tab.can_go_back());
+        assert!(tab.can_go_forward());
+
+        let back2 = tab.step_back().expect("back to Documents");
+        assert_eq!(back2, docs);
+        tab.location = back2;
+        assert!(!tab.can_go_back());
+        assert!(tab.can_go_forward());
+
+        let fwd1 = tab.step_forward().expect("forward to Recycle Bin");
+        assert_eq!(fwd1, TabLocation::RecycleBin);
+        tab.location = fwd1;
+
+        let fwd2 = tab.step_forward().expect("forward to Downloads");
+        assert_eq!(fwd2, downloads);
+        tab.location = fwd2;
+        assert!(!tab.can_go_forward());
+    }
+
+    #[test]
+    fn recycle_bin_filters_by_name_and_original_location() {
+        let mut tab = Tab::new_location(1, TabLocation::RecycleBin);
+        tab.set_trash_entries(vec![
+            trash_entry(
+                "id1",
+                "factura.pdf",
+                r"C:\Users\demo\Documentos\Contabilidad",
+                200,
+                TrashSize::Bytes(4096),
+                false,
+            ),
+            trash_entry(
+                "id2",
+                "foto.png",
+                r"C:\Users\demo\Imágenes\Vacaciones",
+                300,
+                TrashSize::Bytes(1024),
+                false,
+            ),
+            trash_entry(
+                "id3",
+                "borrador.txt",
+                r"C:\Users\demo\Escritorio",
+                100,
+                TrashSize::Bytes(512),
+                false,
+            ),
+        ]);
+
+        // Filtro por subcadena de ubicación original
+        tab.filter = "contabilidad".to_owned();
+        tab.apply_filter();
+        let names: Vec<&str> = tab
+            .visible
+            .iter()
+            .map(|&index| tab.trash_entries[index].name.as_str())
+            .collect();
+        assert_eq!(names, ["factura.pdf"]);
+
+        // Filtro glob por nombre
+        tab.filter = "*.png".to_owned();
+        tab.apply_filter();
+        let names: Vec<&str> = tab
+            .visible
+            .iter()
+            .map(|&index| tab.trash_entries[index].name.as_str())
+            .collect();
+        assert_eq!(names, ["foto.png"]);
+
+        // Limpiar filtro recupera todos
+        tab.filter.clear();
+        tab.apply_filter();
+        assert_eq!(tab.visible.len(), 3);
+    }
+
+    #[test]
+    fn recycle_bin_sorts_by_deleted_name_location_and_size() {
+        let mut tab = Tab::new_location(1, TabLocation::RecycleBin);
+        tab.set_trash_entries(vec![
+            trash_entry(
+                "id1",
+                "zeta.txt",
+                r"C:\Beta",
+                100,
+                TrashSize::Bytes(300),
+                false,
+            ),
+            trash_entry(
+                "id2",
+                "alfa.txt",
+                r"C:\Gamma",
+                300,
+                TrashSize::Bytes(100),
+                false,
+            ),
+            trash_entry(
+                "id3",
+                "carpeta",
+                r"C:\Alfa",
+                200,
+                TrashSize::Entries(5),
+                true,
+            ),
+        ]);
+
+        // Por defecto: fecha de eliminación descendente (más reciente primero), mezclando carpetas y archivos
+        fn visible_names(tab: &Tab) -> Vec<&str> {
+            tab.visible
+                .iter()
+                .map(|&index| tab.trash_entries[index].name.as_str())
+                .collect()
+        }
+        assert_eq!(visible_names(&tab), ["alfa.txt", "carpeta", "zeta.txt"]);
+
+        // Ordenar por Nombre ascendente (carpetas primero)
+        tab.set_trash_sort(TrashSortColumn::Name);
+        assert_eq!(visible_names(&tab), ["carpeta", "alfa.txt", "zeta.txt"]);
+
+        // Invertir orden de Nombre
+        tab.set_trash_sort(TrashSortColumn::Name);
+        assert_eq!(visible_names(&tab), ["carpeta", "zeta.txt", "alfa.txt"]);
+
+        // Ordenar por Ubicación original ascendente (carpetas primero)
+        tab.set_trash_sort(TrashSortColumn::OriginalLocation);
+        assert_eq!(visible_names(&tab), ["carpeta", "zeta.txt", "alfa.txt"]);
+
+        // Ordenar por Tamaño ascendente (carpetas primero, luego por bytes)
+        tab.set_trash_sort(TrashSortColumn::Size);
+        assert_eq!(visible_names(&tab), ["carpeta", "alfa.txt", "zeta.txt"]);
+
+        // Selección múltiple y selected_trash_items
+        tab.select_all_visible();
+        assert_eq!(tab.selected_trash_items().len(), 3);
+        tab.select_row(1, Modifiers::NONE);
+        assert_eq!(tab.selected_trash_items().len(), 1);
+        tab.select_row(2, Modifiers::CTRL);
+        assert_eq!(tab.selected_trash_items().len(), 2);
     }
 }

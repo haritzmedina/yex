@@ -153,6 +153,16 @@ impl ThumbnailCache {
             .texture(ctx, path, large, &self.remote_drives)
     }
 
+    /// Devuelve el icono nativo asociado a un nombre de archivo sin tocar el disco.
+    pub fn file_icon_by_name(
+        &mut self,
+        ctx: &egui::Context,
+        name: &str,
+        large: bool,
+    ) -> Option<TextureHandle> {
+        self.file_icons.texture_for_name(ctx, name, large)
+    }
+
     /// Devuelve la textura marcándola como la más reciente de la LRU.
     pub fn texture(&mut self, path: &Path) -> Option<&TextureHandle> {
         if !matches!(self.entries.get(path), Some(CacheEntry::Ready(_))) {
