@@ -168,9 +168,40 @@ show_in_context_menu = true
 show_in_palette = true
 ```
 
-### Extension-Specific Tools (Markdown / Images / PDF)
+### Extension-Specific Tools (Audio / Video / Images / Markdown / PDF)
 
 ```toml
+[[custom_integrations]]
+name = "Edit audio metadata with Mp3tag"
+enabled = true
+kind = "executable"
+command = 'C:\Program Files (x86)\Mp3tag\Mp3tag.exe'
+args = ["/fn:{path}"]
+target = "file"
+allow_multiple = false
+extensions = ["mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma", "aiff", "ape", "mpc"]
+show_in_context_menu = true
+show_in_palette = true
+
+[[custom_integrations]]
+name = "Open folder in Mp3tag"
+kind = "executable"
+command = 'C:\Program Files (x86)\Mp3tag\Mp3tag.exe'
+args = ["/fp:{dir}"]
+target = "folder_or_background"
+show_in_context_menu = true
+show_in_palette = true
+
+[[custom_integrations]]
+name = "Inspect Media Info (FFprobe)"
+kind = "terminal"
+command = "ffprobe"
+args = ["-hide_banner", "{path}"]
+target = "file"
+extensions = ["mp4", "mkv", "mov", "avi", "webm", "mp3", "flac", "wav"]
+show_in_context_menu = true
+show_in_palette = true
+
 [[custom_integrations]]
 name = "Open Markdown in Typora"
 kind = "executable"

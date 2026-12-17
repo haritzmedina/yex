@@ -221,6 +221,22 @@ show_in_context_menu = true
 show_in_palette = true
 ```
 
+### Extension-Filtered Desktop Apps (e.g. Mp3tag Audio Metadata)
+
+```toml
+[[custom_integrations]]
+name = "Edit metadata with Mp3tag"
+enabled = true
+kind = "executable"
+command = 'C:\Program Files (x86)\Mp3tag\Mp3tag.exe'
+args = ["/fn:{path}"]
+target = "file"
+allow_multiple = false
+extensions = ["mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma", "aiff", "ape", "mpc"]
+show_in_context_menu = true
+show_in_palette = true
+```
+
 ### Custom Script / Tool Filtered by Extension
 
 ```toml
