@@ -118,7 +118,7 @@ impl AiToolKind {
         }
     }
 
-    pub const fn supports_cli(self) -> bool {
+    pub const fn supports_gui(self) -> bool {
         !matches!(self, Self::Antigravity)
     }
 }
@@ -262,6 +262,8 @@ pub struct Config {
     pub last_session_tabs: Vec<PathBuf>,
     /// Persiste el historial de recientes en `recent.json` entre sesiones.
     pub persist_recent: bool,
+    /// Incluye rutas UNC y unidades de red (`DRIVE_REMOTE`) en el historial de recientes.
+    pub persist_recent_network: bool,
     /// Retención del historial persistente de recientes.
     pub recent_retention: RecentRetention,
 }
@@ -285,6 +287,7 @@ impl Default for Config {
             restore_session: false,
             last_session_tabs: Vec::new(),
             persist_recent: true,
+            persist_recent_network: false,
             recent_retention: RecentRetention::Week,
         }
     }
@@ -521,6 +524,7 @@ mod tests {
                 PathBuf::from(r"D:\Proyectos"),
             ],
             persist_recent: false,
+            persist_recent_network: true,
             recent_retention: RecentRetention::Month,
         };
 

@@ -139,6 +139,8 @@ pub struct YexApp {
     pub(crate) custom_draft: CustomIntegrationDraft,
     pub(crate) cached_wt_exe: Option<PathBuf>,
     pub(crate) cached_gdrive_roots: Vec<PathBuf>,
+    pub(crate) cached_ai_gui_protocols: [bool; 4],
+    pub(crate) cached_opencode_version: Option<String>,
     pub(crate) transfer_registry: Arc<Mutex<Vec<Arc<TransferTelemetry>>>>,
     pub(crate) taskbar_monitor_running: Arc<AtomicBool>,
     pub(crate) transfers_in_flight: Arc<AtomicUsize>,
@@ -291,6 +293,8 @@ impl YexApp {
             custom_draft: CustomIntegrationDraft::default(),
             cached_wt_exe: None,
             cached_gdrive_roots: Vec::new(),
+            cached_ai_gui_protocols: [false; 4],
+            cached_opencode_version: None,
             transfer_registry: Arc::new(Mutex::new(Vec::new())),
             taskbar_monitor_running: Arc::new(AtomicBool::new(false)),
             transfers_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -332,6 +336,8 @@ impl YexApp {
                 use_windows_terminal: false,
                 windows_terminal: None,
                 ai_tools: Vec::new(),
+                ai_gui_protocols: [false; 4],
+                opencode_version: None,
                 google_drive_roots: Vec::new(),
                 custom: Vec::new(),
             };
@@ -628,6 +634,11 @@ impl YexApp {
     }
 
     pub(crate) fn record_recent(&mut self, path: &Path, is_dir: bool) {
+        if !self.config.persist_recent_network
+            && network::is_network_path(path, &self.remote_drives)
+        {
+            return;
+        }
         self.recent_history
             .record(path.to_path_buf(), is_dir, recent::now_unix());
     }
@@ -936,6 +947,9 @@ impl YexApp {
                             self.config.recent_retention,
                             recent::now_unix(),
                         );
+                        if !self.config.persist_recent_network {
+                            self.recent_history.retain_local_only(&self.remote_drives);
+                        }
                     }
                 }
                 FsMessage::MultiPropertiesUpdated { request_id, data } => {
@@ -1028,6 +1042,9 @@ impl YexApp {
                         .filter(|drive| drive.remote)
                         .filter_map(|drive| network::drive_letter(&drive.path))
                         .collect();
+                    if !self.config.persist_recent_network {
+                        self.recent_history.retain_local_only(&self.remote_drives);
+                    }
                     self.thumbnails
                         .set_network_drives(self.remote_drives.clone());
                     if let Some(watcher) = &mut self.file_watcher {
@@ -1304,6 +1321,13 @@ impl YexApp {
                     self.detecting_integrations = false;
                     self.cached_wt_exe = detected.windows_terminal.clone();
                     self.cached_gdrive_roots = detected.google_drive_roots.clone();
+                    self.cached_ai_gui_protocols = std::array::from_fn(|idx| {
+                        detected
+                            .ai_tool(crate::config::AiToolKind::ALL[idx])
+                            .gui_protocol
+                            .is_some()
+                    });
+                    self.cached_opencode_version = detected.ai_opencode.version.clone();
                     let overwrite = self.detecting_integrations_manual;
                     if self.apply_detected_integrations(&detected, overwrite) {
                         self.config.save_async();
@@ -1335,11 +1359,6 @@ impl YexApp {
                         FilePickerTarget::VsCode => {
                             self.config.integrations.vscode.path = path;
                             self.config.integrations.vscode.enabled = true;
-                        }
-                        FilePickerTarget::AiGui(kind) => {
-                            let cfg = self.config.integrations.ai_tools.get_mut(kind);
-                            cfg.gui_path = path;
-                            cfg.enabled = true;
                         }
                         FilePickerTarget::AiCli(kind) => {
                             let cfg = self.config.integrations.ai_tools.get_mut(kind);
@@ -1408,15 +1427,7 @@ impl YexApp {
         for kind in crate::config::AiToolKind::ALL {
             let found = detected.ai_tool(kind);
             let cfg = self.config.integrations.ai_tools.get_mut(kind);
-            let mut found_any = false;
-            if let Some(gui) = &found.gui
-                && (overwrite || cfg.gui_path.as_os_str().is_empty())
-                && cfg.gui_path != *gui
-            {
-                cfg.gui_path = gui.clone();
-                changed = true;
-                found_any = true;
-            }
+            let mut found_any = found.gui_protocol.is_some();
             if let Some(cli) = &found.cli
                 && (overwrite || cfg.cli_path.as_os_str().is_empty())
                 && cfg.cli_path != *cli
@@ -1425,9 +1436,13 @@ impl YexApp {
                 changed = true;
                 found_any = true;
             }
+            if !kind.supports_gui() && cfg.mode != crate::config::AiLaunchMode::Cli {
+                cfg.mode = crate::config::AiLaunchMode::Cli;
+                changed = true;
+            }
             if found_any && !cfg.enabled {
                 cfg.enabled = true;
-                if found.gui.is_none() && found.cli.is_some() && kind.supports_cli() {
+                if found.gui_protocol.is_none() && found.cli.is_some() {
                     cfg.mode = crate::config::AiLaunchMode::Cli;
                 }
                 changed = true;
@@ -1444,6 +1459,8 @@ impl YexApp {
             self.config.integrations.clone(),
             self.cached_wt_exe.clone(),
             self.cached_gdrive_roots.clone(),
+            self.cached_ai_gui_protocols,
+            self.cached_opencode_version.clone(),
         );
     }
 
@@ -3875,6 +3892,11 @@ impl YexApp {
 
         // 4. Carpetas y archivos recientes (persistentes si está activado)
         for recent in self.recent_history.entries() {
+            if !self.config.persist_recent_network
+                && network::is_network_path(&recent.path, &self.remote_drives)
+            {
+                continue;
+            }
             let name = recent
                 .path
                 .file_name()

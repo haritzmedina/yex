@@ -32,7 +32,6 @@ pub enum FilePickerTarget {
     Vlc,
     WindowsDefender,
     VsCode,
-    AiGui(AiToolKind),
     AiCli(AiToolKind),
     CustomNew,
     CustomEdit(String),
@@ -46,8 +45,9 @@ pub enum GoogleDriveAction {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AiToolAvailability {
-    pub gui: Option<PathBuf>,
+    pub gui_protocol: Option<&'static str>,
     pub cli: Option<PathBuf>,
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +55,8 @@ pub struct AvailableAiTool {
     pub kind: AiToolKind,
     pub mode: AiLaunchMode,
     pub exe: PathBuf,
+    pub gui_protocol: Option<&'static str>,
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -120,6 +122,8 @@ pub struct AvailableIntegrations {
     pub use_windows_terminal: bool,
     pub windows_terminal: Option<PathBuf>,
     pub ai_tools: Vec<AvailableAiTool>,
+    pub ai_gui_protocols: [bool; 4],
+    pub opencode_version: Option<String>,
     pub google_drive_roots: Vec<PathBuf>,
     pub custom: Vec<CustomIntegration>,
 }
@@ -127,22 +131,36 @@ pub struct AvailableIntegrations {
 impl AvailableIntegrations {
     #[cfg(test)]
     pub fn from_config(config: &IntegrationsConfig) -> Self {
-        Self::from_config_with_cached(config, None, Vec::new())
+        Self::from_config_with_cached(config, None, Vec::new(), [false; 4], None)
     }
 
     pub fn from_config_with_cached(
         config: &IntegrationsConfig,
         cached_wt: Option<PathBuf>,
         cached_gdrive_roots: Vec<PathBuf>,
+        cached_ai_gui_protocols: [bool; 4],
+        cached_opencode_version: Option<String>,
     ) -> Self {
         let (seven_zip_fm, seven_zip_g) = seven_zip_pair(&config.seven_zip);
         let notepad_plus_plus = active_path(&config.notepad_plus_plus);
         let notepad_fallback = find_windows_notepad();
 
         let mut ai_tools = Vec::new();
-        for kind in AiToolKind::ALL {
-            if let Some((mode, exe)) = resolve_ai_tool_launch(config.ai_tools.get(kind), kind) {
-                ai_tools.push(AvailableAiTool { kind, mode, exe });
+        for (idx, kind) in AiToolKind::ALL.iter().enumerate() {
+            let gui_detected = cached_ai_gui_protocols[idx];
+            if let Some((mode, exe, gui_protocol)) =
+                resolve_ai_tool_launch(config.ai_tools.get(*kind), *kind, gui_detected)
+            {
+                let version = (*kind == AiToolKind::OpenCode)
+                    .then(|| cached_opencode_version.clone())
+                    .flatten();
+                ai_tools.push(AvailableAiTool {
+                    kind: *kind,
+                    mode,
+                    exe,
+                    gui_protocol,
+                    version,
+                });
             }
         }
 
@@ -167,6 +185,8 @@ impl AvailableIntegrations {
             use_windows_terminal: config.use_windows_terminal,
             windows_terminal: cached_wt,
             ai_tools,
+            ai_gui_protocols: cached_ai_gui_protocols,
+            opencode_version: cached_opencode_version,
             google_drive_roots: cached_gdrive_roots,
             custom,
         }
@@ -359,19 +379,23 @@ pub fn spawn_detect_integrations(ctx: egui::Context, tx: Sender<IntegrationMessa
 }
 
 /// Resuelve en segundo plano qué integraciones configuradas existen realmente,
-/// preservando las rutas ya detectadas de `wt.exe` y Google Drive sin reescanear.
+/// preservando las rutas/protocolos ya detectados sin reescanear.
 pub fn spawn_refresh_available(
     ctx: egui::Context,
     tx: Sender<IntegrationMessage>,
     config: IntegrationsConfig,
     cached_wt: Option<PathBuf>,
     cached_gdrive_roots: Vec<PathBuf>,
+    cached_ai_gui_protocols: [bool; 4],
+    cached_opencode_version: Option<String>,
 ) {
     thread::spawn(move || {
         let available = AvailableIntegrations::from_config_with_cached(
             &config,
             cached_wt,
             cached_gdrive_roots,
+            cached_ai_gui_protocols,
+            cached_opencode_version,
         );
         let _ = tx.send(IntegrationMessage::Available { available });
         ctx.request_repaint();
@@ -395,8 +419,186 @@ pub fn spawn_pick_executable(
         });
 }
 
+/// Protocolo URI verificado para los modos GUI soportados (Antigravity GUI descartado).
+pub const fn ai_gui_protocol(kind: AiToolKind) -> Option<&'static str> {
+    match kind {
+        AiToolKind::Claude => Some("claude"),
+        AiToolKind::Codex => Some("codex"),
+        AiToolKind::OpenCode => Some("opencode"),
+        AiToolKind::Antigravity => None,
+    }
+}
+
+/// Genera el deep link URL-encoded para abrir una carpeta exacta en el modo GUI verificado.
+pub fn build_ai_gui_uri(kind: AiToolKind, dir: &Path) -> Option<String> {
+    let clean = clean_vscode_target_path(dir);
+    let encoded = percent_encode_uri_component(&clean.to_string_lossy());
+    match kind {
+        AiToolKind::Claude => Some(format!("claude://code/new?folder={encoded}")),
+        AiToolKind::Codex => Some(format!("codex://threads/new?path={encoded}")),
+        AiToolKind::OpenCode => Some(format!("opencode://open-project?directory={encoded}")),
+        AiToolKind::Antigravity => None,
+    }
+}
+
+/// Codifica un parámetro de URI según RFC 3986 (solo caracteres no reservados sin escapar).
+pub fn percent_encode_uri_component(input: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(input.len() + 16);
+    for byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn cli_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if dir.is_dir() && !dirs.iter().any(|existing| same_path(existing, &dir)) {
+            dirs.push(dir);
+        }
+    };
+
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            push_unique(dir);
+        }
+    }
+    if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+        push_unique(home.join(".local").join("bin"));
+        push_unique(home.join(".opencode").join("bin"));
+    }
+    if let Some(appdata) = env::var_os("APPDATA").map(PathBuf::from) {
+        push_unique(appdata.join("npm"));
+    }
+    if let Some(pf) = env::var_os("ProgramFiles").map(PathBuf::from) {
+        push_unique(pf.join("nodejs"));
+    }
+    dirs
+}
+
+/// Busca todos los ejecutables `.exe`/`.cmd`/`.bat` para `stem` en `dirs` sin duplicados.
+pub(crate) fn find_cli_candidates_in_dirs(dirs: &[PathBuf], stem: &str) -> Vec<PathBuf> {
+    let names = [
+        format!("{stem}.exe"),
+        format!("{stem}.cmd"),
+        format!("{stem}.bat"),
+    ];
+    let mut found: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() && !found.iter().any(|p| same_path(p, &candidate)) {
+                found.push(candidate);
+            }
+        }
+    }
+    found
+}
+
+/// Extrae `(major, minor, patch)` de la salida de `--version` (ej. `opencode 2.1.4` o `v1.4.0`).
+pub(crate) fn parse_semver_triple(output: &str) -> Option<(u64, u64, u64)> {
+    for token in output.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+        let trimmed = token.trim_start_matches(['v', 'V']);
+        let mut parts = trimmed.split('.');
+        let Some(major) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(minor) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let patch = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        return Some((major, minor, patch));
+    }
+    None
+}
+
+fn probe_cli_version(exe: &Path) -> Option<String> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    let text = output_text(&output.stdout);
+    let text = if text.is_empty() {
+        output_text(&output.stderr)
+    } else {
+        text
+    };
+    let line = text.lines().next().map(str::trim).unwrap_or_default();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
+/// Selecciona el mejor candidato de OpenCode CLI priorizando siempre `2.x` sobre `1.x`.
+pub(crate) fn select_best_opencode_candidate(
+    candidates_with_versions: Vec<(PathBuf, Option<String>)>,
+) -> Option<(PathBuf, Option<String>)> {
+    candidates_with_versions
+        .into_iter()
+        .max_by_key(|(_, ver)| {
+            let triple = ver.as_deref().and_then(parse_semver_triple);
+            let is_v2_plus = u8::from(triple.is_some_and(|(maj, _, _)| maj >= 2));
+            (is_v2_plus, triple.unwrap_or((0, 0, 0)))
+        })
+}
+
 fn detect_integrations() -> DetectedIntegrations {
     let roots = standard_roots();
+    let cli_dirs = cli_search_dirs();
+
+    let claude_cli = find_cli_candidates_in_dirs(&cli_dirs, "claude")
+        .into_iter()
+        .next();
+    let codex_cli = find_cli_candidates_in_dirs(&cli_dirs, "codex")
+        .into_iter()
+        .next();
+    let agy_cli = find_cli_candidates_in_dirs(&cli_dirs, "agy")
+        .into_iter()
+        .next();
+
+    let opencode_candidates = find_cli_candidates_in_dirs(&cli_dirs, "opencode");
+    let opencode_probed: Vec<(PathBuf, Option<String>)> = opencode_candidates
+        .into_iter()
+        .map(|path| {
+            let ver = probe_cli_version(&path);
+            (path, ver)
+        })
+        .collect();
+    let (opencode_cli, opencode_version) =
+        match select_best_opencode_candidate(opencode_probed) {
+            Some((path, ver)) => (Some(path), ver),
+            None => (None, None),
+        };
+
+    let detect_proto = |kind: AiToolKind| {
+        ai_gui_protocol(kind).filter(|scheme| shell::is_uri_protocol_registered(scheme))
+    };
 
     DetectedIntegrations {
         seven_zip: find_standard(&roots, &[r"7-Zip\7zFM.exe", r"7-Zip\7zG.exe"])
@@ -416,53 +618,27 @@ fn detect_integrations() -> DetectedIntegrations {
             ],
         )
         .or_else(|| find_in_path(&["Code.exe", "code.cmd"])),
-        windows_terminal: find_standard(
-            &roots,
-            &[r"Microsoft\WindowsApps\wt.exe"],
-        )
-        .or_else(|| find_in_path(&["wt.exe"])),
+        windows_terminal: find_standard(&roots, &[r"Microsoft\WindowsApps\wt.exe"])
+            .or_else(|| find_in_path(&["wt.exe"])),
         ai_claude: AiToolAvailability {
-            gui: find_standard(
-                &roots,
-                &[
-                    r"AnthropicClaude\claude.exe",
-                    r"Programs\Claude\Claude.exe",
-                    r"Claude\Claude.exe",
-                ],
-            ),
-            cli: find_in_path(&["claude.exe", "claude.cmd", "claude.bat"]),
+            gui_protocol: detect_proto(AiToolKind::Claude),
+            cli: claude_cli,
+            version: None,
         },
         ai_codex: AiToolAvailability {
-            gui: find_standard(
-                &roots,
-                &[
-                    r"Programs\Codex\Codex.exe",
-                    r"Codex\Codex.exe",
-                    r"Programs\ChatGPT\ChatGPT.exe",
-                ],
-            ),
-            cli: find_in_path(&["codex.exe", "codex.cmd", "codex.bat"]),
+            gui_protocol: detect_proto(AiToolKind::Codex),
+            cli: codex_cli,
+            version: None,
         },
         ai_opencode: AiToolAvailability {
-            gui: find_standard(
-                &roots,
-                &[
-                    r"Programs\OpenCode\OpenCode.exe",
-                    r"OpenCode\OpenCode.exe",
-                ],
-            ),
-            cli: find_in_path(&["opencode.exe", "opencode.cmd", "opencode.bat"]),
+            gui_protocol: detect_proto(AiToolKind::OpenCode),
+            cli: opencode_cli,
+            version: opencode_version,
         },
         ai_antigravity: AiToolAvailability {
-            gui: find_standard(
-                &roots,
-                &[
-                    r"Programs\Antigravity\Antigravity.exe",
-                    r"Antigravity\Antigravity.exe",
-                ],
-            )
-            .or_else(|| find_in_path(&["antigravity.exe", "antigravity.cmd"])),
-            cli: None,
+            gui_protocol: None,
+            cli: agy_cli,
+            version: None,
         },
         google_drive_roots: detect_google_drive_roots(),
     }
@@ -537,24 +713,28 @@ pub fn is_google_drive_path(path: &Path, roots: &[PathBuf]) -> bool {
 pub fn resolve_ai_tool_launch(
     cfg: &AiToolConfig,
     kind: AiToolKind,
-) -> Option<(AiLaunchMode, PathBuf)> {
+    gui_protocol_registered: bool,
+) -> Option<(AiLaunchMode, PathBuf, Option<&'static str>)> {
     if !cfg.enabled {
         return None;
     }
-    let gui = (!cfg.gui_path.as_os_str().is_empty() && cfg.gui_path.is_file())
-        .then(|| cfg.gui_path.clone());
-    let cli = (kind.supports_cli()
-        && !cfg.cli_path.as_os_str().is_empty()
-        && cfg.cli_path.is_file())
-    .then(|| cfg.cli_path.clone());
+    let gui_proto = (kind.supports_gui() && gui_protocol_registered)
+        .then(|| ai_gui_protocol(kind))
+        .flatten();
+    let cli = (!cfg.cli_path.as_os_str().is_empty() && cfg.cli_path.is_file())
+        .then(|| cfg.cli_path.clone());
+
+    if !kind.supports_gui() {
+        return cli.map(|p| (AiLaunchMode::Cli, p, None));
+    }
 
     match cfg.mode {
-        AiLaunchMode::Gui => gui
-            .map(|p| (AiLaunchMode::Gui, p))
-            .or_else(|| cli.map(|p| (AiLaunchMode::Cli, p))),
+        AiLaunchMode::Gui => gui_proto
+            .map(|proto| (AiLaunchMode::Gui, PathBuf::new(), Some(proto)))
+            .or_else(|| cli.map(|p| (AiLaunchMode::Cli, p, None))),
         AiLaunchMode::Cli => cli
-            .map(|p| (AiLaunchMode::Cli, p))
-            .or_else(|| gui.map(|p| (AiLaunchMode::Gui, p))),
+            .map(|p| (AiLaunchMode::Cli, p, None))
+            .or_else(|| gui_proto.map(|proto| (AiLaunchMode::Gui, PathBuf::new(), Some(proto)))),
     }
 }
 
@@ -839,12 +1019,12 @@ fn run_action(action: &IntegrationAction) -> Result<(), String> {
             )
         }
         IntegrationAction::AiTool {
+            kind,
             mode,
             exe,
             dir,
             wt_exe,
-            ..
-        } => spawn_ai_tool(*mode, exe, dir, wt_exe.as_deref()),
+        } => spawn_ai_tool(*kind, *mode, exe, dir, wt_exe.as_deref()),
         IntegrationAction::Custom { exe, args, dir } => {
             let clean_dir = clean_vscode_target_path(dir);
             spawn_command(exe, |command| {
@@ -1050,6 +1230,7 @@ fn spawn_terminal(
 }
 
 fn spawn_ai_tool(
+    kind: AiToolKind,
     mode: AiLaunchMode,
     exe: &Path,
     dir: &Path,
@@ -1057,26 +1238,31 @@ fn spawn_ai_tool(
 ) -> Result<(), String> {
     let clean_dir = clean_vscode_target_path(dir);
     match mode {
-        AiLaunchMode::Gui => spawn_command(exe, |command| {
-            command.arg(&clean_dir);
-            #[cfg(windows)]
-            if is_script_executable(exe) {
-                command.creation_flags(CREATE_NO_WINDOW);
-            }
-        }),
+        AiLaunchMode::Gui => {
+            let uri = build_ai_gui_uri(kind, &clean_dir).ok_or_else(|| {
+                format!(
+                    "{} no dispone de modo GUI compatible con apertura de carpeta.",
+                    kind.display_name()
+                )
+            })?;
+            shell::open_uri(&uri)
+        }
         AiLaunchMode::Cli => {
+            let extra_args: Vec<String> = match kind {
+                AiToolKind::Codex => vec!["--cd".to_owned(), clean_dir.to_string_lossy().into_owned()],
+                AiToolKind::OpenCode => vec![clean_dir.to_string_lossy().into_owned()],
+                AiToolKind::Claude | AiToolKind::Antigravity => Vec::new(),
+            };
             if let Some(wt) = wt_exe {
                 spawn_command(wt, |command| {
-                    command
-                        .arg("-d")
-                        .arg(&clean_dir)
-                        .arg(exe);
+                    command.arg("-d").arg(&clean_dir).arg(exe).args(&extra_args);
                 })
             } else {
                 let mut command = Command::new("cmd.exe");
                 command
                     .arg("/K")
                     .arg(exe)
+                    .args(&extra_args)
                     .current_dir(&clean_dir);
                 #[cfg(windows)]
                 command.creation_flags(CREATE_NEW_CONSOLE);
@@ -1370,38 +1556,97 @@ mod tests {
     }
 
     #[test]
-    fn ai_tool_launch_respects_gui_vs_cli_mode_and_fallback() {
+    fn ai_tool_launch_respects_gui_vs_cli_mode_and_discards_antigravity_gui() {
         let root = temp_dir("ai_mode");
-        let gui = root.join("Claude.exe");
         let cli = root.join("claude.cmd");
-        fs::write(&gui, b"x").expect("gui");
+        let agy = root.join("agy.cmd");
         fs::write(&cli, b"x").expect("cli");
+        fs::write(&agy, b"x").expect("agy");
 
         let mut cfg = AiToolConfig {
             enabled: true,
             mode: AiLaunchMode::Cli,
-            gui_path: gui.clone(),
+            gui_path: PathBuf::new(),
             cli_path: cli.clone(),
         };
         assert_eq!(
-            resolve_ai_tool_launch(&cfg, AiToolKind::Claude),
-            Some((AiLaunchMode::Cli, cli.clone()))
+            resolve_ai_tool_launch(&cfg, AiToolKind::Claude, true),
+            Some((AiLaunchMode::Cli, cli.clone(), None))
         );
 
         cfg.mode = AiLaunchMode::Gui;
         assert_eq!(
-            resolve_ai_tool_launch(&cfg, AiToolKind::Claude),
-            Some((AiLaunchMode::Gui, gui.clone()))
+            resolve_ai_tool_launch(&cfg, AiToolKind::Claude, true),
+            Some((AiLaunchMode::Gui, PathBuf::new(), Some("claude")))
         );
 
-        // Antigravity es solo GUI incluso si el modo fuera Cli.
-        cfg.mode = AiLaunchMode::Cli;
+        // Si el protocolo GUI no está registrado, cae al CLI.
         assert_eq!(
-            resolve_ai_tool_launch(&cfg, AiToolKind::Antigravity),
-            Some((AiLaunchMode::Gui, gui))
+            resolve_ai_tool_launch(&cfg, AiToolKind::Claude, false),
+            Some((AiLaunchMode::Cli, cli, None))
+        );
+
+        // Antigravity GUI está descartado: siempre usa CLI `agy`.
+        let agy_cfg = AiToolConfig {
+            enabled: true,
+            mode: AiLaunchMode::Gui,
+            gui_path: PathBuf::new(),
+            cli_path: agy.clone(),
+        };
+        assert_eq!(
+            resolve_ai_tool_launch(&agy_cfg, AiToolKind::Antigravity, true),
+            Some((AiLaunchMode::Cli, agy, None))
+        );
+        assert_eq!(ai_gui_protocol(AiToolKind::Antigravity), None);
+        assert_eq!(
+            build_ai_gui_uri(AiToolKind::Antigravity, Path::new(r"E:\repo")),
+            None
         );
 
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn finds_cli_executables_across_dirs_and_prioritizes_opencode_v2_over_v1() {
+        let root = temp_dir("opencode_prio");
+        let dir_v1 = root.join("local_bin");
+        let dir_v2 = root.join("nodejs");
+        fs::create_dir_all(&dir_v1).expect("dir_v1");
+        fs::create_dir_all(&dir_v2).expect("dir_v2");
+        let v1_exe = dir_v1.join("opencode.exe");
+        let v2_cmd = dir_v2.join("opencode.cmd");
+        fs::write(&v1_exe, b"x").expect("v1");
+        fs::write(&v2_cmd, b"x").expect("v2");
+
+        let found = find_cli_candidates_in_dirs(&[dir_v1, dir_v2], "opencode");
+        assert_eq!(found, vec![v1_exe.clone(), v2_cmd.clone()]);
+
+        let best = select_best_opencode_candidate(vec![
+            (v1_exe, Some("opencode 1.4.2".to_owned())),
+            (v2_cmd.clone(), Some("opencode 2.0.1".to_owned())),
+        ]);
+        assert_eq!(best, Some((v2_cmd, Some("opencode 2.0.1".to_owned()))));
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn builds_url_encoded_gui_deep_links_for_verified_protocols() {
+        let dir = Path::new(r"\\?\E:\Mi Proyecto\yex\");
+        assert_eq!(
+            build_ai_gui_uri(AiToolKind::Claude, dir).as_deref(),
+            Some("claude://code/new?folder=E%3A%5CMi%20Proyecto%5Cyex")
+        );
+        assert_eq!(
+            build_ai_gui_uri(AiToolKind::Codex, dir).as_deref(),
+            Some("codex://threads/new?path=E%3A%5CMi%20Proyecto%5Cyex")
+        );
+        assert_eq!(
+            build_ai_gui_uri(AiToolKind::OpenCode, dir).as_deref(),
+            Some("opencode://open-project?directory=E%3A%5CMi%20Proyecto%5Cyex")
+        );
+        #[cfg(windows)]
+        assert!(!shell::is_uri_protocol_registered("yex_nonexistent_proto_test"));
     }
 
     #[test]

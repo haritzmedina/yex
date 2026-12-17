@@ -888,6 +888,146 @@ pub fn invoke_google_drive_context_action(_path: &Path, _copy_link: bool) -> Res
     Err("La integración con Google Drive solo está disponible en Windows.".to_owned())
 }
 
+/// Comprueba de forma universal en Windows si un protocolo URI (clásico o MSIX/Store)
+/// está registrado mediante `HKEY_CLASSES_ROOT\<scheme>` (`URL Protocol`) y `AssocQueryStringW`.
+/// Debe invocarse siempre desde un hilo worker.
+#[cfg(windows)]
+pub fn is_uri_protocol_registered(scheme: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CLASSES_ROOT, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        ASSOCF_NONE, ASSOCSTR_APPID, ASSOCSTR_COMMAND, ASSOCSTR_EXECUTABLE, AssocQueryStringW,
+    };
+
+    struct OwnedHKey(HKEY);
+    impl Drop for OwnedHKey {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` fue abierto por `RegOpenKeyExW` y pertenece en exclusiva a esta guarda.
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    let trimmed = scheme.trim().trim_end_matches(':');
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let scheme_wide = to_wide(trimmed);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: `scheme_wide` es UTF-16 terminado en nulo y `hkey` es puntero de salida válido.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CLASSES_ROOT,
+            scheme_wide.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status != 0 || hkey.is_null() {
+        return false;
+    }
+    let key_guard = OwnedHKey(hkey);
+
+    let url_proto = to_wide("URL Protocol");
+    // SAFETY: `key_guard.0` es un `HKEY` válido y `url_proto` es UTF-16 terminado en nulo.
+    let has_url_protocol = unsafe {
+        RegQueryValueExW(
+            key_guard.0,
+            url_proto.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0;
+    if !has_url_protocol {
+        return false;
+    }
+
+    // Comprueba mediante `AssocQueryStringW` tanto manejadores clásicos como AppModel/MSIX.
+    for assoc_str in [ASSOCSTR_COMMAND, ASSOCSTR_EXECUTABLE, ASSOCSTR_APPID] {
+        let mut needed: u32 = 0;
+        // SAFETY: `scheme_wide` es UTF-16 terminado en nulo y `needed` es puntero de salida válido.
+        let hr = unsafe {
+            AssocQueryStringW(
+                ASSOCF_NONE,
+                assoc_str,
+                scheme_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &mut needed,
+            )
+        };
+        if (hr == 0 || hr == 1) && needed > 1 {
+            return true;
+        }
+    }
+
+    // Respaldo: comprueba subclave clásica `shell\open\command` bajo `HKCR\<scheme>`.
+    let cmd_subkey = to_wide(r"shell\open\command");
+    let mut sub_hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: `key_guard.0` es un `HKEY` abierto y `cmd_subkey` es UTF-16 terminado en nulo.
+    let sub_ok = unsafe {
+        RegOpenKeyExW(
+            key_guard.0,
+            cmd_subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut sub_hkey,
+        )
+    } == 0;
+    if sub_ok && !sub_hkey.is_null() {
+        let _sub_guard = OwnedHKey(sub_hkey);
+        return true;
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_uri_protocol_registered(_scheme: &str) -> bool {
+    false
+}
+
+/// Abre un URI registrado en el Shell de Windows (`claude://...`, `codex://...`, `opencode://...`).
+/// Debe invocarse siempre desde un hilo worker.
+#[cfg(windows)]
+pub fn open_uri(uri: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_ASYNCOK, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+
+    let wide = to_wide(uri);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
+        fMask: SEE_MASK_ASYNCOK,
+        lpFile: wide.as_ptr(),
+        nShow: 1, // SW_SHOWNORMAL
+        ..SHELLEXECUTEINFOW::default()
+    };
+
+    // SAFETY: `wide` es UTF-16 terminado en nulo válido durante `ShellExecuteExW`.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "No se pudo abrir «{uri}»: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_uri(uri: &str) -> Result<(), String> {
+    open::that(uri).map_err(|err| format!("No se pudo abrir «{uri}»: {err}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

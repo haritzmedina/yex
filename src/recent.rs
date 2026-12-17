@@ -2,7 +2,7 @@
 //!
 //! Todas las lecturas y escrituras se ejecutan en segundo plano (0 I/O en el hilo de UI).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{RecentRetention, config_path};
 use crate::fs_ops::FsMessage;
+use crate::network;
 use crate::undo::unix_now;
 use crate::util::same_path;
 
@@ -77,6 +78,12 @@ impl RecentHistory {
         while self.entries.len() > MAX_RECENT_ENTRIES {
             self.entries.pop_back();
         }
+    }
+
+    /// Elimina rutas UNC y unidades de red (`DRIVE_REMOTE`) usando solo la caché en memoria.
+    pub fn retain_local_only(&mut self, remote_drives: &HashSet<char>) {
+        self.entries
+            .retain(|entry| !network::is_network_path(&entry.path, remote_drives));
     }
 
     /// Combina entradas cargadas desde disco por detrás de las registradas durante el arranque.
@@ -347,5 +354,25 @@ mod tests {
         if let Some(parent) = file.parent() {
             fs::remove_dir_all(parent).ok();
         }
+    }
+
+    #[test]
+    fn excludes_unc_and_remote_drive_paths_when_local_only() {
+        let mut history = RecentHistory::default();
+        let remote_drives: HashSet<char> = ['Y', 'Z'].into_iter().collect();
+        history.record(PathBuf::from(r"C:\Local\doc.txt"), false, 100);
+        history.record(PathBuf::from(r"\\nas\share\video.mp4"), false, 110);
+        history.record(PathBuf::from(r"Y:\mapped\project"), true, 120);
+        history.record(PathBuf::from(r"E:\DevelopProjects\yex"), true, 130);
+
+        history.retain_local_only(&remote_drives);
+
+        assert_eq!(history.len(), 2);
+        assert!(
+            history
+                .entries()
+                .iter()
+                .all(|e| !network::is_network_path(&e.path, &remote_drives))
+        );
     }
 }

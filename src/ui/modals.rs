@@ -747,6 +747,7 @@ impl YexApp {
         let mut columns = self.config.columns;
         let mut restore_session = self.config.restore_session;
         let mut persist_recent = self.config.persist_recent;
+        let mut persist_recent_network = self.config.persist_recent_network;
         let mut recent_retention = self.config.recent_retention;
         let mut clear_recent = false;
         let mut auto_check_updates = self.config.auto_check_updates;
@@ -758,14 +759,13 @@ impl YexApp {
         let mut vlc_path = integrations.vlc.path.display().to_string();
         let mut defender_path = integrations.windows_defender.path.display().to_string();
         let mut vscode_path = integrations.vscode.path.display().to_string();
-        let mut ai_paths: [(String, String); 4] = std::array::from_fn(|idx| {
-            let cfg = integrations
+        let mut ai_cli_paths: [String; 4] = std::array::from_fn(|idx| {
+            integrations
                 .ai_tools
-                .get(crate::config::AiToolKind::ALL[idx]);
-            (
-                cfg.gui_path.display().to_string(),
-                cfg.cli_path.display().to_string(),
-            )
+                .get(crate::config::AiToolKind::ALL[idx])
+                .cli_path
+                .display()
+                .to_string()
         });
         let mut custom_draft = self.custom_draft.clone();
         let mut browse_request: Option<(crate::integrations::FilePickerTarget, String)> = None;
@@ -1080,37 +1080,72 @@ impl YexApp {
                                                         );
                                                     },
                                                 );
+                                                ui.add_enabled_ui(persist_recent, |ui| {
+                                                    Self::settings_row(
+                                                        ui,
+                                                        s.settings_persist_recent_network,
+                                                        s.settings_persist_recent_network_desc,
+                                                        true,
+                                                        |ui| {
+                                                            Self::toggle_switch(
+                                                                ui,
+                                                                &mut persist_recent_network,
+                                                                lang,
+                                                            );
+                                                        },
+                                                    );
+                                                });
                                                 let retention_label = |r: crate::config::RecentRetention| match r {
                                                     crate::config::RecentRetention::Day => s.settings_recent_1d,
                                                     crate::config::RecentRetention::Week => s.settings_recent_1w,
                                                     crate::config::RecentRetention::Month => s.settings_recent_1m,
                                                 };
-                                                Self::settings_row_with_control(
-                                                    ui,
-                                                    s.settings_recent_retention,
-                                                    s.settings_recent_retention_desc,
-                                                    185.0,
-                                                    false,
-                                                    |ui| {
-                                                        ui.horizontal(|ui| {
-                                                            if ui.button(s.settings_clear_recent).clicked() {
-                                                                clear_recent = true;
-                                                            }
-                                                            egui::ComboBox::from_id_salt("yex_settings_recent_retention")
-                                                                .selected_text(retention_label(recent_retention))
-                                                                .width(95.0)
-                                                                .show_ui(ui, |ui| {
-                                                                    for option in crate::config::RecentRetention::ALL {
-                                                                        ui.selectable_value(
-                                                                            &mut recent_retention,
-                                                                            option,
-                                                                            retention_label(option),
-                                                                        );
-                                                                    }
-                                                                });
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        RichText::new(s.settings_recent_retention)
+                                                            .size(13.0)
+                                                            .strong(),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                s.settings_recent_retention_desc,
+                                                            )
+                                                            .weak()
+                                                            .size(11.5),
+                                                        )
+                                                        .wrap_mode(TextWrapMode::Wrap),
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.add_enabled_ui(persist_recent, |ui| {
+                                                            egui::ComboBox::from_id_salt(
+                                                                "yex_settings_recent_retention",
+                                                            )
+                                                            .selected_text(retention_label(
+                                                                recent_retention,
+                                                            ))
+                                                            .width(120.0)
+                                                            .show_ui(ui, |ui| {
+                                                                for option in
+                                                                    crate::config::RecentRetention::ALL
+                                                                {
+                                                                    ui.selectable_value(
+                                                                        &mut recent_retention,
+                                                                        option,
+                                                                        retention_label(option),
+                                                                    );
+                                                                }
+                                                            });
                                                         });
-                                                    },
-                                                );
+                                                        if ui
+                                                            .button(s.settings_clear_recent)
+                                                            .clicked()
+                                                        {
+                                                            clear_recent = true;
+                                                        }
+                                                    });
+                                                });
                                             });
 
                                             ui.add_space(10.0);
@@ -1332,10 +1367,41 @@ impl YexApp {
                                                 {
                                                     let tool_cfg =
                                                         integrations.ai_tools.get_mut(*kind);
-                                                    let detected = available
-                                                        .ai_tools
-                                                        .iter()
-                                                        .any(|t| t.kind == *kind);
+                                                    let gui_detected = available.ai_gui_protocols[idx];
+                                                    let cli_detected =
+                                                        !tool_cfg.cli_path.as_os_str().is_empty()
+                                                            && tool_cfg.cli_path.is_file();
+                                                    let any_detected = gui_detected || cli_detected;
+                                                    let status_text = if any_detected {
+                                                        let mut parts = Vec::new();
+                                                        if gui_detected
+                                                            && let Some(proto) =
+                                                                crate::integrations::ai_gui_protocol(
+                                                                    *kind,
+                                                                )
+                                                        {
+                                                            parts.push(format!("{proto}://"));
+                                                        }
+                                                        if cli_detected {
+                                                            if *kind
+                                                                == crate::config::AiToolKind::OpenCode
+                                                                && let Some(ver) =
+                                                                    &available.opencode_version
+                                                            {
+                                                                parts.push(format!("CLI ({ver})"));
+                                                            } else {
+                                                                parts.push("CLI".to_owned());
+                                                            }
+                                                        }
+                                                        format!(
+                                                            "{} ({})",
+                                                            s.settings_detected,
+                                                            parts.join(" + ")
+                                                        )
+                                                    } else {
+                                                        s.settings_not_found.to_owned()
+                                                    };
+
                                                     ui.horizontal(|ui| {
                                                         ui.label(
                                                             RichText::new(kind.display_name())
@@ -1350,26 +1416,7 @@ impl YexApp {
                                                                     &mut tool_cfg.enabled,
                                                                     lang,
                                                                 );
-                                                                let (badge, color) = if detected {
-                                                                    (
-                                                                        s.settings_detected,
-                                                                        Color32::from_rgb(
-                                                                            86, 190, 120,
-                                                                        ),
-                                                                    )
-                                                                } else {
-                                                                    (
-                                                                        s.settings_not_found,
-                                                                        ui.visuals()
-                                                                            .weak_text_color(),
-                                                                    )
-                                                                };
-                                                                ui.label(
-                                                                    RichText::new(badge)
-                                                                        .color(color)
-                                                                        .size(11.5),
-                                                                );
-                                                                if kind.supports_cli() {
+                                                                if kind.supports_gui() {
                                                                     let mode_label = |m| match m {
                                                                         crate::config::AiLaunchMode::Gui => s.settings_ai_mode_gui,
                                                                         crate::config::AiLaunchMode::Cli => s.settings_ai_mode_cli,
@@ -1398,17 +1445,27 @@ impl YexApp {
                                                             },
                                                         );
                                                     });
+                                                    let status_color = if any_detected {
+                                                        Color32::from_rgb(86, 190, 120)
+                                                    } else {
+                                                        ui.visuals().weak_text_color()
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(status_text)
+                                                            .color(status_color)
+                                                            .size(11.5),
+                                                    );
                                                     ui.add_space(3.0);
                                                     ui.horizontal(|ui| {
                                                         ui.label(
-                                                            RichText::new(s.settings_ai_gui_path)
+                                                            RichText::new(s.settings_ai_cli_path)
                                                                 .weak()
                                                                 .size(11.5),
                                                         );
                                                         ui.add_sized(
                                                             Vec2::new(250.0, 24.0),
                                                             egui::TextEdit::singleline(
-                                                                &mut ai_paths[idx].0,
+                                                                &mut ai_cli_paths[idx],
                                                             )
                                                             .font(egui::TextStyle::Monospace)
                                                             .hint_text(s.settings_exe_path_hint)
@@ -1418,49 +1475,14 @@ impl YexApp {
                                                         );
                                                         if ui.button(s.settings_browse).clicked() {
                                                             browse_request = Some((
-                                                                crate::integrations::FilePickerTarget::AiGui(*kind),
+                                                                crate::integrations::FilePickerTarget::AiCli(*kind),
                                                                 format!(
-                                                                    "{} (GUI)",
+                                                                    "{} (CLI)",
                                                                     kind.display_name()
                                                                 ),
                                                             ));
                                                         }
                                                     });
-                                                    if kind.supports_cli() {
-                                                        ui.add_space(2.0);
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(
-                                                                RichText::new(
-                                                                    s.settings_ai_cli_path,
-                                                                )
-                                                                .weak()
-                                                                .size(11.5),
-                                                            );
-                                                            ui.add_sized(
-                                                                Vec2::new(250.0, 24.0),
-                                                                egui::TextEdit::singleline(
-                                                                    &mut ai_paths[idx].1,
-                                                                )
-                                                                .font(egui::TextStyle::Monospace)
-                                                                .hint_text(s.settings_exe_path_hint)
-                                                                .background_color(text_edit_bg(
-                                                                    dark_mode,
-                                                                )),
-                                                            );
-                                                            if ui
-                                                                .button(s.settings_browse)
-                                                                .clicked()
-                                                            {
-                                                                browse_request = Some((
-                                                                    crate::integrations::FilePickerTarget::AiCli(*kind),
-                                                                    format!(
-                                                                        "{} (CLI)",
-                                                                        kind.display_name()
-                                                                    ),
-                                                                ));
-                                                            }
-                                                        });
-                                                    }
                                                     if idx + 1 < crate::config::AiToolKind::ALL.len()
                                                     {
                                                         ui.add_space(5.0);
@@ -2101,8 +2123,10 @@ impl YexApp {
         integrations.vscode.path = PathBuf::from(vscode_path.trim());
         for (idx, kind) in crate::config::AiToolKind::ALL.iter().enumerate() {
             let cfg = integrations.ai_tools.get_mut(*kind);
-            cfg.gui_path = PathBuf::from(ai_paths[idx].0.trim());
-            cfg.cli_path = PathBuf::from(ai_paths[idx].1.trim());
+            cfg.cli_path = PathBuf::from(ai_cli_paths[idx].trim());
+            if !kind.supports_gui() {
+                cfg.mode = crate::config::AiLaunchMode::Cli;
+            }
         }
 
         let mut changed = false;
@@ -2161,12 +2185,17 @@ impl YexApp {
         }
 
         if persist_recent != self.config.persist_recent
+            || persist_recent_network != self.config.persist_recent_network
             || recent_retention != self.config.recent_retention
         {
             self.config.persist_recent = persist_recent;
+            self.config.persist_recent_network = persist_recent_network;
             self.config.recent_retention = recent_retention;
             self.recent_history
                 .prune(recent_retention, crate::recent::now_unix());
+            if !persist_recent_network {
+                self.recent_history.retain_local_only(&self.remote_drives);
+            }
             if persist_recent {
                 crate::recent::save_recent_async(self.recent_history.clone(), recent_retention);
             }

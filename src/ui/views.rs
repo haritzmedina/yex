@@ -752,27 +752,22 @@ pub(crate) fn folder_context_menu(
             context_separator(ui);
         }
         if extra_folder_gdrive {
-            if context_menu_row(ui, ContextMenuIcon::Open, s.ctx_gdrive_open, None, false).clicked()
-            {
-                action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
-                    path: dir.to_path_buf(),
-                    action: integrations::GoogleDriveAction::OpenInDrive,
-                }));
-            }
-            if context_menu_row(
-                ui,
-                ContextMenuIcon::CopyPath,
-                s.ctx_gdrive_copy_link,
-                None,
-                false,
-            )
-            .clicked()
-            {
-                action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
-                    path: dir.to_path_buf(),
-                    action: integrations::GoogleDriveAction::CopyLink,
-                }));
-            }
+            context_menu_submenu(ui, ContextMenuIcon::Open, "Google Drive", |ui| {
+                if ui.button(s.ctx_gdrive_open).clicked() {
+                    action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
+                        path: dir.to_path_buf(),
+                        action: integrations::GoogleDriveAction::OpenInDrive,
+                    }));
+                    ui.close();
+                }
+                if ui.button(s.ctx_gdrive_copy_link).clicked() {
+                    action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
+                        path: dir.to_path_buf(),
+                        action: integrations::GoogleDriveAction::CopyLink,
+                    }));
+                    ui.close();
+                }
+            });
         }
         if extra_folder_ai {
             context_menu_submenu(ui, ContextMenuIcon::Terminal, s.ctx_open_with_ai, |ui| {
@@ -3668,28 +3663,22 @@ fn entry_context_menu(
                 context_separator(ui);
             }
             if extra_gdrive {
-                if context_menu_row(ui, ContextMenuIcon::Open, s.ctx_gdrive_open, None, false)
-                    .clicked()
-                {
-                    action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
-                        path: entry.path.clone(),
-                        action: integrations::GoogleDriveAction::OpenInDrive,
-                    }));
-                }
-                if context_menu_row(
-                    ui,
-                    ContextMenuIcon::CopyPath,
-                    s.ctx_gdrive_copy_link,
-                    None,
-                    false,
-                )
-                .clicked()
-                {
-                    action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
-                        path: entry.path.clone(),
-                        action: integrations::GoogleDriveAction::CopyLink,
-                    }));
-                }
+                context_menu_submenu(ui, ContextMenuIcon::Open, "Google Drive", |ui| {
+                    if ui.button(s.ctx_gdrive_open).clicked() {
+                        action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
+                            path: entry.path.clone(),
+                            action: integrations::GoogleDriveAction::OpenInDrive,
+                        }));
+                        ui.close();
+                    }
+                    if ui.button(s.ctx_gdrive_copy_link).clicked() {
+                        action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
+                            path: entry.path.clone(),
+                            action: integrations::GoogleDriveAction::CopyLink,
+                        }));
+                        ui.close();
+                    }
+                });
             }
             if extra_ai {
                 context_menu_submenu(ui, ContextMenuIcon::Terminal, s.ctx_open_with_ai, |ui| {
