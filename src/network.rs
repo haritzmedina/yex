@@ -87,10 +87,11 @@ pub fn is_remote_drive(path: &Path) -> bool {
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 
     let mut root: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if root.last() != Some(&(b'\\' as u16)) {
-        root.push(b'\\' as u16);
+    if root.last() != Some(&u16::from(b'\\')) {
+        root.push(u16::from(b'\\'));
     }
     root.push(0);
+    // SAFETY: `root` es una cadena UTF-16 terminada en nulo válida durante toda la llamada.
     let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
     drive_type == 4
 }
@@ -209,6 +210,19 @@ pub fn list_shares(server: &str) -> Result<Vec<ShareInfo>, NetworkFailure> {
         NetShareEnum, SHARE_INFO_1, STYPE_DISKTREE, STYPE_MASK,
     };
 
+    struct NetApiBufferGuard(*mut u8);
+
+    impl Drop for NetApiBufferGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` fue asignado por `NetShareEnum` y es propiedad exclusiva de esta guarda.
+                unsafe {
+                    NetApiBufferFree(self.0.cast());
+                }
+            }
+        }
+    }
+
     let server_name = if server.starts_with(r"\\") {
         server.to_owned()
     } else {
@@ -223,6 +237,7 @@ pub fn list_shares(server: &str) -> Result<Vec<ShareInfo>, NetworkFailure> {
         let mut entries_read = 0u32;
         let mut total_entries = 0u32;
 
+        // SAFETY: `server_wide` es UTF-16 terminado en nulo y todos los punteros de salida son válidos en pila.
         let status = unsafe {
             NetShareEnum(
                 server_wide.as_ptr(),
@@ -234,17 +249,15 @@ pub fn list_shares(server: &str) -> Result<Vec<ShareInfo>, NetworkFailure> {
                 &mut resume,
             )
         };
+        let _buffer_guard = NetApiBufferGuard(buffer);
 
         if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
-            if !buffer.is_null() {
-                unsafe {
-                    NetApiBufferFree(buffer.cast());
-                }
-            }
             return Err(NetworkFailure::with_status(status));
         }
 
         if !buffer.is_null() {
+            // SAFETY: Con nivel 1 y `status` exitoso, `NetShareEnum` garantiza un array de `entries_read`
+            // elementos `SHARE_INFO_1` alineados dentro de `buffer` hasta que `_buffer_guard` se libere.
             let entries = unsafe {
                 slice::from_raw_parts(buffer.cast::<SHARE_INFO_1>(), entries_read as usize)
             };
@@ -252,14 +265,11 @@ pub fn list_shares(server: &str) -> Result<Vec<ShareInfo>, NetworkFailure> {
                 if entry.shi1_type & STYPE_MASK != STYPE_DISKTREE {
                     continue;
                 }
+                // SAFETY: `shi1_netname` es un puntero UTF-16 terminado en nulo (o nulo) perteneciente a `buffer`.
                 let name = unsafe { wide_ptr_to_string(entry.shi1_netname) };
                 if !name.is_empty() {
                     shares.push(ShareInfo { name });
                 }
-            }
-
-            unsafe {
-                NetApiBufferFree(buffer.cast());
             }
         }
 
@@ -320,6 +330,8 @@ pub fn connect_share(
         .map_or(std::ptr::null(), |value| value.as_ptr());
     let flags = if remember { CONNECT_UPDATE_PROFILE } else { 0 };
 
+    // SAFETY: `resource`, `password_ptr` y `user_ptr` apuntan a buffers UTF-16 terminados en nulo
+    // válidos durante toda la llamada a `WNetAddConnection2W`.
     let status = unsafe { WNetAddConnection2W(&resource, password_ptr, user_ptr, flags) };
     if let Some(password) = password_wide.as_mut() {
         password.zeroize();
@@ -362,6 +374,7 @@ unsafe fn wide_ptr_to_string(pointer: *const u16) -> String {
     }
 
     let mut length = 0usize;
+    // SAFETY: El llamador garantiza que `pointer` apunta a una cadena UTF-16 terminada en nulo.
     while unsafe { *pointer.add(length) } != 0 {
         length += 1;
     }
@@ -369,6 +382,7 @@ unsafe fn wide_ptr_to_string(pointer: *const u16) -> String {
         return String::new();
     }
 
+    // SAFETY: Se ha verificado que hay `length` unidades `u16` legibles antes del terminador nulo.
     let units = unsafe { std::slice::from_raw_parts(pointer, length) };
     OsString::from_wide(units).to_string_lossy().into_owned()
 }

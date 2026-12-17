@@ -988,6 +988,7 @@ impl Lang {
 
 #[cfg(windows)]
 fn detect_system_uncached() -> Lang {
+    // SAFETY: `GetUserDefaultUILanguage` no toma punteros ni tiene precondiciones de memoria.
     let lang_id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
     Lang::from_lang_id(lang_id)
 }

@@ -317,7 +317,9 @@ fn rename_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
     let from = wide(from);
     let to = wide(to);
-    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+    // SAFETY: `from` y `to` son cadenas UTF-16 terminadas en nulo válidas durante `MoveFileW`.
+    let moved = unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) };
+    if moved == 0 {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(())

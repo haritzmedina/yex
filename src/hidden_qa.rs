@@ -38,12 +38,14 @@ pub fn start(path: &Path) {
 
     let mut name = [0u16; 128];
     let mut bytes = 0;
+    // SAFETY: `GetThreadDesktop(GetCurrentThreadId())` devuelve el escritorio del hilo actual;
+    // `name` tiene capacidad `size_of_val(&name)` bytes y `bytes` es escribible en pila.
     let ok = unsafe {
         GetUserObjectInformationW(
             GetThreadDesktop(GetCurrentThreadId()),
             UOI_NAME,
             name.as_mut_ptr().cast(),
-            std::mem::size_of_val(&name) as u32,
+            u32::try_from(std::mem::size_of_val(&name)).unwrap_or(256),
             &mut bytes,
         )
     };

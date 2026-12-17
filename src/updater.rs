@@ -108,7 +108,8 @@ fn detect_packaged_msix() -> bool {
     }
 
     let mut buffer = [0u16; 256];
-    let mut len = buffer.len() as u32;
+    let mut len = u32::try_from(buffer.len()).unwrap_or(256);
+    // SAFETY: `len` coincide con la capacidad de `buffer` y ambos son escribibles en pila.
     let status = unsafe { GetCurrentPackageFullName(&mut len, buffer.as_mut_ptr()) };
     status == ERROR_SUCCESS || status == ERROR_INSUFFICIENT_BUFFER
 }

@@ -25,23 +25,8 @@ use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 
-
 #[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetVolumeInformationW(
-        root_path_name: *const u16,
-        volume_name_buffer: *mut u16,
-        volume_name_size: u32,
-        volume_serial_number: *mut u32,
-        maximum_component_length: *mut u32,
-        file_system_flags: *mut u32,
-        file_system_name_buffer: *mut u16,
-        file_system_name_size: u32,
-    ) -> i32;
-
-    fn GetDriveTypeW(root_path_name: *const u16) -> u32;
-}
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
 
 const DRIVE_UNKNOWN: u32 = 0;
 const DRIVE_NO_ROOT_DIR: u32 = 1;
@@ -458,11 +443,12 @@ pub fn spawn_load_drives(ctx: egui::Context, tx: Sender<FsMessage>) {
 #[cfg(windows)]
 fn drive_type_from_api(path: &Path) -> u32 {
     let mut root: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if root.last() != Some(&(b'\\' as u16)) {
-        root.push(b'\\' as u16);
+    if root.last() != Some(&u16::from(b'\\')) {
+        root.push(u16::from(b'\\'));
     }
     root.push(0);
 
+    // SAFETY: `root` es una cadena UTF-16 terminada en nulo válida durante toda la llamada.
     unsafe { GetDriveTypeW(root.as_ptr()) }
 }
 
@@ -621,6 +607,7 @@ fn volume_cluster_size(path: &Path) -> u64 {
     let mut bytes_per_sector: u32 = 0;
     let mut free_clusters: u32 = 0;
     let mut total_clusters: u32 = 0;
+    // SAFETY: `wide` es UTF-16 terminado en nulo y todos los punteros de salida apuntan a variables locales válidas.
     let ok = unsafe {
         GetDiskFreeSpaceW(
             wide.as_ptr(),
@@ -631,7 +618,7 @@ fn volume_cluster_size(path: &Path) -> u64 {
         )
     };
     if ok != 0 && sectors_per_cluster > 0 && bytes_per_sector > 0 {
-        (sectors_per_cluster as u64).saturating_mul(bytes_per_sector as u64)
+        u64::from(sectors_per_cluster).saturating_mul(u64::from(bytes_per_sector))
     } else {
         4096
     }
@@ -656,10 +643,12 @@ fn file_size_on_disk(path: &Path, logical_size: u64, cluster_size: u64) -> u64 {
         .chain(std::iter::once(0))
         .collect();
     let mut high: u32 = 0;
+    // SAFETY: `wide` es UTF-16 terminado en nulo y `high` es escribible en pila.
     let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
     const INVALID_FILE_SIZE: u32 = u32::MAX;
+    // SAFETY: `GetLastError` consulta el código de error del hilo actual sin precondiciones de memoria.
     let allocated = if low != INVALID_FILE_SIZE || unsafe { GetLastError() } == 0 {
-        ((high as u64) << 32) | (low as u64)
+        (u64::from(high) << 32) | u64::from(low)
     } else {
         logical_size
     };
@@ -2373,17 +2362,18 @@ fn target_is_inside_source(target_dir: &Path, source: &Path) -> bool {
 #[cfg(windows)]
 fn volume_label_from_api(path: &Path) -> Option<String> {
     let mut root: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if root.last() != Some(&(b'\\' as u16)) {
-        root.push(b'\\' as u16);
+    if root.last() != Some(&u16::from(b'\\')) {
+        root.push(u16::from(b'\\'));
     }
     root.push(0);
 
     let mut name = [0u16; 261];
+    // SAFETY: `root` es UTF-16 terminado en nulo, `name` tiene capacidad `name.len()` y los punteros opcionales son nulos.
     let ok = unsafe {
         GetVolumeInformationW(
             root.as_ptr(),
             name.as_mut_ptr(),
-            name.len() as u32,
+            u32::try_from(name.len()).unwrap_or(261),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),

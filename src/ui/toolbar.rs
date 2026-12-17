@@ -328,15 +328,15 @@ impl YexApp {
 
                 // Actualiza las zonas de hit-test nativo Win32 (arrastre en zona izquierda y espacio libre).
                 if let Some(hit_test) = &self.titlebar_hit_test {
-                    hit_test.update(
-                        ui.ctx().pixels_per_point(),
-                        TITLEBAR_HEIGHT,
-                        left_rect.right() - strip_rect.left(),
-                        interactive_tabs_end - strip_rect.left(),
-                        right_rect.left() - strip_rect.left(),
-                        TOP_RESIZE_BORDER,
+                    hit_test.update(crate::win_frame::TitlebarMetrics {
+                        pixels_per_point: ui.ctx().pixels_per_point(),
+                        titlebar_height: TITLEBAR_HEIGHT,
+                        left_drag_end: left_rect.right() - strip_rect.left(),
+                        tabs_end: interactive_tabs_end - strip_rect.left(),
+                        right_controls_start: right_rect.left() - strip_rect.left(),
+                        top_resize: TOP_RESIZE_BORDER,
                         overlay_open,
-                    );
+                    });
                 }
 
                 // --- Fila inferior: barra de navegación nivelada (28 px) ---

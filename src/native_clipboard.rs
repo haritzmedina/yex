@@ -22,13 +22,15 @@ pub fn is_file_list_available() -> bool {
 /// Vacía la lista en segundo plano si el usuario no ha cambiado el portapapeles.
 pub fn spawn_clear_file_list() {
     use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    // SAFETY: `GetClipboardSequenceNumber` solo consulta un contador global del sistema.
     let sequence = unsafe { GetClipboardSequenceNumber() };
     thread::spawn(move || {
-        if let Ok(_clipboard) = Clipboard::new_attempts(10)
-            && sequence == unsafe { GetClipboardSequenceNumber() }
-            && is_file_list_available()
-        {
-            let _ = clipboard_win::empty();
+        if let Ok(_clipboard) = Clipboard::new_attempts(10) {
+            // SAFETY: `GetClipboardSequenceNumber` solo consulta un contador global del sistema.
+            let current_sequence = unsafe { GetClipboardSequenceNumber() };
+            if sequence == current_sequence && is_file_list_available() {
+                let _ = clipboard_win::empty();
+            }
         }
     });
 }
@@ -118,9 +120,10 @@ pub(crate) fn set_file_list(paths: &[PathBuf], move_effect: bool) -> Result<(), 
 pub fn ctrl_v_is_down() -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_V};
 
+    // SAFETY: `GetAsyncKeyState` acepta códigos de tecla virtual estándar sin precondiciones de memoria.
     unsafe {
-        (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0
-            && (GetAsyncKeyState(VK_V as i32) as u16 & 0x8000) != 0
+        (GetAsyncKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0
+            && (GetAsyncKeyState(i32::from(VK_V)) as u16 & 0x8000) != 0
     }
 }
 

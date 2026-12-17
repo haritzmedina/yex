@@ -36,9 +36,9 @@ pub fn normalize_shell_path(path: &Path) -> PathBuf {
 pub fn open_path_native(path: &Path) -> Result<(), String> {
     use std::ffi::c_void;
     use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
     };
-    use windows::Win32::UI::Shell::{SHParseDisplayName};
+    use windows::Win32::UI::Shell::SHParseDisplayName;
     use windows::core::PCWSTR;
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_ASYNCOK, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -54,6 +54,7 @@ pub fn open_path_native(path: &Path) -> Result<(), String> {
         .as_ref()
         .map_or(std::ptr::null(), |buf| buf.as_ptr());
 
+    // SAFETY: Inicialización COM estándar para el hilo actual; `ComGuard` garantiza `CoUninitialize`.
     let initialized = unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
     };
@@ -62,38 +63,40 @@ pub fn open_path_native(path: &Path) -> Result<(), String> {
     };
 
     let mut pidl = std::ptr::null_mut();
+    // SAFETY: `wide_path` es UTF-16 terminado en nulo y `pidl` es un puntero de salida válido.
     let pidl_ok =
         unsafe { SHParseDisplayName(PCWSTR(wide_path.as_ptr()), None, &mut pidl, 0, None) }.is_ok()
             && !pidl.is_null();
 
     if pidl_ok {
-        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-        info.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_ASYNCOK;
-        info.lpIDList = pidl as *mut c_void;
-        info.lpVerb = std::ptr::null();
-        info.lpFile = std::ptr::null();
-        info.lpDirectory = dir_ptr;
-        info.nShow = 1; // SW_SHOWNORMAL
+        let _pidl_guard = CoTaskMemGuard(pidl.cast::<c_void>());
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
+            fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_ASYNCOK,
+            lpIDList: pidl.cast::<c_void>(),
+            lpDirectory: dir_ptr,
+            nShow: 1, // SW_SHOWNORMAL
+            ..SHELLEXECUTEINFOW::default()
+        };
 
+        // SAFETY: Todos los punteros en `info` (`pidl` y `parent_wide`) viven durante la llamada.
         let ok = unsafe { ShellExecuteExW(&mut info) };
-        unsafe {
-            CoTaskMemFree(Some(pidl as *const c_void));
-        }
         if ok != 0 {
             return Ok(());
         }
     }
 
     // Reintenta con la ruta estándar si el Shell no acepta el PIDL.
-    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_ASYNCOK;
-    info.lpVerb = std::ptr::null();
-    info.lpFile = wide_path.as_ptr();
-    info.lpDirectory = dir_ptr;
-    info.nShow = 1; // SW_SHOWNORMAL
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
+        fMask: SEE_MASK_ASYNCOK,
+        lpFile: wide_path.as_ptr(),
+        lpDirectory: dir_ptr,
+        nShow: 1, // SW_SHOWNORMAL
+        ..SHELLEXECUTEINFOW::default()
+    };
 
+    // SAFETY: `wide_path` y `parent_wide` son cadenas UTF-16 terminadas en nulo válidas durante la llamada.
     let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok != 0 {
         Ok(())
@@ -124,13 +127,16 @@ pub fn show_properties(path: &Path) -> Result<(), String> {
     let normalized = normalize_shell_path(path);
     let verb = to_wide("properties");
     let file = to_wide(&normalized);
-    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_INVOKEIDLIST;
-    info.lpVerb = verb.as_ptr();
-    info.lpFile = file.as_ptr();
-    info.nShow = 1; // SW_SHOWNORMAL
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
+        fMask: SEE_MASK_INVOKEIDLIST,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        nShow: 1, // SW_SHOWNORMAL
+        ..SHELLEXECUTEINFOW::default()
+    };
 
+    // SAFETY: `verb` y `file` son cadenas UTF-16 terminadas en nulo que viven durante `ShellExecuteExW`.
     let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok != 0 {
         Ok(())
@@ -177,8 +183,7 @@ fn common_parent(paths: &[PathBuf]) -> Option<PathBuf> {
 fn show_multi_properties(paths: &[PathBuf]) -> Result<(), String> {
     use std::ffi::c_void;
     use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree,
-        IDataObject,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, IDataObject,
     };
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
@@ -189,6 +194,7 @@ fn show_multi_properties(paths: &[PathBuf]) -> Result<(), String> {
 
     let normalized: Vec<PathBuf> = paths.iter().map(|p| normalize_shell_path(p)).collect();
 
+    // SAFETY: Inicialización COM para el hilo actual; liberada automáticamente por `ComGuard`.
     let initialized = unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
     };
@@ -196,80 +202,78 @@ fn show_multi_properties(paths: &[PathBuf]) -> Result<(), String> {
         should_uninitialize: initialized.is_ok(),
     };
 
-    let mut owned_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(normalized.len() + 1);
-    let result = (|| {
-        // Camino preferente: carpeta padre común + PIDLs hijos con SHCreateDataObject.
-        if let Some(parent) = common_parent(&normalized) {
-            let parent_wide = to_wide(&parent);
-            let mut parent_pidl = std::ptr::null_mut();
-            if unsafe {
-                SHParseDisplayName(PCWSTR(parent_wide.as_ptr()), None, &mut parent_pidl, 0, None)
-            }
-            .is_ok()
-                && !parent_pidl.is_null()
-            {
-                owned_pidls.push(parent_pidl);
-                let mut child_pidls: Vec<*const ITEMIDLIST> =
-                    Vec::with_capacity(normalized.len());
-                let mut all_ok = true;
-                for path in &normalized {
-                    let wide = to_wide(path);
-                    let mut full_pidl = std::ptr::null_mut();
-                    if unsafe {
-                        SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut full_pidl, 0, None)
-                    }
-                    .is_ok()
-                        && !full_pidl.is_null()
-                    {
-                        owned_pidls.push(full_pidl);
-                        let child = unsafe { ILFindLastID(full_pidl as *const ITEMIDLIST) };
-                        child_pidls.push(child as *const ITEMIDLIST);
-                    } else {
-                        all_ok = false;
-                        break;
-                    }
+    let mut owned_pidls: Vec<CoTaskMemGuard> = Vec::with_capacity(normalized.len() + 1);
+    // Camino preferente: carpeta padre común + PIDLs hijos con SHCreateDataObject.
+    if let Some(parent) = common_parent(&normalized) {
+        let parent_wide = to_wide(&parent);
+        let mut parent_pidl = std::ptr::null_mut();
+        // SAFETY: `parent_wide` es UTF-16 terminado en nulo y `parent_pidl` es un puntero de salida válido.
+        if unsafe {
+            SHParseDisplayName(PCWSTR(parent_wide.as_ptr()), None, &mut parent_pidl, 0, None)
+        }
+        .is_ok()
+            && !parent_pidl.is_null()
+        {
+            owned_pidls.push(CoTaskMemGuard(parent_pidl.cast::<c_void>()));
+            let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(normalized.len());
+            let mut all_ok = true;
+            for path in &normalized {
+                let wide = to_wide(path);
+                let mut full_pidl = std::ptr::null_mut();
+                // SAFETY: `wide` es UTF-16 terminado en nulo y `full_pidl` es un puntero de salida válido.
+                if unsafe {
+                    SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut full_pidl, 0, None)
                 }
-                if all_ok
-                    && let Ok(data_object) = unsafe {
-                        SHCreateDataObject::<_, IDataObject>(
-                            Some(parent_pidl as *const ITEMIDLIST),
-                            Some(&child_pidls),
-                            None,
-                        )
-                    }
+                .is_ok()
+                    && !full_pidl.is_null()
                 {
-                    return unsafe { SHMultiFileProperties(&data_object, 0) }
-                        .map_err(|err| format!("No se pudo abrir Propiedades: {err}"));
+                    owned_pidls.push(CoTaskMemGuard(full_pidl.cast::<c_void>()));
+                    // SAFETY: `full_pidl` fue devuelto por `SHParseDisplayName` y sigue vivo en `owned_pidls`.
+                    let child = unsafe { ILFindLastID(full_pidl as *const ITEMIDLIST) };
+                    child_pidls.push(child as *const ITEMIDLIST);
+                } else {
+                    all_ok = false;
+                    break;
                 }
             }
-        }
-
-        // Respaldo para elementos en carpetas distintas (p. ej. resultados de búsqueda).
-        let mut full_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(normalized.len());
-        for path in &normalized {
-            let wide = to_wide(path);
-            let mut pidl = std::ptr::null_mut();
-            unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None) }
-                .map_err(|err| format!("No se pudo preparar «{}»: {err}", path.display()))?;
-            owned_pidls.push(pidl);
-            full_pidls.push(pidl as *const ITEMIDLIST);
-        }
-
-        let array = unsafe { SHCreateShellItemArrayFromIDLists(&full_pidls) }
-            .map_err(|err| format!("No se pudo agrupar la selección: {err}"))?;
-        let data_object: IDataObject = unsafe { array.BindToHandler(None, &BHID_DataObject) }
-            .map_err(|err| format!("No se pudo preparar la selección: {err}"))?;
-        unsafe { SHMultiFileProperties(&data_object, 0) }
-            .map_err(|err| format!("No se pudo abrir Propiedades: {err}"))
-    })();
-
-    for pidl in owned_pidls {
-        unsafe {
-            CoTaskMemFree(Some(pidl as *const c_void));
+            if all_ok
+                // SAFETY: `parent_pidl` y cada elemento de `child_pidls` siguen vivos en `owned_pidls`.
+                && let Ok(data_object) = unsafe {
+                    SHCreateDataObject::<_, IDataObject>(
+                        Some(parent_pidl as *const ITEMIDLIST),
+                        Some(&child_pidls),
+                        None,
+                    )
+                }
+            {
+                // SAFETY: `data_object` es un objeto COM `IDataObject` válido con COM inicializado.
+                return unsafe { SHMultiFileProperties(&data_object, 0) }
+                    .map_err(|err| format!("No se pudo abrir Propiedades: {err}"));
+            }
         }
     }
 
-    result
+    // Respaldo para elementos en carpetas distintas (p. ej. resultados de búsqueda).
+    let mut full_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(normalized.len());
+    for path in &normalized {
+        let wide = to_wide(path);
+        let mut pidl = std::ptr::null_mut();
+        // SAFETY: `wide` es UTF-16 terminado en nulo y `pidl` es un puntero de salida válido.
+        unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None) }
+            .map_err(|err| format!("No se pudo preparar «{}»: {err}", path.display()))?;
+        owned_pidls.push(CoTaskMemGuard(pidl.cast::<c_void>()));
+        full_pidls.push(pidl as *const ITEMIDLIST);
+    }
+
+    // SAFETY: Todos los punteros de `full_pidls` siguen vivos en `owned_pidls`.
+    let array = unsafe { SHCreateShellItemArrayFromIDLists(&full_pidls) }
+        .map_err(|err| format!("No se pudo agrupar la selección: {err}"))?;
+    // SAFETY: `array` es un `IShellItemArray` COM válido.
+    let data_object: IDataObject = unsafe { array.BindToHandler(None, &BHID_DataObject) }
+        .map_err(|err| format!("No se pudo preparar la selección: {err}"))?;
+    // SAFETY: `data_object` es un `IDataObject` COM válido.
+    unsafe { SHMultiFileProperties(&data_object, 0) }
+        .map_err(|err| format!("No se pudo abrir Propiedades: {err}"))
 }
 
 #[cfg(windows)]
@@ -281,8 +285,24 @@ struct ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.should_uninitialize {
+            // SAFETY: Empareja la llamada exitosa a `CoInitializeEx` en el mismo hilo.
             unsafe {
                 windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct CoTaskMemGuard(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for CoTaskMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: El puntero fue asignado por el Shell/COM y es propiedad exclusiva de esta guarda.
+            unsafe {
+                windows::Win32::System::Com::CoTaskMemFree(Some(self.0.cast_const()));
             }
         }
     }
@@ -353,7 +373,7 @@ pub fn query_windows_quick_access_pins() -> Result<Vec<PathBuf>, String> {
     use std::ffi::c_void;
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
     };
     use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
     use windows::Win32::UI::Shell::{
@@ -362,6 +382,7 @@ pub fn query_windows_quick_access_pins() -> Result<Vec<PathBuf>, String> {
     };
     use windows::core::{Interface, w};
 
+    // SAFETY: Inicialización COM estándar para el hilo actual; liberada por `ComGuard`.
     let initialized = unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
     };
@@ -370,9 +391,11 @@ pub fn query_windows_quick_access_pins() -> Result<Vec<PathBuf>, String> {
     };
 
     let mut pkey_is_pinned = PROPERTYKEY::default();
+    // SAFETY: `w!(...)` produce un literal UTF-16 estático terminado en nulo y `pkey_is_pinned` es escribible.
     unsafe { PSGetPropertyKeyFromName(w!("System.Home.IsPinned"), &mut pkey_is_pinned) }
         .map_err(|err| format!("No se pudo resolver System.Home.IsPinned: {err}"))?;
 
+    // SAFETY: `w!(...)` es una cadena estática UTF-16 válida y COM está inicializado.
     let quick_access: IShellItem = unsafe {
         SHCreateItemFromParsingName(
             w!(r"shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"),
@@ -381,6 +404,7 @@ pub fn query_windows_quick_access_pins() -> Result<Vec<PathBuf>, String> {
     }
     .map_err(|err| format!("No se pudo abrir Acceso rápido de Windows: {err}"))?;
 
+    // SAFETY: `quick_access` es un `IShellItem` COM válido.
     let enumerator: IEnumShellItems = unsafe { quick_access.BindToHandler(None, &BHID_EnumItems) }
         .map_err(|err| format!("No se pudo enumerar Acceso rápido de Windows: {err}"))?;
 
@@ -390,6 +414,7 @@ pub fn query_windows_quick_access_pins() -> Result<Vec<PathBuf>, String> {
 
     loop {
         let mut fetched = 0u32;
+        // SAFETY: `batch` y `fetched` son buffers válidos en pila durante `Next`.
         let hr = unsafe { enumerator.Next(&mut batch, Some(&mut fetched)) };
         if hr.is_err() || fetched == 0 {
             break;
@@ -401,18 +426,19 @@ pub fn query_windows_quick_access_pins() -> Result<Vec<PathBuf>, String> {
             let is_pinned = item
                 .cast::<IShellItem2>()
                 .ok()
+                // SAFETY: `item2` es una interfaz COM válida y `pkey_is_pinned` está inicializada.
                 .and_then(|item2| unsafe { item2.GetBool(&pkey_is_pinned) }.ok())
                 .is_some_and(|flag| flag.as_bool());
             if !is_pinned {
                 continue;
             }
+            // SAFETY: `item` es un `IShellItem` COM válido; la cadena resultante se libera con `CoTaskMemGuard`.
             let Ok(pwstr) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
                 continue;
             };
+            let _pwstr_guard = CoTaskMemGuard(pwstr.0.cast::<c_void>());
+            // SAFETY: `pwstr` es una cadena UTF-16 terminada en nulo válida mientras `_pwstr_guard` viva.
             let raw = unsafe { pwstr.to_string() }.unwrap_or_default();
-            unsafe {
-                CoTaskMemFree(Some(pwstr.0 as *const c_void));
-            }
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
@@ -457,7 +483,7 @@ pub fn spawn_sync_windows_pin(path: PathBuf, pin: bool) {
 fn sync_windows_quick_access_pin(path: &Path, pin: bool) -> Result<(), String> {
     use std::ffi::c_void;
     use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
     };
     use windows::Win32::UI::Shell::{
         BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName,
@@ -472,6 +498,7 @@ fn sync_windows_quick_access_pin(path: &Path, pin: bool) -> Result<(), String> {
     let verb_name = if pin { "pintohome" } else { "unpinfromhome" };
     let verb = to_wide(verb_name);
 
+    // SAFETY: Inicialización COM estándar para el hilo actual; liberada por `ComGuard`.
     let initialized = unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
     };
@@ -482,18 +509,22 @@ fn sync_windows_quick_access_pin(path: &Path, pin: bool) -> Result<(), String> {
     // Para desfijar, Windows registra el verbo `unpinfromhome` sobre el elemento
     // dentro de la carpeta virtual de Acceso rápido.
     if !pin
+        // SAFETY: `w!(...)` es una cadena estática UTF-16 válida y COM está inicializado.
         && let Ok(quick_access) = unsafe {
             SHCreateItemFromParsingName::<_, _, IShellItem>(
                 w!(r"shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"),
                 None,
             )
         }
-        && let Ok(enumerator) =
+        && let Ok(enumerator) = {
+            // SAFETY: `quick_access` es un `IShellItem` COM válido.
             unsafe { quick_access.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) }
+        }
     {
         let mut batch: [Option<IShellItem>; 16] = Default::default();
         'search: loop {
             let mut fetched = 0u32;
+            // SAFETY: `batch` y `fetched` son buffers válidos en pila durante `Next`.
             if unsafe { enumerator.Next(&mut batch, Some(&mut fetched)) }.is_err() || fetched == 0 {
                 break;
             }
@@ -501,30 +532,33 @@ fn sync_windows_quick_access_pin(path: &Path, pin: bool) -> Result<(), String> {
                 let Some(item) = slot.take() else {
                     continue;
                 };
+                // SAFETY: `item` es un `IShellItem` COM válido.
                 let Ok(pwstr) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
                     continue;
                 };
+                let _pwstr_guard = CoTaskMemGuard(pwstr.0.cast::<c_void>());
+                // SAFETY: `pwstr` es UTF-16 terminado en nulo válido mientras `_pwstr_guard` viva.
                 let raw = unsafe { pwstr.to_string() }.unwrap_or_default();
-                unsafe {
-                    CoTaskMemFree(Some(pwstr.0 as *const c_void));
-                }
                 let candidate = normalize_shell_path(Path::new(raw.trim()));
                 if !crate::util::same_path(&candidate, &normalized) {
                     continue;
                 }
+                // SAFETY: `item` es un objeto COM válido que soporta `IPersistIDList`.
                 if let Ok(pidl) = unsafe { SHGetIDListFromObject(&item) }
                     && !pidl.is_null()
                 {
-                    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-                    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-                    info.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI;
-                    info.lpIDList = pidl as *mut c_void;
-                    info.lpVerb = verb.as_ptr();
-                    info.nShow = 0; // SW_HIDE
+                    let _pidl_guard = CoTaskMemGuard(pidl.cast::<c_void>());
+                    let mut info = SHELLEXECUTEINFOW {
+                        cbSize: u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>())
+                            .unwrap_or(0),
+                        fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI,
+                        lpIDList: pidl.cast::<c_void>(),
+                        lpVerb: verb.as_ptr(),
+                        nShow: 0, // SW_HIDE
+                        ..SHELLEXECUTEINFOW::default()
+                    };
+                    // SAFETY: `pidl` y `verb` permanecen válidos durante `ShellExecuteExW`.
                     let ok = unsafe { ShellExecuteExW(&mut info) };
-                    unsafe {
-                        CoTaskMemFree(Some(pidl as *const c_void));
-                    }
                     if ok != 0 {
                         return Ok(());
                     }
@@ -535,13 +569,16 @@ fn sync_windows_quick_access_pin(path: &Path, pin: bool) -> Result<(), String> {
     }
 
     let file = to_wide(&normalized);
-    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI;
-    info.lpVerb = verb.as_ptr();
-    info.lpFile = file.as_ptr();
-    info.nShow = 0; // SW_HIDE
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
+        fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        nShow: 0, // SW_HIDE
+        ..SHELLEXECUTEINFOW::default()
+    };
 
+    // SAFETY: `verb` y `file` son cadenas UTF-16 terminadas en nulo válidas durante la llamada.
     let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok != 0 {
         Ok(())

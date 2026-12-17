@@ -87,6 +87,163 @@ pub(crate) fn text_edit_bg(dark_mode: bool) -> Color32 {
     }
 }
 
+struct ThemePalette {
+    dark_mode: bool,
+    window_stroke: Color32,
+    window_shadow: egui::epaint::Shadow,
+    popup_shadow: egui::epaint::Shadow,
+    extreme_bg: Color32,
+    faint_bg: Color32,
+    override_text: Color32,
+    selection_bg: Color32,
+    selection_stroke: Color32,
+    hyperlink: Color32,
+    error_fg: Color32,
+    warn_fg: Color32,
+    inactive_weak_bg: Color32,
+    inactive_bg: Color32,
+    inactive_stroke: Color32,
+    hovered_weak_bg: Color32,
+    hovered_bg: Color32,
+    hovered_stroke: Color32,
+    active_weak_bg: Color32,
+    active_bg: Color32,
+    active_stroke: Color32,
+    noninteractive_stroke: Color32,
+    text_edit_bg: Color32,
+    table_header_fill: Color32,
+    table_stripe_fill: Color32,
+    table_row_stroke: Color32,
+    table_header_stroke: Color32,
+}
+
+const DARK_PALETTE: ThemePalette = ThemePalette {
+    dark_mode: true,
+    window_stroke: Color32::from_rgb(51, 65, 85),
+    window_shadow: egui::epaint::Shadow {
+        offset: [0, 10],
+        blur: 28,
+        spread: 0,
+        color: Color32::from_black_alpha(120),
+    },
+    popup_shadow: egui::epaint::Shadow {
+        offset: [0, 8],
+        blur: 22,
+        spread: 0,
+        color: Color32::from_black_alpha(125),
+    },
+    extreme_bg: Color32::from_rgb(15, 17, 20),
+    faint_bg: Color32::from_rgb(28, 32, 39),
+    override_text: Color32::from_rgb(233, 237, 244),
+    selection_bg: Color32::from_rgb(38, 75, 118),
+    selection_stroke: Color32::from_rgb(238, 245, 255),
+    hyperlink: Color32::from_rgb(110, 168, 255),
+    error_fg: Color32::from_rgb(248, 113, 113),
+    warn_fg: Color32::from_rgb(251, 191, 36),
+    inactive_weak_bg: Color32::from_rgb(43, 48, 57),
+    inactive_bg: Color32::from_rgb(39, 43, 51),
+    inactive_stroke: Color32::from_rgb(57, 64, 76),
+    hovered_weak_bg: Color32::from_rgb(53, 59, 70),
+    hovered_bg: Color32::from_rgb(49, 55, 65),
+    hovered_stroke: Color32::from_rgb(74, 85, 102),
+    active_weak_bg: Color32::from_rgb(62, 70, 84),
+    active_bg: Color32::from_rgb(57, 65, 79),
+    active_stroke: Color32::from_rgb(89, 103, 125),
+    noninteractive_stroke: Color32::from_rgb(51, 65, 85),
+    text_edit_bg: Color32::from_rgb(16, 18, 22),
+    table_header_fill: Color32::from_rgb(32, 36, 44),
+    table_stripe_fill: Color32::from_rgb(28, 32, 39),
+    table_row_stroke: Color32::from_rgb(37, 42, 50),
+    table_header_stroke: Color32::from_rgb(51, 58, 70),
+};
+
+const LIGHT_PALETTE: ThemePalette = ThemePalette {
+    dark_mode: false,
+    window_stroke: Color32::from_rgb(203, 213, 225),
+    window_shadow: egui::epaint::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(44),
+    },
+    popup_shadow: egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 20,
+        spread: 0,
+        color: Color32::from_black_alpha(46),
+    },
+    extreme_bg: Color32::from_rgb(255, 255, 255),
+    faint_bg: Color32::from_rgb(242, 245, 249),
+    override_text: Color32::from_rgb(24, 31, 42),
+    selection_bg: Color32::from_rgb(214, 230, 250),
+    selection_stroke: Color32::from_rgb(34, 53, 77),
+    hyperlink: Color32::from_rgb(29, 78, 216),
+    error_fg: Color32::from_rgb(198, 40, 40),
+    warn_fg: Color32::from_rgb(161, 98, 7),
+    inactive_weak_bg: Color32::from_rgb(242, 245, 249),
+    inactive_bg: Color32::from_rgb(246, 248, 251),
+    inactive_stroke: Color32::from_rgb(223, 228, 235),
+    hovered_weak_bg: Color32::from_rgb(232, 239, 249),
+    hovered_bg: Color32::from_rgb(237, 243, 251),
+    hovered_stroke: Color32::from_rgb(201, 214, 232),
+    active_weak_bg: Color32::from_rgb(220, 233, 249),
+    active_bg: Color32::from_rgb(226, 237, 250),
+    active_stroke: Color32::from_rgb(180, 199, 224),
+    noninteractive_stroke: Color32::from_rgb(203, 213, 225),
+    text_edit_bg: Color32::from_rgb(255, 255, 255),
+    table_header_fill: Color32::from_rgb(242, 245, 249),
+    table_stripe_fill: Color32::from_rgb(246, 248, 251),
+    table_row_stroke: Color32::from_rgb(235, 239, 244),
+    table_header_stroke: Color32::from_rgb(216, 223, 232),
+};
+
+fn configure_visuals(visuals: &mut egui::Visuals, palette: &ThemePalette) {
+    visuals.dark_mode = palette.dark_mode;
+    visuals.panel_fill = surface_base(palette.dark_mode);
+    visuals.window_fill = surface_raised(palette.dark_mode);
+    visuals.window_stroke = Stroke::new(1.0, palette.window_stroke);
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.window_shadow = palette.window_shadow;
+    visuals.window_highlight_topmost = true;
+    visuals.menu_corner_radius = egui::CornerRadius::same(8);
+    visuals.popup_shadow = palette.popup_shadow;
+    visuals.extreme_bg_color = palette.extreme_bg;
+    visuals.faint_bg_color = palette.faint_bg;
+    visuals.override_text_color = Some(palette.override_text);
+    visuals.weak_text_color = Some(secondary_text_color(palette.dark_mode));
+    visuals.selection.bg_fill = palette.selection_bg;
+    visuals.selection.stroke = Stroke::new(1.0, palette.selection_stroke);
+    visuals.hyperlink_color = palette.hyperlink;
+    visuals.error_fg_color = palette.error_fg;
+    visuals.warn_fg_color = palette.warn_fg;
+    visuals.widgets.inactive.weak_bg_fill = palette.inactive_weak_bg;
+    visuals.widgets.inactive.bg_fill = palette.inactive_bg;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.inactive_stroke);
+    visuals.widgets.hovered.weak_bg_fill = palette.hovered_weak_bg;
+    visuals.widgets.hovered.bg_fill = palette.hovered_bg;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.hovered_stroke);
+    visuals.widgets.active.weak_bg_fill = palette.active_weak_bg;
+    visuals.widgets.active.bg_fill = palette.active_bg;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.active_stroke);
+    visuals.widgets.open.weak_bg_fill = visuals.widgets.active.weak_bg_fill;
+    visuals.widgets.open.bg_fill = visuals.widgets.active.bg_fill;
+    visuals.widgets.open.bg_stroke = visuals.widgets.active.bg_stroke;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.noninteractive_stroke);
+    visuals.text_edit_bg_color = Some(palette.text_edit_bg);
+
+    visuals.table.header_fill = palette.table_header_fill;
+    visuals.table.stripe_fill = Some(palette.table_stripe_fill);
+    // La selección y el hover de la tabla se pintan con esquinas redondeadas
+    // en `views.rs`; el relleno rectangular nativo queda desactivado.
+    visuals.table.hovered_row_fill = Some(Color32::TRANSPARENT);
+    visuals.table.selected_row_fill = Some(Color32::TRANSPARENT);
+    visuals.table.row_stroke = Stroke::new(1.0, palette.table_row_stroke);
+    visuals.table.header_stroke = Stroke::new(1.0, palette.table_header_stroke);
+    visuals.table.column_stroke = Stroke::NONE;
+    visuals.table.outer_stroke = Stroke::NONE;
+    visuals.table.corner_radius = egui::CornerRadius::same(7);
+}
+
 pub(crate) fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
     ctx.set_theme(if dark_mode {
         egui::ThemePreference::Dark
@@ -118,117 +275,39 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
     });
 
     ctx.style_mut_of(egui::Theme::Dark, |style| {
-        let visuals = &mut style.visuals;
-        visuals.dark_mode = true;
-        visuals.panel_fill = surface_base(true);
-        visuals.window_fill = surface_raised(true);
-        visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(51, 65, 85));
-        visuals.window_corner_radius = egui::CornerRadius::same(10);
-        visuals.window_shadow = egui::epaint::Shadow {
-            offset: [0, 10],
-            blur: 28,
-            spread: 0,
-            color: Color32::from_black_alpha(120),
-        };
-        visuals.window_highlight_topmost = true;
-        visuals.menu_corner_radius = egui::CornerRadius::same(8);
-        visuals.popup_shadow = egui::epaint::Shadow {
-            offset: [0, 8],
-            blur: 22,
-            spread: 0,
-            color: Color32::from_black_alpha(125),
-        };
-        visuals.extreme_bg_color = Color32::from_rgb(15, 17, 20);
-        visuals.faint_bg_color = Color32::from_rgb(28, 32, 39);
-        visuals.override_text_color = Some(Color32::from_rgb(233, 237, 244));
-        visuals.weak_text_color = Some(secondary_text_color(true));
-        visuals.selection.bg_fill = Color32::from_rgb(38, 75, 118);
-        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(238, 245, 255));
-        visuals.hyperlink_color = Color32::from_rgb(110, 168, 255);
-        visuals.error_fg_color = Color32::from_rgb(248, 113, 113);
-        visuals.warn_fg_color = Color32::from_rgb(251, 191, 36);
-        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(43, 48, 57);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(39, 43, 51);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(57, 64, 76));
-        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(53, 59, 70);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(49, 55, 65);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(74, 85, 102));
-        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(62, 70, 84);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(57, 65, 79);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(89, 103, 125));
-        visuals.widgets.open.weak_bg_fill = visuals.widgets.active.weak_bg_fill;
-        visuals.widgets.open.bg_fill = visuals.widgets.active.bg_fill;
-        visuals.widgets.open.bg_stroke = visuals.widgets.active.bg_stroke;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(51, 65, 85));
-        visuals.text_edit_bg_color = Some(Color32::from_rgb(16, 18, 22));
-
-        visuals.table.header_fill = Color32::from_rgb(32, 36, 44);
-        visuals.table.stripe_fill = Some(Color32::from_rgb(28, 32, 39));
-        // La selección y el hover de la tabla se pintan con esquinas redondeadas
-        // en `views.rs`; el relleno rectangular nativo queda desactivado.
-        visuals.table.hovered_row_fill = Some(Color32::TRANSPARENT);
-        visuals.table.selected_row_fill = Some(Color32::TRANSPARENT);
-        visuals.table.row_stroke = Stroke::new(1.0, Color32::from_rgb(37, 42, 50));
-        visuals.table.header_stroke = Stroke::new(1.0, Color32::from_rgb(51, 58, 70));
-        visuals.table.column_stroke = Stroke::NONE;
-        visuals.table.outer_stroke = Stroke::NONE;
-        visuals.table.corner_radius = egui::CornerRadius::same(7);
+        configure_visuals(&mut style.visuals, &DARK_PALETTE);
     });
 
     ctx.style_mut_of(egui::Theme::Light, |style| {
-        let visuals = &mut style.visuals;
-        visuals.dark_mode = false;
-        visuals.panel_fill = surface_base(false);
-        visuals.window_fill = surface_raised(false);
-        visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(203, 213, 225));
-        visuals.window_corner_radius = egui::CornerRadius::same(10);
-        visuals.window_shadow = egui::epaint::Shadow {
-            offset: [0, 8],
-            blur: 24,
-            spread: 0,
-            color: Color32::from_black_alpha(44),
-        };
-        visuals.window_highlight_topmost = true;
-        visuals.menu_corner_radius = egui::CornerRadius::same(8);
-        visuals.popup_shadow = egui::epaint::Shadow {
-            offset: [0, 6],
-            blur: 20,
-            spread: 0,
-            color: Color32::from_black_alpha(46),
-        };
-        visuals.extreme_bg_color = Color32::from_rgb(255, 255, 255);
-        visuals.faint_bg_color = Color32::from_rgb(242, 245, 249);
-        visuals.override_text_color = Some(Color32::from_rgb(24, 31, 42));
-        visuals.weak_text_color = Some(secondary_text_color(false));
-        visuals.selection.bg_fill = Color32::from_rgb(214, 230, 250);
-        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(34, 53, 77));
-        visuals.hyperlink_color = Color32::from_rgb(29, 78, 216);
-        visuals.error_fg_color = Color32::from_rgb(198, 40, 40);
-        visuals.warn_fg_color = Color32::from_rgb(161, 98, 7);
-        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(242, 245, 249);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(246, 248, 251);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(223, 228, 235));
-        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(232, 239, 249);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(237, 243, 251);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(201, 214, 232));
-        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(220, 233, 249);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(226, 237, 250);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(180, 199, 224));
-        visuals.widgets.open.weak_bg_fill = visuals.widgets.active.weak_bg_fill;
-        visuals.widgets.open.bg_fill = visuals.widgets.active.bg_fill;
-        visuals.widgets.open.bg_stroke = visuals.widgets.active.bg_stroke;
-        visuals.widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0, Color32::from_rgb(203, 213, 225));
-        visuals.text_edit_bg_color = Some(Color32::from_rgb(255, 255, 255));
-
-        visuals.table.header_fill = Color32::from_rgb(242, 245, 249);
-        visuals.table.stripe_fill = Some(Color32::from_rgb(246, 248, 251));
-        visuals.table.hovered_row_fill = Some(Color32::TRANSPARENT);
-        visuals.table.selected_row_fill = Some(Color32::TRANSPARENT);
-        visuals.table.row_stroke = Stroke::new(1.0, Color32::from_rgb(235, 239, 244));
-        visuals.table.header_stroke = Stroke::new(1.0, Color32::from_rgb(216, 223, 232));
-        visuals.table.column_stroke = Stroke::NONE;
-        visuals.table.outer_stroke = Stroke::NONE;
-        visuals.table.corner_radius = egui::CornerRadius::same(7);
+        configure_visuals(&mut style.visuals, &LIGHT_PALETTE);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_dark_respects_mode_and_system_fallback() {
+        assert!(effective_dark(ThemeMode::Dark, false));
+        assert!(!effective_dark(ThemeMode::Light, true));
+        assert!(effective_dark(ThemeMode::System, true));
+        assert!(!effective_dark(ThemeMode::System, false));
+    }
+
+    #[test]
+    fn apply_theme_configures_both_dark_and_light_palettes() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, true);
+
+        let dark_style = ctx.style_of(egui::Theme::Dark);
+        assert!(dark_style.visuals.dark_mode);
+        assert_eq!(dark_style.visuals.panel_fill, surface_base(true));
+        assert_eq!(dark_style.visuals.window_fill, surface_raised(true));
+
+        let light_style = ctx.style_of(egui::Theme::Light);
+        assert!(!light_style.visuals.dark_mode);
+        assert_eq!(light_style.visuals.panel_fill, surface_base(false));
+        assert_eq!(light_style.visuals.window_fill, surface_raised(false));
+    }
 }

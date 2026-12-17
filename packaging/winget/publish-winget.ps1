@@ -65,7 +65,7 @@ Write-Host "Salida:         $OutputDir"
 Write-Host "Switches Inno:  /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
 
 if ($Mode -eq "new") {
-    $args = @(
+    $wingetArgs = @(
         "new",
         $InstallerUrl,
         "--out", $OutputDir
@@ -74,9 +74,9 @@ if ($Mode -eq "new") {
         if ([string]::IsNullOrWhiteSpace($Token)) {
             throw "Se requiere -Token o la variable de entorno GITHUB_TOKEN cuando se usa -Submit."
         }
-        $args += @("--token", $Token)
+        $wingetArgs += @("--token", $Token)
     }
-    Write-Host "Ejecutando: wingetcreate $($args -join ' ')"
+    Write-Host "Ejecutando: wingetcreate $($wingetArgs -join ' ')"
     Write-Host "Nota: en modo interactivo 'new', indica:"
     Write-Host "  - PackageIdentifier: $PackageIdentifier"
     Write-Host "  - PackageName:       yex"
@@ -84,10 +84,10 @@ if ($Mode -eq "new") {
     Write-Host "  - License:           MIT"
     Write-Host "  - InstallerType:     inno"
     Write-Host "  - Silent switches:   /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
-    & $wingetCreate.Source @args
+    & $wingetCreate.Source @wingetArgs
 }
 else {
-    $args = @(
+    $wingetArgs = @(
         "update",
         $PackageIdentifier,
         "--version", $Version,
@@ -98,10 +98,10 @@ else {
         if ([string]::IsNullOrWhiteSpace($Token)) {
             throw "Se requiere -Token o la variable de entorno GITHUB_TOKEN cuando se usa -Submit."
         }
-        $args += @("--submit", "--token", $Token)
+        $wingetArgs += @("--submit", "--token", $Token)
     }
-    Write-Host "Ejecutando: wingetcreate $($args -join ' ')"
-    & $wingetCreate.Source @args
+    Write-Host "Ejecutando: wingetcreate $($wingetArgs -join ' ')"
+    & $wingetCreate.Source @wingetArgs
 }
 
 if ($LASTEXITCODE -ne 0) {

@@ -6,7 +6,7 @@
 //! En rutas de red (UNC) nunca se consulta el archivo real: se usa siempre el
 //! icono genérico de la extensión.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -14,12 +14,21 @@ use std::thread;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
 const MAX_PATH_ICONS_IN_FLIGHT: usize = 8;
+const MAX_EXTENSION_ICONS: usize = 256;
+const MAX_PATH_ICONS: usize = 256;
 
 #[derive(Clone)]
 struct IconData {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+}
+
+struct PathIconRequest {
+    path: PathBuf,
+    large: bool,
+    remote_drives: HashSet<char>,
+    ctx: egui::Context,
 }
 
 struct PathIconMessage {
@@ -31,19 +40,42 @@ struct PathIconMessage {
 #[derive(Default)]
 pub struct FileIconCache {
     extension_icons: HashMap<(String, bool), Option<TextureHandle>>,
+    extension_order: VecDeque<(String, bool)>,
     path_icons: HashMap<(PathBuf, bool), Option<TextureHandle>>,
+    path_order: VecDeque<(PathBuf, bool)>,
     pending: HashSet<(PathBuf, bool)>,
-    tx: Option<Sender<PathIconMessage>>,
+    worker_tx: Option<Sender<PathIconRequest>>,
     rx: Option<Receiver<PathIconMessage>>,
     next_texture_id: u64,
 }
 
 impl FileIconCache {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel::<PathIconMessage>();
+        let (work_tx, work_rx) = mpsc::channel::<PathIconRequest>();
+
+        let worker_tx = thread::Builder::new()
+            .name("yex-icon-worker".to_owned())
+            .spawn(move || {
+                #[cfg(windows)]
+                let _com_guard = ComStaGuard::new();
+
+                while let Ok(request) = work_rx.recv() {
+                    let data = load_path_icon(&request.path, request.large, &request.remote_drives);
+                    let _ = result_tx.send(PathIconMessage {
+                        path: request.path,
+                        large: request.large,
+                        data,
+                    });
+                    request.ctx.request_repaint();
+                }
+            })
+            .ok()
+            .map(|_| work_tx);
+
         Self {
-            tx: Some(tx),
-            rx: Some(rx),
+            worker_tx,
+            rx: Some(result_rx),
             ..Self::default()
         }
     }
@@ -68,22 +100,17 @@ impl FileIconCache {
             }
             if !self.pending.contains(&key)
                 && self.pending.len() < MAX_PATH_ICONS_IN_FLIGHT
-                && let Some(tx) = &self.tx
+                && let Some(worker_tx) = &self.worker_tx
             {
-                let tx = tx.clone();
-                let worker_path = path.to_path_buf();
-                let remote_drives = remote_drives.clone();
-                let ctx = ctx.clone();
-                self.pending.insert(key);
-                thread::spawn(move || {
-                    let data = load_path_icon(&worker_path, large, &remote_drives);
-                    let _ = tx.send(PathIconMessage {
-                        path: worker_path,
-                        large,
-                        data,
-                    });
-                    ctx.request_repaint();
-                });
+                let request = PathIconRequest {
+                    path: path.to_path_buf(),
+                    large,
+                    remote_drives: remote_drives.clone(),
+                    ctx: ctx.clone(),
+                };
+                if worker_tx.send(request).is_ok() {
+                    self.pending.insert(key);
+                }
             }
             return None;
         }
@@ -95,7 +122,13 @@ impl FileIconCache {
 
         let data = load_extension_icon(&key.0, large);
         let texture = data.map(|data| self.create_texture(ctx, data));
-        self.extension_icons.insert(key, texture.clone());
+        insert_bounded(
+            &mut self.extension_icons,
+            &mut self.extension_order,
+            key,
+            texture.clone(),
+            MAX_EXTENSION_ICONS,
+        );
         texture
     }
 
@@ -119,7 +152,13 @@ impl FileIconCache {
 
         let data = load_extension_icon(&key.0, large);
         let texture = data.map(|data| self.create_texture(ctx, data));
-        self.extension_icons.insert(key, texture.clone());
+        insert_bounded(
+            &mut self.extension_icons,
+            &mut self.extension_order,
+            key,
+            texture.clone(),
+            MAX_EXTENSION_ICONS,
+        );
         texture
     }
 
@@ -133,8 +172,13 @@ impl FileIconCache {
         for message in messages {
             self.pending.remove(&(message.path.clone(), message.large));
             let texture = message.data.map(|data| self.create_texture(ctx, data));
-            self.path_icons
-                .insert((message.path, message.large), texture);
+            insert_bounded(
+                &mut self.path_icons,
+                &mut self.path_order,
+                (message.path, message.large),
+                texture,
+                MAX_PATH_ICONS,
+            );
         }
     }
 
@@ -146,6 +190,59 @@ impl FileIconCache {
         let id = self.next_texture_id;
         self.next_texture_id = self.next_texture_id.wrapping_add(1);
         ctx.load_texture(format!("yex_file_icon_{id}"), image, TextureOptions::LINEAR)
+    }
+}
+
+fn insert_bounded<K, V>(
+    map: &mut HashMap<K, V>,
+    order: &mut VecDeque<K>,
+    key: K,
+    value: V,
+    limit: usize,
+) where
+    K: Eq + std::hash::Hash + Clone,
+{
+    if !map.contains_key(&key) {
+        while map.len() >= limit {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+        order.push_back(key.clone());
+    }
+    map.insert(key, value);
+}
+
+#[cfg(windows)]
+struct ComStaGuard {
+    initialized: bool,
+}
+
+#[cfg(windows)]
+impl ComStaGuard {
+    fn new() -> Self {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+        };
+
+        // SAFETY: Inicialización COM STA para el hilo dedicado de carga de iconos; emparejada en `Drop`.
+        let initialized = unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok()
+        };
+        Self { initialized }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: Empareja `CoInitializeEx` en el mismo hilo al terminar el worker.
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
     }
 }
 
@@ -198,7 +295,7 @@ fn load_icon(path: &str, use_file_attributes: bool, large: bool) -> Option<IconD
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    let mut info = SHFILEINFOW::default();
     let mut flags = SHGFI_ICON;
     flags |= if large {
         SHGFI_LARGEICON
@@ -209,6 +306,7 @@ fn load_icon(path: &str, use_file_attributes: bool, large: bool) -> Option<IconD
         flags |= SHGFI_USEFILEATTRIBUTES;
     }
 
+    // SAFETY: `wide_path` es UTF-16 terminado en nulo y `info` es una estructura POD válida en pila.
     let result = unsafe {
         SHGetFileInfoW(
             wide_path.as_ptr(),
@@ -218,7 +316,7 @@ fn load_icon(path: &str, use_file_attributes: bool, large: bool) -> Option<IconD
                 0
             },
             &mut info,
-            size_of::<SHFILEINFOW>() as u32,
+            u32::try_from(size_of::<SHFILEINFOW>()).unwrap_or(0),
             flags,
         )
     };
@@ -227,6 +325,7 @@ fn load_icon(path: &str, use_file_attributes: bool, large: bool) -> Option<IconD
     }
 
     let icon = OwnedIcon(info.hIcon);
+    // SAFETY: `icon.0` es un `HICON` válido propiedad de `OwnedIcon`, que lo destruirá al salir del ámbito.
     unsafe { icon_to_rgba(icon.0) }
 }
 
@@ -243,6 +342,7 @@ impl Drop for OwnedIcon {
     fn drop(&mut self) {
         use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
 
+        // SAFETY: `self.0` es un `HICON` válido propiedad exclusiva de `OwnedIcon`.
         unsafe {
             DestroyIcon(self.0);
         }
@@ -258,6 +358,7 @@ impl Drop for OwnedBitmap {
         use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
 
         if !self.0.is_null() {
+            // SAFETY: `self.0` es un `HBITMAP` GDI propiedad exclusiva de `OwnedBitmap`.
             unsafe {
                 DeleteObject(self.0 as HGDIOBJ);
             }
@@ -274,6 +375,7 @@ impl Drop for OwnedDc {
         use windows_sys::Win32::Graphics::Gdi::DeleteDC;
 
         if !self.0.is_null() {
+            // SAFETY: `self.0` fue creado por `CreateCompatibleDC` y es propiedad exclusiva de `OwnedDc`.
             unsafe {
                 DeleteDC(self.0);
             }
@@ -302,7 +404,8 @@ unsafe fn icon_to_rgba(
         colors: [RGBQUAD; 2],
     }
 
-    let mut info: ICONINFO = unsafe { std::mem::zeroed() };
+    let mut info = ICONINFO::default();
+    // SAFETY: El llamador garantiza un `HICON` válido y `info` es escribible en pila.
     if unsafe { GetIconInfo(icon, &mut info) } == 0 {
         return None;
     }
@@ -312,44 +415,47 @@ unsafe fn icon_to_rgba(
         return None;
     }
 
-    let mut bitmap: BITMAP = unsafe { std::mem::zeroed() };
+    let mut bitmap = BITMAP::default();
+    // SAFETY: `color.0` es un `HBITMAP` válido y `bitmap` tiene exactamente `size_of::<BITMAP>()` bytes.
     let loaded = unsafe {
         GetObjectW(
             color.0 as HGDIOBJ,
-            size_of::<BITMAP>() as i32,
-            &mut bitmap as *mut BITMAP as *mut c_void,
+            i32::try_from(size_of::<BITMAP>()).unwrap_or(0),
+            (&raw mut bitmap).cast::<c_void>(),
         )
     };
     if loaded == 0 || bitmap.bmWidth <= 0 || bitmap.bmHeight <= 0 {
         return None;
     }
-    let width = bitmap.bmWidth as u32;
-    let height = bitmap.bmHeight as u32;
+    let width = u32::try_from(bitmap.bmWidth).ok()?;
+    let height = u32::try_from(bitmap.bmHeight).ok()?;
     if width > 1024 || height > 1024 {
         return None;
     }
 
+    // SAFETY: `CreateCompatibleDC(null)` crea un DC de memoria compatible con la pantalla, liberado por `OwnedDc`.
     let dc = OwnedDc(unsafe { CreateCompatibleDC(std::ptr::null_mut()) });
     if dc.0.is_null() {
         return None;
     }
 
-    let mut bitmap_info: BITMAPINFO = unsafe { std::mem::zeroed() };
-    bitmap_info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    bitmap_info.bmiHeader.biWidth = width as i32;
-    bitmap_info.bmiHeader.biHeight = -(height as i32);
+    let mut bitmap_info = BITMAPINFO::default();
+    bitmap_info.bmiHeader.biSize = u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(0);
+    bitmap_info.bmiHeader.biWidth = i32::try_from(width).ok()?;
+    bitmap_info.bmiHeader.biHeight = -i32::try_from(height).ok()?;
     bitmap_info.bmiHeader.biPlanes = 1;
     bitmap_info.bmiHeader.biBitCount = 32;
     bitmap_info.bmiHeader.biCompression = BI_RGB;
 
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    // SAFETY: `pixels` tiene tamaño exacto `width * height * 4` bytes para 32 bpp y `dc.0`/`color.0` son válidos.
     let lines = unsafe {
         GetDIBits(
             dc.0,
             color.0,
             0,
             height,
-            pixels.as_mut_ptr() as *mut c_void,
+            pixels.as_mut_ptr().cast::<c_void>(),
             &mut bitmap_info,
             DIB_RGB_COLORS,
         )
@@ -366,19 +472,21 @@ unsafe fn icon_to_rgba(
             colors: [RGBQUAD::default(); 2],
         };
         mask_info.header.biBitCount = 1;
-        mask_info.header.biSizeImage = (mask_stride * height as usize) as u32;
+        mask_info.header.biSizeImage = u32::try_from(mask_stride * height as usize).unwrap_or(0);
         let mut mask_bits = vec![0u8; mask_stride * height as usize];
         let mask_lines = if mask.0.is_null() {
             0
         } else {
+            // SAFETY: `BitmapInfo1Bpp` es `#[repr(C)]` compatible con `BITMAPINFO` con 2 entradas de paleta
+            // y `mask_bits` tiene tamaño `mask_stride * height` bytes.
             unsafe {
                 GetDIBits(
                     dc.0,
                     mask.0,
                     0,
                     height,
-                    mask_bits.as_mut_ptr() as *mut c_void,
-                    &mut mask_info as *mut BitmapInfo1Bpp as *mut BITMAPINFO,
+                    mask_bits.as_mut_ptr().cast::<c_void>(),
+                    (&raw mut mask_info).cast::<BITMAPINFO>(),
                     DIB_RGB_COLORS,
                 )
             }
@@ -465,5 +573,19 @@ mod tests {
             icon.width as usize * icon.height as usize * 4
         );
         assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] > 0));
+    }
+
+    #[test]
+    fn bounded_cache_evicts_oldest_entries_at_capacity() {
+        let mut map = HashMap::new();
+        let mut order = VecDeque::new();
+        for idx in 0..5 {
+            insert_bounded(&mut map, &mut order, idx, idx * 10, 3);
+        }
+        assert_eq!(map.len(), 3);
+        assert!(!map.contains_key(&0));
+        assert!(!map.contains_key(&1));
+        assert_eq!(map.get(&2), Some(&20));
+        assert_eq!(map.get(&4), Some(&40));
     }
 }

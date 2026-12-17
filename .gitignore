@@ -24,3 +24,5 @@ secrets*
 Thumbs.db
 Desktop.ini
 .DS_Store
+clippy-report.json
+lcov.info

@@ -1,0 +1,51 @@
+name: CI & SonarCloud
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Build, Test, Clippy & Coverage
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy, llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Clippy strict quality gate
+        run: cargo clippy --workspace --all-features --lib --bins -- -D warnings
+
+      - name: Generate Clippy JSON report for SonarCloud
+        shell: pwsh
+        run: |
+          cargo clippy --workspace --all-targets --message-format=json > clippy-report.json
+
+      - name: Run tests with LCOV coverage
+        run: cargo llvm-cov --workspace --lib --bins --lcov --output-path lcov.info
+
+      - name: Verify all targets compile
+        run: cargo check --workspace --all-targets --all-features
+
+      - name: SonarCloud Scan
+        if: ${{ secrets.SONAR_TOKEN != '' }}
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

@@ -6,14 +6,15 @@
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY,
-    E_POINTER, HMODULE, S_FALSE, S_OK,
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOTIMPL,
+    E_OUTOFMEMORY, E_POINTER, HMODULE, S_FALSE, S_OK,
 };
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Com::{
@@ -58,7 +59,22 @@ fn localized_tooltip_for_lang_id(lang_id: u16) -> &'static str {
 }
 
 fn current_ui_lang_id() -> u16 {
+    // SAFETY: `GetUserDefaultUILanguage` no toma punteros ni tiene precondiciones de memoria.
     unsafe { GetUserDefaultUILanguage() }
+}
+
+struct CoTaskMemGuard(*mut c_void);
+
+impl Drop for CoTaskMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: El puntero fue devuelto por el asignador COM (`CoTaskMemAlloc` / API Shell)
+            // y es propiedad exclusiva de esta guarda.
+            unsafe {
+                CoTaskMemFree(Some(self.0.cast_const()));
+            }
+        }
+    }
 }
 
 static DLL_MODULE: AtomicUsize = AtomicUsize::new(0);
@@ -71,13 +87,18 @@ pub extern "system" fn DllMain(
     fdw_reason: u32,
     _lpv_reserved: *mut c_void,
 ) -> BOOL {
-    if fdw_reason == DLL_PROCESS_ATTACH {
-        DLL_MODULE.store(hinst_dll.0 as usize, Ordering::Release);
-        unsafe {
-            let _ = DisableThreadLibraryCalls(hinst_dll);
+    catch_unwind(AssertUnwindSafe(|| {
+        if fdw_reason == DLL_PROCESS_ATTACH {
+            DLL_MODULE.store(hinst_dll.0 as usize, Ordering::Release);
+            // SAFETY: `hinst_dll` es el módulo válido entregado por el cargador de Windows
+            // durante `DLL_PROCESS_ATTACH`.
+            unsafe {
+                let _ = DisableThreadLibraryCalls(hinst_dll);
+            }
         }
-    }
-    BOOL(1)
+        BOOL(1)
+    }))
+    .unwrap_or(BOOL(0))
 }
 
 #[unsafe(no_mangle)]
@@ -90,32 +111,41 @@ pub unsafe extern "system" fn DllGetClassObject(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    unsafe {
-        *ppv = ptr::null_mut();
-    }
-    if rclsid.is_null() || riid.is_null() {
-        return E_INVALIDARG;
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: `ppv` no es nulo y el contrato COM garantiza que apunta a memoria escribible.
+        unsafe {
+            *ppv = ptr::null_mut();
+        }
+        if rclsid.is_null() || riid.is_null() {
+            return E_INVALIDARG;
+        }
 
-    let clsid = unsafe { *rclsid };
-    if clsid != CLSID_OPEN_WITH_YEX {
-        return CLASS_E_CLASSNOTAVAILABLE;
-    }
+        // SAFETY: `rclsid` no es nulo y apunta a un `GUID` válido según el contrato COM.
+        let clsid = unsafe { *rclsid };
+        if clsid != CLSID_OPEN_WITH_YEX {
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
 
-    let factory: IClassFactory = ClassFactory::new().into();
-    unsafe { factory.query(riid, ppv) }
+        let factory: IClassFactory = ClassFactory::new().into();
+        // SAFETY: `riid` y `ppv` fueron validados como no nulos y cumplen el contrato `QueryInterface`.
+        unsafe { factory.query(riid, ppv) }
+    }))
+    .unwrap_or(E_FAIL)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if OBJECT_COUNT.load(Ordering::Acquire) == 0 && LOCK_COUNT.load(Ordering::Acquire) == 0 {
-        S_OK
-    } else {
-        S_FALSE
-    }
+    catch_unwind(|| {
+        if OBJECT_COUNT.load(Ordering::Acquire) == 0 && LOCK_COUNT.load(Ordering::Acquire) == 0 {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    })
+    .unwrap_or(S_FALSE)
 }
 
 #[implement(IClassFactory)]
@@ -144,6 +174,7 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         if ppvobject.is_null() {
             return Err(Error::from(E_POINTER));
         }
+        // SAFETY: `ppvobject` no es nulo y el contrato COM garantiza un puntero de salida válido.
         unsafe {
             *ppvobject = ptr::null_mut();
         }
@@ -155,6 +186,7 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         }
 
         let command: IExplorerCommand = OpenWithYexCommand::new().into();
+        // SAFETY: `riid` y `ppvobject` han sido validados como no nulos.
         unsafe { command.query(riid, ppvobject).ok() }
     }
 
@@ -162,7 +194,9 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         if flock.as_bool() {
             LOCK_COUNT.fetch_add(1, Ordering::AcqRel);
         } else {
-            LOCK_COUNT.fetch_sub(1, Ordering::AcqRel);
+            let _ = LOCK_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                Some(count.saturating_sub(1))
+            });
         }
         Ok(())
     }
@@ -245,10 +279,12 @@ fn alloc_co_task_mem_wide(text: &str) -> Result<PWSTR> {
         .chain(std::iter::once(0))
         .collect();
     let byte_len = wide.len() * std::mem::size_of::<u16>();
+    // SAFETY: `CoTaskMemAlloc` acepta cualquier tamaño en bytes y devuelve `null` si falla.
     let mem = unsafe { CoTaskMemAlloc(byte_len) };
     if mem.is_null() {
         return Err(Error::from(E_OUTOFMEMORY));
     }
+    // SAFETY: `mem` es no nulo, tiene al menos `byte_len` bytes válidos y no solapa con `wide`.
     unsafe {
         ptr::copy_nonoverlapping(wide.as_ptr(), mem.cast::<u16>(), wide.len());
     }
@@ -256,23 +292,28 @@ fn alloc_co_task_mem_wide(text: &str) -> Result<PWSTR> {
 }
 
 fn extract_first_filesystem_path(array: &IShellItemArray) -> Result<PathBuf> {
+    // SAFETY: `array` es una referencia COM válida recibida desde el Shell.
     let count = unsafe { array.GetCount()? };
     if count == 0 {
         return Err(Error::from(E_INVALIDARG));
     }
+    // SAFETY: `count > 0`, por lo que el índice 0 existe en `array`.
     let item = unsafe { array.GetItemAt(0)? };
+    // SAFETY: `item` es un `IShellItem` válido; `GetDisplayName` devuelve memoria asignada con `CoTaskMemAlloc`.
     let raw_name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
-    let path = unsafe {
+    if raw_name.0.is_null() {
+        return Err(Error::from(E_POINTER));
+    }
+    let _guard = CoTaskMemGuard(raw_name.0.cast());
+    // SAFETY: `raw_name.0` es un puntero UTF-16 terminado en nulo válido mientras `_guard` viva.
+    let slice = unsafe {
         let mut len = 0usize;
         while *raw_name.0.add(len) != 0 {
             len += 1;
         }
-        let slice = std::slice::from_raw_parts(raw_name.0, len);
-        let path = PathBuf::from(OsString::from_wide(slice));
-        CoTaskMemFree(Some(raw_name.0.cast()));
-        path
+        std::slice::from_raw_parts(raw_name.0, len)
     };
-    Ok(path)
+    Ok(PathBuf::from(OsString::from_wide(slice)))
 }
 
 fn resolve_yex_exe_path() -> Option<PathBuf> {
@@ -284,6 +325,7 @@ fn resolve_yex_exe_path() -> Option<PathBuf> {
     };
 
     let mut buffer = vec![0u16; 32_768];
+    // SAFETY: `buffer` es escribible y su longitud coincide con el slice entregado a `GetModuleFileNameW`.
     let len = unsafe { GetModuleFileNameW(module, &mut buffer) } as usize;
     if len == 0 || len >= buffer.len() {
         return None;
@@ -302,7 +344,11 @@ fn format_icon_location(exe_path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    static COM_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn clsid_matches_manifest_guid() {
@@ -356,6 +402,7 @@ mod tests {
 
     #[test]
     fn class_factory_creates_explorer_command_and_updates_unload_state() {
+        let _guard = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut factory_ptr: *mut c_void = ptr::null_mut();
         let hr = unsafe {
             DllGetClassObject(
@@ -400,5 +447,32 @@ mod tests {
         let hr = unsafe { DllGetClassObject(&other, &IClassFactory::IID, &mut factory_ptr) };
         assert_eq!(hr, CLASS_E_CLASSNOTAVAILABLE);
         assert!(factory_ptr.is_null());
+    }
+
+    #[test]
+    fn lock_server_underflow_does_not_prevent_unload() {
+        let _guard = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut factory_ptr: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            DllGetClassObject(
+                &CLSID_OPEN_WITH_YEX,
+                &IClassFactory::IID,
+                &mut factory_ptr,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let factory = unsafe { IClassFactory::from_raw(factory_ptr) };
+
+        unsafe {
+            factory.LockServer(false).expect("unlock en cero no debe fallar");
+            factory.LockServer(true).expect("lock");
+            assert_eq!(LOCK_COUNT.load(Ordering::Acquire), 1);
+            factory.LockServer(false).expect("unlock");
+            factory.LockServer(false).expect("unlock extra saturado");
+        }
+        assert_eq!(LOCK_COUNT.load(Ordering::Acquire), 0);
+
+        drop(factory);
+        assert_eq!(DllCanUnloadNow(), S_OK);
     }
 }

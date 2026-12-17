@@ -49,49 +49,77 @@ pub(crate) fn start_monitor(
     registry: Arc<Mutex<Vec<Arc<TransferTelemetry>>>>,
     running: Arc<AtomicBool>,
 ) {
-    if running.swap(true, Ordering::SeqCst) {
+    if !try_claim_monitor(&registry, &running) {
         return;
     }
 
-    let _ = thread::Builder::new()
+    let thread_running = Arc::clone(&running);
+    let spawn_result = thread::Builder::new()
         .name("yex-taskbar".to_owned())
         .spawn(move || {
             let mut taskbar = TaskbarProgress::new(hwnd);
             loop {
-                let (done, total, paused, empty) = {
-                    let Ok(mut entries) = registry.lock() else {
-                        break;
-                    };
-                    entries.retain(|entry| !entry.finished.load(Ordering::Acquire));
-                    if entries.is_empty() {
-                        (0, 0, false, true)
-                    } else {
-                        let done = entries
-                            .iter()
-                            .map(|entry| entry.bytes_done.load(Ordering::Relaxed))
-                            .sum();
-                        let total = entries
-                            .iter()
-                            .map(|entry| entry.bytes_total.load(Ordering::Relaxed))
-                            .sum();
-                        let paused = entries
-                            .iter()
-                            .all(|entry| entry.pause.load(Ordering::Relaxed));
-                        (done, total, paused, false)
-                    }
-                };
-
-                if empty {
+                let Some((done, total, paused)) =
+                    poll_registry_snapshot(&registry, &thread_running)
+                else {
                     taskbar.clear();
-                    running.store(false, Ordering::SeqCst);
                     return;
-                }
+                };
 
                 taskbar.update(done, total.max(1), paused);
                 thread::sleep(Duration::from_millis(200));
             }
-            running.store(false, Ordering::SeqCst);
         });
+
+    if spawn_result.is_err() {
+        running.store(false, Ordering::Release);
+    }
+}
+
+/// Adquiere de forma atómica el estado `running` bajo el mismo `Mutex` que protege
+/// `registry`, eliminando la condición de carrera al terminar el hilo monitor.
+fn try_claim_monitor(
+    registry: &Mutex<Vec<Arc<TransferTelemetry>>>,
+    running: &AtomicBool,
+) -> bool {
+    let Ok(entries) = registry.lock() else {
+        return false;
+    };
+    if entries.is_empty() || running.load(Ordering::Acquire) {
+        return false;
+    }
+    running.store(true, Ordering::Release);
+    true
+}
+
+/// Toma una instantánea del progreso agregado. Si no quedan transferencias activas,
+/// libera `running` **antes** de soltar el `Mutex` para evitar perder registros nuevos.
+fn poll_registry_snapshot(
+    registry: &Mutex<Vec<Arc<TransferTelemetry>>>,
+    running: &AtomicBool,
+) -> Option<(u64, u64, bool)> {
+    let Ok(mut entries) = registry.lock() else {
+        running.store(false, Ordering::Release);
+        return None;
+    };
+    entries.retain(|entry| !entry.finished.load(Ordering::Acquire));
+    if entries.is_empty() {
+        running.store(false, Ordering::Release);
+        return None;
+    }
+
+    let done = entries
+        .iter()
+        .map(|entry| entry.bytes_done.load(Ordering::Relaxed))
+        .sum();
+    let total = entries
+        .iter()
+        .map(|entry| entry.bytes_total.load(Ordering::Relaxed))
+        .sum();
+    let paused = entries
+        .iter()
+        .all(|entry| entry.pause.load(Ordering::Relaxed));
+    Some((done, total, paused))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,8 +141,10 @@ pub(crate) struct TaskbarProgress {
 
 impl TaskbarProgress {
     pub(crate) fn new(hwnd: isize) -> Self {
+        // SAFETY: Inicialización COM STA en el hilo dedicado del monitor; emparejada con `CoUninitialize` en `Drop`.
         let initialized_com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
 
+        // SAFETY: COM ha sido inicializado en este hilo y `CLSID_TASKBAR_LIST` es el CLSID estándar de `ITaskbarList3`.
         let taskbar = unsafe {
             CoCreateInstance(&CLSID_TASKBAR_LIST, None::<&IUnknown>, CLSCTX_ALL)
                 .ok()
@@ -159,6 +189,7 @@ impl TaskbarProgress {
         if percent_changed
             || now.duration_since(self.last_value_update) >= Duration::from_millis(250)
         {
+            // SAFETY: `taskbar` es una instancia COM inicializada con `HrInit` y `self.hwnd()` es el HWND de la ventana.
             let _ = unsafe { taskbar.SetProgressValue(self.hwnd(), completed, total) };
             self.last_percent = percent;
             self.last_value_update = now;
@@ -182,6 +213,7 @@ impl TaskbarProgress {
             TaskbarState::Normal => TBPF_NORMAL,
             TaskbarState::Paused => TBPF_PAUSED,
         };
+        // SAFETY: `taskbar` es una instancia COM inicializada y `flag` es un valor válido de `TBPFLAG`.
         let _ = unsafe { taskbar.SetProgressState(self.hwnd(), flag) };
         self.state = state;
     }
@@ -199,10 +231,11 @@ pub(crate) fn notify_native(hwnd: isize, title: &str, body: &str, error: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
 
     let mut data = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
         hWnd: hwnd as *mut c_void,
         uID: 0x4845_5850,
         uFlags: NIF_ICON | NIF_TIP | NIF_INFO,
+        // SAFETY: `IDI_APPLICATION` es un recurso de icono predefinido de Windows con módulo nulo.
         hIcon: unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) },
         dwInfoFlags: if error { NIIF_WARNING } else { NIIF_INFO },
         Anonymous: NOTIFYICONDATAW_0 { uTimeout: 6000 },
@@ -212,14 +245,17 @@ pub(crate) fn notify_native(hwnd: isize, title: &str, body: &str, error: bool) {
     set_wide(&mut data.szInfoTitle, title);
     set_wide(&mut data.szInfo, body);
 
+    // SAFETY: `data` tiene `cbSize` válido y todas sus cadenas UTF-16 terminadas en nulo.
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
     if added == 0 {
+        // SAFETY: Mismo `data` válido para modificar la notificación existente.
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
     // El icono solo existe para mostrar la notificación. Se retira tras un
     // breve margen para no dejar una entrada huérfana en la bandeja.
     std::thread::sleep(std::time::Duration::from_millis(750));
+    // SAFETY: Retira el icono de notificación previamente registrado con el mismo `hWnd` y `uID`.
     unsafe {
         Shell_NotifyIconW(NIM_DELETE, &data);
     }
@@ -230,6 +266,7 @@ impl Drop for TaskbarProgress {
         self.clear();
         self.taskbar = None;
         if self.initialized_com {
+            // SAFETY: Empareja `CoInitializeEx` en el mismo hilo tras soltar el objeto COM `self.taskbar`.
             unsafe {
                 CoUninitialize();
             }
@@ -247,4 +284,46 @@ fn set_wide(destination: &mut [u16], text: &str) {
         index += 1;
     }
     destination[index] = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_claim_and_release_are_synchronized_under_registry_mutex() {
+        let registry = Mutex::new(Vec::new());
+        let running = AtomicBool::new(false);
+
+        // Sin transferencias no debe reclamar el monitor.
+        assert!(!try_claim_monitor(&registry, &running));
+        assert!(!running.load(Ordering::Acquire));
+
+        let telemetry = Arc::new(TransferTelemetry::new(Arc::new(AtomicBool::new(false))));
+        telemetry.update(50, 100);
+        registry.lock().unwrap().push(Arc::clone(&telemetry));
+
+        // Primer reclamo exitoso; un segundo reclamo simultáneo se ignora.
+        assert!(try_claim_monitor(&registry, &running));
+        assert!(!try_claim_monitor(&registry, &running));
+        assert_eq!(
+            poll_registry_snapshot(&registry, &running),
+            Some((50, 100, false))
+        );
+
+        // Al terminar la transferencia, `poll_registry_snapshot` libera `running` bajo el lock.
+        telemetry.finish();
+        assert_eq!(poll_registry_snapshot(&registry, &running), None);
+        assert!(!running.load(Ordering::Acquire));
+
+        // Una nueva transferencia inmediata puede volver a reclamar el monitor sin perderse.
+        let next = Arc::new(TransferTelemetry::new(Arc::new(AtomicBool::new(true))));
+        next.update(10, 20);
+        registry.lock().unwrap().push(next);
+        assert!(try_claim_monitor(&registry, &running));
+        assert_eq!(
+            poll_registry_snapshot(&registry, &running),
+            Some((10, 20, true))
+        );
+    }
 }
