@@ -434,6 +434,8 @@ impl YexApp {
                                                     .id_salt(("yex_path_input", tab.id))
                                                     .frame(egui::Frame::NONE)
                                                     .font(TextStyle::Monospace)
+                                                    .align(egui::Align2::LEFT_CENTER)
+                                                    .margin(Margin::ZERO)
                                                     .hint_text(s.toolbar_path_hint)
                                                     .desired_width(f32::INFINITY),
                                             )
@@ -692,6 +694,8 @@ impl YexApp {
                                                     .id_salt(("yex_filter", tab.id))
                                                     .frame(egui::Frame::NONE)
                                                     .font(egui::FontId::proportional(13.0))
+                                                    .align(egui::Align2::LEFT_CENTER)
+                                                    .margin(Margin::ZERO)
                                                     .hint_text(if search_active {
                                                         s.toolbar_search_hint
                                                     } else {
@@ -851,9 +855,10 @@ fn toolbar_text_field(
 
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(Vec2::new(8.0, 3.0)))
+            .max_rect(rect.shrink2(Vec2::new(8.0, 0.0)))
             .layout(Layout::left_to_right(Align::Center)),
     );
+    child.style_mut().spacing.interact_size.y = TOOLBAR_CONTROL_HEIGHT;
     let response = add_edit(&mut child);
 
     let stroke_color = if response.has_focus() {

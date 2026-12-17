@@ -4,6 +4,7 @@
 //! `cargo test --release --test perf_audit -- --ignored --nocapture`
 
 #![cfg(windows)]
+#![allow(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -82,7 +83,7 @@ struct FileTime {
 
 impl FileTime {
     fn as_u64(self) -> u64 {
-        ((self.dw_high_date_time as u64) << 32) | (self.dw_low_date_time as u64)
+        (u64::from(self.dw_high_date_time) << 32) | u64::from(self.dw_low_date_time)
     }
 }
 
@@ -570,8 +571,8 @@ fn perf_audit_hidden_desktop_and_benchmarks() {
     println!("  Idle PrivateUsage:    {private_mb:.2} MB");
     println!("  Idle CPU (sistema):   {idle_cpu_total_pct:.3}% ({idle_cpu_one_core_pct:.3}% de 1 hilo)");
     println!("  Hilos activos:        {threads}");
-    println!("  GDI Objects:          {gdi_after} (delta 3s: {:+})", gdi_after as i64 - gdi_before as i64);
-    println!("  USER Objects:         {user_after} (delta 3s: {:+})", user_after as i64 - user_before as i64);
+    println!("  GDI Objects:          {gdi_after} (delta 3s: {:+})", i64::from(gdi_after) - i64::from(gdi_before));
+    println!("  USER Objects:         {user_after} (delta 3s: {:+})", i64::from(user_after) - i64::from(user_before));
 
     // --- 2. Rendimiento de directorio masivo (10.500 elementos) ---
     let read_t0 = Instant::now();
@@ -708,11 +709,11 @@ fn perf_audit_hidden_desktop_and_benchmarks() {
         "CPU en reposo demasiado alta: {idle_cpu_total_pct:.2}%"
     );
     assert!(
-        (gdi_after as i64 - gdi_before as i64).abs() <= 4,
+        (i64::from(gdi_after) - i64::from(gdi_before)).abs() <= 4,
         "posible fuga de GDI Objects en reposo"
     );
     assert!(
-        (user_after as i64 - user_before as i64).abs() <= 4,
+        (i64::from(user_after) - i64::from(user_before)).abs() <= 4,
         "posible fuga de USER Objects en reposo"
     );
 }

@@ -68,6 +68,140 @@ pub struct IntegrationEntry {
     pub path: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecentRetention {
+    Day,
+    #[default]
+    Week,
+    Month,
+}
+
+impl RecentRetention {
+    pub const ALL: [Self; 3] = [Self::Day, Self::Week, Self::Month];
+
+    pub const fn duration_secs(self) -> u64 {
+        match self {
+            Self::Day => 86_400,
+            Self::Week => 7 * 86_400,
+            Self::Month => 30 * 86_400,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiLaunchMode {
+    #[default]
+    Gui,
+    Cli,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiToolKind {
+    Claude,
+    Codex,
+    OpenCode,
+    Antigravity,
+}
+
+impl AiToolKind {
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::OpenCode, Self::Antigravity];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    pub const fn supports_cli(self) -> bool {
+        !matches!(self, Self::Antigravity)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiToolConfig {
+    pub enabled: bool,
+    pub mode: AiLaunchMode,
+    pub gui_path: PathBuf,
+    pub cli_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiToolsConfig {
+    pub claude: AiToolConfig,
+    pub codex: AiToolConfig,
+    pub opencode: AiToolConfig,
+    pub antigravity: AiToolConfig,
+}
+
+impl AiToolsConfig {
+    pub fn get(&self, kind: AiToolKind) -> &AiToolConfig {
+        match kind {
+            AiToolKind::Claude => &self.claude,
+            AiToolKind::Codex => &self.codex,
+            AiToolKind::OpenCode => &self.opencode,
+            AiToolKind::Antigravity => &self.antigravity,
+        }
+    }
+
+    pub fn get_mut(&mut self, kind: AiToolKind) -> &mut AiToolConfig {
+        match kind {
+            AiToolKind::Claude => &mut self.claude,
+            AiToolKind::Codex => &mut self.codex,
+            AiToolKind::OpenCode => &mut self.opencode,
+            AiToolKind::Antigravity => &mut self.antigravity,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomTargetKind {
+    FilesOnly,
+    FoldersOnly,
+    #[default]
+    Both,
+}
+
+impl CustomTargetKind {
+    pub const ALL: [Self; 3] = [Self::FilesOnly, Self::FoldersOnly, Self::Both];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomIntegration {
+    pub id: String,
+    pub name: String,
+    pub executable: PathBuf,
+    pub arguments: String,
+    pub target_kind: CustomTargetKind,
+    pub extensions: String,
+    pub show_in_context_menu: bool,
+    pub show_in_palette: bool,
+}
+
+impl Default for CustomIntegration {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            executable: PathBuf::new(),
+            arguments: "{path}".to_owned(),
+            target_kind: CustomTargetKind::Both,
+            extensions: String::new(),
+            show_in_context_menu: true,
+            show_in_palette: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IntegrationsConfig {
@@ -78,6 +212,12 @@ pub struct IntegrationsConfig {
     pub vscode: IntegrationEntry,
     /// El terminal de Windows no necesita ruta, pero puede desactivarse.
     pub terminal: bool,
+    /// Usa Windows Terminal (`wt.exe`) si está instalado para CMD y PowerShell.
+    pub use_windows_terminal: bool,
+    /// Herramientas de IA configurables (GUI y/o CLI).
+    pub ai_tools: AiToolsConfig,
+    /// Integraciones personalizadas definidas por el usuario.
+    pub custom: Vec<CustomIntegration>,
 }
 
 impl Default for IntegrationsConfig {
@@ -89,6 +229,9 @@ impl Default for IntegrationsConfig {
             windows_defender: IntegrationEntry::default(),
             vscode: IntegrationEntry::default(),
             terminal: true,
+            use_windows_terminal: true,
+            ai_tools: AiToolsConfig::default(),
+            custom: Vec::new(),
         }
     }
 }
@@ -117,6 +260,10 @@ pub struct Config {
     pub restore_session: bool,
     /// Carpetas de las pestañas abiertas al cerrar la última sesión.
     pub last_session_tabs: Vec<PathBuf>,
+    /// Persiste el historial de recientes en `recent.json` entre sesiones.
+    pub persist_recent: bool,
+    /// Retención del historial persistente de recientes.
+    pub recent_retention: RecentRetention,
 }
 
 impl Default for Config {
@@ -137,6 +284,8 @@ impl Default for Config {
             auto_check_updates: true,
             restore_session: false,
             last_session_tabs: Vec::new(),
+            persist_recent: true,
+            recent_retention: RecentRetention::Week,
         }
     }
 }
@@ -342,6 +491,26 @@ mod tests {
                 windows_defender: IntegrationEntry::default(),
                 vscode: IntegrationEntry::default(),
                 terminal: false,
+                use_windows_terminal: false,
+                ai_tools: AiToolsConfig {
+                    claude: AiToolConfig {
+                        enabled: true,
+                        mode: AiLaunchMode::Cli,
+                        gui_path: PathBuf::from(r"C:\Users\demo\Claude.exe"),
+                        cli_path: PathBuf::from(r"C:\Users\demo\claude.cmd"),
+                    },
+                    ..AiToolsConfig::default()
+                },
+                custom: vec![CustomIntegration {
+                    id: "custom-1".to_owned(),
+                    name: "Mi Script".to_owned(),
+                    executable: PathBuf::from(r"C:\Tools\run.exe"),
+                    arguments: "--file {path}".to_owned(),
+                    target_kind: CustomTargetKind::FilesOnly,
+                    extensions: ".rs, .toml".to_owned(),
+                    show_in_context_menu: true,
+                    show_in_palette: true,
+                }],
             },
             network_links: vec![PathBuf::from(r"\\servidor\recurso")],
             transfer_details: true,
@@ -351,6 +520,8 @@ mod tests {
                 PathBuf::from(r"C:\Users\demo\Documentos"),
                 PathBuf::from(r"D:\Proyectos"),
             ],
+            persist_recent: false,
+            recent_retention: RecentRetention::Month,
         };
 
         let text = toml::to_string_pretty(&config).expect("serializar configuración");

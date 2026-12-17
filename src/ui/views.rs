@@ -229,7 +229,9 @@ fn entry_menu_spec(
         if entry.is_dir && integrations.terminal {
             tools.push(EntryMenuItem::Terminal);
         }
-        if !entry.is_dir && !entry.is_mpeg_ts && integrations.notepad_plus_plus.is_some()
+        if !entry.is_dir
+            && !entry.is_mpeg_ts
+            && integrations.effective_notepad().is_some()
             && integrations::notepad_editable(&entry.path)
         {
             tools.push(EntryMenuItem::NotepadPlusPlus);
@@ -703,6 +705,10 @@ pub(crate) fn folder_context_menu(
                                         IntegrationAction::Terminal {
                                             shell,
                                             dir: dir.to_path_buf(),
+                                            wt_exe: options
+                                                .integrations
+                                                .effective_windows_terminal()
+                                                .map(Path::to_path_buf),
                                         },
                                     ));
                                     ui.close();
@@ -729,6 +735,71 @@ pub(crate) fn folder_context_menu(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    let extra_folder_ai = !options.integrations.ai_tools.is_empty();
+    let extra_folder_gdrive = options.integrations.is_in_google_drive(dir);
+    let extra_folder_custom: Vec<&crate::config::CustomIntegration> = options
+        .integrations
+        .custom
+        .iter()
+        .filter(|c| c.show_in_context_menu && integrations::custom_integration_matches(c, dir, true))
+        .collect();
+    if extra_folder_ai || extra_folder_gdrive || !extra_folder_custom.is_empty() {
+        if spec.tools.is_empty() {
+            context_separator(ui);
+        }
+        if extra_folder_gdrive {
+            if context_menu_row(ui, ContextMenuIcon::Open, s.ctx_gdrive_open, None, false).clicked()
+            {
+                action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
+                    path: dir.to_path_buf(),
+                    action: integrations::GoogleDriveAction::OpenInDrive,
+                }));
+            }
+            if context_menu_row(
+                ui,
+                ContextMenuIcon::CopyPath,
+                s.ctx_gdrive_copy_link,
+                None,
+                false,
+            )
+            .clicked()
+            {
+                action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
+                    path: dir.to_path_buf(),
+                    action: integrations::GoogleDriveAction::CopyLink,
+                }));
+            }
+        }
+        if extra_folder_ai {
+            context_menu_submenu(ui, ContextMenuIcon::Terminal, s.ctx_open_with_ai, |ui| {
+                for tool in &options.integrations.ai_tools {
+                    if ui.button(tool.kind.display_name()).clicked() {
+                        action = Some(ContextAction::Integration(IntegrationAction::AiTool {
+                            kind: tool.kind,
+                            mode: tool.mode,
+                            exe: tool.exe.clone(),
+                            dir: dir.to_path_buf(),
+                            wt_exe: options
+                                .integrations
+                                .effective_windows_terminal()
+                                .map(Path::to_path_buf),
+                        }));
+                        ui.close();
+                    }
+                }
+            });
+        }
+        for custom in extra_folder_custom {
+            if context_menu_row(ui, ContextMenuIcon::Open, &custom.name, None, false).clicked() {
+                action = Some(ContextAction::Integration(IntegrationAction::Custom {
+                    exe: custom.executable.clone(),
+                    args: integrations::expand_custom_args(&custom.arguments, dir, true),
+                    dir: dir.to_path_buf(),
+                }));
             }
         }
     }
@@ -3478,6 +3549,10 @@ fn entry_context_menu(
                                         IntegrationAction::Terminal {
                                             shell,
                                             dir: entry.path.clone(),
+                                            wt_exe: options
+                                                .integrations
+                                                .effective_windows_terminal()
+                                                .map(Path::to_path_buf),
                                         },
                                     ));
                                     ui.close();
@@ -3487,22 +3562,28 @@ fn entry_context_menu(
                     );
                 }
                 EntryMenuItem::NotepadPlusPlus => {
-                    if let Some(exe) = &options.integrations.notepad_plus_plus
-                        && context_menu_row(
+                    if let Some(exe) = options.integrations.effective_notepad() {
+                        let label = if options.integrations.notepad_plus_plus.is_some() {
+                            s.ctx_edit_notepad
+                        } else {
+                            s.ctx_edit_notepad_win
+                        };
+                        if context_menu_row(
                             ui,
                             ContextMenuIcon::Notepad,
-                            s.ctx_edit_notepad,
+                            label,
                             None,
                             false,
                         )
                         .clicked()
-                    {
-                        action = Some(ContextAction::Integration(
-                            IntegrationAction::NotepadPlusPlus {
-                                exe: exe.clone(),
-                                file: entry.path.clone(),
-                            },
-                        ));
+                        {
+                            action = Some(ContextAction::Integration(
+                                IntegrationAction::NotepadPlusPlus {
+                                    exe: exe.to_path_buf(),
+                                    file: entry.path.clone(),
+                                },
+                            ));
+                        }
                     }
                 }
                 EntryMenuItem::VsCode => {
@@ -3566,6 +3647,91 @@ fn entry_context_menu(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    if selection.len() == 1 {
+        let extra_gdrive = options.integrations.is_in_google_drive(&entry.path);
+        let extra_ai = entry.is_dir && !options.integrations.ai_tools.is_empty();
+        let extra_custom: Vec<&crate::config::CustomIntegration> = options
+            .integrations
+            .custom
+            .iter()
+            .filter(|c| {
+                c.show_in_context_menu
+                    && integrations::custom_integration_matches(c, &entry.path, entry.is_dir)
+            })
+            .collect();
+        if extra_gdrive || extra_ai || !extra_custom.is_empty() {
+            if spec.tools.is_empty() {
+                context_separator(ui);
+            }
+            if extra_gdrive {
+                if context_menu_row(ui, ContextMenuIcon::Open, s.ctx_gdrive_open, None, false)
+                    .clicked()
+                {
+                    action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
+                        path: entry.path.clone(),
+                        action: integrations::GoogleDriveAction::OpenInDrive,
+                    }));
+                }
+                if context_menu_row(
+                    ui,
+                    ContextMenuIcon::CopyPath,
+                    s.ctx_gdrive_copy_link,
+                    None,
+                    false,
+                )
+                .clicked()
+                {
+                    action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
+                        path: entry.path.clone(),
+                        action: integrations::GoogleDriveAction::CopyLink,
+                    }));
+                }
+            }
+            if extra_ai {
+                context_menu_submenu(ui, ContextMenuIcon::Terminal, s.ctx_open_with_ai, |ui| {
+                    for tool in &options.integrations.ai_tools {
+                        if ui.button(tool.kind.display_name()).clicked() {
+                            action = Some(ContextAction::Integration(IntegrationAction::AiTool {
+                                kind: tool.kind,
+                                mode: tool.mode,
+                                exe: tool.exe.clone(),
+                                dir: entry.path.clone(),
+                                wt_exe: options
+                                    .integrations
+                                    .effective_windows_terminal()
+                                    .map(Path::to_path_buf),
+                            }));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            for custom in extra_custom {
+                if context_menu_row(ui, ContextMenuIcon::Open, &custom.name, None, false).clicked()
+                {
+                    let work_dir = if entry.is_dir {
+                        entry.path.clone()
+                    } else {
+                        entry
+                            .path
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| entry.path.clone())
+                    };
+                    action = Some(ContextAction::Integration(IntegrationAction::Custom {
+                        exe: custom.executable.clone(),
+                        args: integrations::expand_custom_args(
+                            &custom.arguments,
+                            &entry.path,
+                            entry.is_dir,
+                        ),
+                        dir: work_dir,
+                    }));
+                }
             }
         }
     }
@@ -3673,6 +3839,7 @@ mod tests {
             vscode: Some(PathBuf::from(r"C:\code\Code.exe")),
             windows_defender: Some(PathBuf::from(r"C:\defender\MpCmdRun.exe")),
             terminal: true,
+            ..AvailableIntegrations::default()
         };
 
         let file = fake_entry(r"C:\demo\foto.png", false);

@@ -595,6 +595,299 @@ fn sync_windows_quick_access_pin(_path: &Path, _pin: bool) -> Result<(), String>
     Ok(())
 }
 
+/// Lanza un ejecutable con elevación UAC (`runas`) mediante `ShellExecuteExW`.
+/// Debe invocarse siempre desde un hilo worker.
+#[cfg(windows)]
+pub fn launch_elevated(exe: &Path, parameters: &str, working_dir: &Path) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_ASYNCOK, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+
+    let verb = to_wide("runas");
+    let file = to_wide(normalize_shell_path(exe));
+    let params = to_wide(parameters);
+    let dir = to_wide(normalize_shell_path(working_dir));
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
+        fMask: SEE_MASK_ASYNCOK,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
+        lpDirectory: dir.as_ptr(),
+        nShow: 1, // SW_SHOWNORMAL
+        ..SHELLEXECUTEINFOW::default()
+    };
+
+    // SAFETY: `verb`, `file`, `params` y `dir` son buffers UTF-16 terminados en nulo vivos durante `ShellExecuteExW`.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "No se pudo completar la elevación UAC: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn launch_elevated(_exe: &Path, _parameters: &str, _working_dir: &Path) -> Result<(), String> {
+    Err("La elevación UAC solo está disponible en Windows.".to_owned())
+}
+
+/// Abre una carpeta en el Explorador de Windows o selecciona un archivo concreto
+/// mediante `explorer.exe /select,<ruta>`.
+pub fn open_in_windows_explorer(path: &Path, select: bool) -> Result<(), String> {
+    let normalized = normalize_shell_path(path);
+    let mut command = std::process::Command::new("explorer.exe");
+    if select {
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(normalized.as_os_str());
+        command.arg(arg);
+    } else {
+        command.arg(&normalized);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("No se pudo abrir el Explorador de Windows: {err}"))
+}
+
+/// Abre el selector nativo de archivos de Windows (`IFileOpenDialog`) filtrado a
+/// ejecutables (`*.exe;*.cmd;*.bat`) y todos los archivos. Debe ejecutarse en un hilo worker.
+#[cfg(windows)]
+pub fn pick_executable_file(title: &str) -> Option<PathBuf> {
+    use std::ffi::c_void;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FileOpenDialog, IFileOpenDialog,
+        SIGDN_FILESYSPATH,
+    };
+    use windows::core::PCWSTR;
+
+    // SAFETY: Inicialización COM STA para el hilo worker; liberada por `ComGuard`.
+    let initialized =
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let _com_guard = ComGuard {
+        should_uninitialize: initialized.is_ok(),
+    };
+
+    // SAFETY: COM está inicializado en este hilo y `FileOpenDialog` es un CLSID estándar de Windows.
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+
+    let title_wide = to_wide(title);
+    let exe_name = to_wide("Ejecutables (*.exe;*.cmd;*.bat)");
+    let exe_spec = to_wide("*.exe;*.cmd;*.bat");
+    let all_name = to_wide("Todos los archivos (*.*)");
+    let all_spec = to_wide("*.*");
+    let filters = [
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR(exe_name.as_ptr()),
+            pszSpec: PCWSTR(exe_spec.as_ptr()),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR(all_name.as_ptr()),
+            pszSpec: PCWSTR(all_spec.as_ptr()),
+        },
+    ];
+
+    // SAFETY: Todos los punteros de `title_wide` y `filters` viven durante las llamadas COM.
+    unsafe {
+        let _ = dialog.SetTitle(PCWSTR(title_wide.as_ptr()));
+        let _ = dialog.SetFileTypes(&filters);
+        let _ = dialog.SetFileTypeIndex(1);
+        if let Ok(options) = dialog.GetOptions() {
+            let _ = dialog.SetOptions(
+                options | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM,
+            );
+        }
+        dialog.Show(None).ok()?;
+    }
+
+    // SAFETY: `dialog.Show` devolvió `S_OK`, por lo que `GetResult` entrega el `IShellItem` seleccionado.
+    let item = unsafe { dialog.GetResult() }.ok()?;
+    // SAFETY: `item` es un `IShellItem` válido; `pwstr` se libera con `CoTaskMemGuard`.
+    let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+    let _pwstr_guard = CoTaskMemGuard(pwstr.0.cast::<c_void>());
+    // SAFETY: `pwstr` es UTF-16 terminado en nulo válido mientras `_pwstr_guard` viva.
+    let text = unsafe { pwstr.to_string() }.ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| normalize_shell_path(Path::new(trimmed)))
+}
+
+#[cfg(not(windows))]
+pub fn pick_executable_file(_title: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Invoca un verbo del menú contextual de Google Drive for Desktop sobre `path`
+/// mediante Shell COM (`IContextMenu`). Debe ejecutarse en un hilo worker.
+#[cfg(windows)]
+pub fn invoke_google_drive_context_action(path: &Path, copy_link: bool) -> Result<(), String> {
+    use std::ffi::c_void;
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+    };
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IShellFolder, SHBindToParent,
+        SHParseDisplayName,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu,
+        HMENU, MF_BYPOSITION, SW_SHOWNORMAL,
+    };
+    use windows::core::{PCSTR, PCWSTR};
+
+    struct HMenuGuard(HMENU);
+    impl Drop for HMenuGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` fue creado por `CreatePopupMenu` y pertenece en exclusiva a esta guarda.
+                unsafe {
+                    let _ = DestroyMenu(self.0);
+                }
+            }
+        }
+    }
+
+    fn find_drive_menu_command(menu: HMENU, id_first: u32, copy_link: bool) -> Option<u32> {
+        // SAFETY: `menu` es un `HMENU` válido creado por `CreatePopupMenu` o devuelto por `GetSubMenu`.
+        let count = unsafe { GetMenuItemCount(Some(menu)) };
+        if count <= 0 {
+            return None;
+        }
+        for pos in 0..count {
+            let mut buf = [0u16; 256];
+            // SAFETY: `buf` es un buffer escribible en pila de 256 elementos UTF-16.
+            let len = unsafe { GetMenuStringW(menu, pos as u32, Some(&mut buf), MF_BYPOSITION) };
+            let label = if len > 0 {
+                String::from_utf16_lossy(&buf[..len as usize])
+                    .replace('&', "")
+                    .to_lowercase()
+            } else {
+                String::new()
+            };
+
+            // SAFETY: Consulta segura de submenú en la posición `pos`.
+            let sub = unsafe { GetSubMenu(menu, pos) };
+            if !sub.is_invalid() {
+                if let Some(found) = find_drive_menu_command(sub, id_first, copy_link) {
+                    return Some(found);
+                }
+                continue;
+            }
+
+            let matches = if copy_link {
+                (label.contains("link") || label.contains("enlace") || label.contains("lien"))
+                    && (label.contains("copy")
+                        || label.contains("copiar")
+                        || label.contains("copier")
+                        || label.contains("kopieren")
+                        || label.contains("copia"))
+            } else {
+                (label.contains("google drive") || label.contains("drive"))
+                    && (label.contains("open")
+                        || label.contains("abrir")
+                        || label.contains("ouvrir")
+                        || label.contains("öffnen")
+                        || label.contains("apri"))
+            };
+            if matches {
+                // SAFETY: `pos` está dentro de `0..count`.
+                let id = unsafe { GetMenuItemID(menu, pos) };
+                if id != u32::MAX && id >= id_first {
+                    return Some(id - id_first);
+                }
+            }
+        }
+        None
+    }
+
+    let normalized = normalize_shell_path(path);
+    let wide = to_wide(&normalized);
+
+    // SAFETY: Inicialización COM STA en hilo worker; emparejada en `ComGuard`.
+    let initialized =
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let _com_guard = ComGuard {
+        should_uninitialize: initialized.is_ok(),
+    };
+
+    let mut full_pidl = std::ptr::null_mut();
+    // SAFETY: `wide` es UTF-16 terminado en nulo y `full_pidl` es puntero de salida válido.
+    unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut full_pidl, 0, None) }
+        .map_err(|err| format!("No se pudo resolver la ruta en Google Drive: {err}"))?;
+    if full_pidl.is_null() {
+        return Err("No se pudo obtener el identificador de Shell para Google Drive.".to_owned());
+    }
+    let _pidl_guard = CoTaskMemGuard(full_pidl.cast::<c_void>());
+
+    let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    // SAFETY: `full_pidl` sigue vivo en `_pidl_guard`; `SHBindToParent` devuelve el `IShellFolder` padre y el PIDL hijo relativo.
+    let parent_folder: IShellFolder =
+        unsafe { SHBindToParent(full_pidl as *const ITEMIDLIST, Some(&mut child_pidl)) }
+            .map_err(|err| format!("No se pudo enlazar con la carpeta de Google Drive: {err}"))?;
+    if child_pidl.is_null() {
+        return Err("No se pudo localizar el elemento en Google Drive.".to_owned());
+    }
+
+    let child_slice = [child_pidl as *const ITEMIDLIST];
+    // SAFETY: `parent_folder` es un `IShellFolder` válido y `child_slice` apunta dentro de `full_pidl`.
+    let context_menu: IContextMenu = unsafe {
+        parent_folder.GetUIObjectOf(
+            windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            &child_slice,
+            None,
+        )
+    }
+    .map_err(|err| format!("No se pudo obtener el menú contextual de Google Drive: {err}"))?;
+
+    // SAFETY: `CreatePopupMenu` crea un menú temporal propiedad de `HMenuGuard`.
+    let hmenu = unsafe { CreatePopupMenu() }
+        .map_err(|err| format!("No se pudo crear el menú temporal: {err}"))?;
+    let _menu_guard = HMenuGuard(hmenu);
+
+    const ID_FIRST: u32 = 1;
+    const ID_LAST: u32 = 0x7FFF;
+    // SAFETY: `context_menu` y `hmenu` son válidos en este hilo STA.
+    unsafe { context_menu.QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, CMF_NORMAL) }
+        .ok()
+        .map_err(|err| format!("No se pudo consultar el menú de Google Drive: {err}"))?;
+
+    let cmd_offset = find_drive_menu_command(hmenu, ID_FIRST, copy_link).ok_or_else(|| {
+        "La extensión de Shell de Google Drive no expuso esta acción para el elemento seleccionado."
+            .to_owned()
+    })?;
+
+    let invoke = CMINVOKECOMMANDINFO {
+        cbSize: u32::try_from(std::mem::size_of::<CMINVOKECOMMANDINFO>()).unwrap_or(0),
+        fMask: 0,
+        hwnd: windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+        lpVerb: PCSTR(cmd_offset as usize as *const u8),
+        lpParameters: PCSTR::null(),
+        lpDirectory: PCSTR::null(),
+        nShow: SW_SHOWNORMAL.0,
+        dwHotKey: 0,
+        hIcon: windows::Win32::Foundation::HANDLE(std::ptr::null_mut()),
+    };
+
+    // SAFETY: `invoke` tiene `cbSize` válido y `lpVerb` codifica el desplazamiento de comando válido.
+    unsafe { context_menu.InvokeCommand(&invoke) }
+        .map_err(|err| format!("No se pudo ejecutar la acción de Google Drive: {err}"))
+}
+
+#[cfg(not(windows))]
+pub fn invoke_google_drive_context_action(_path: &Path, _copy_link: bool) -> Result<(), String> {
+    Err("La integración con Google Drive solo está disponible en Windows.".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

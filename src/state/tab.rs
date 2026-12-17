@@ -791,6 +791,11 @@ impl Tab {
         }
     }
 
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+
     pub(crate) fn activate_row(&mut self, visible_position: usize) -> Option<TabAction> {
         if self.is_recycle_bin() {
             return None;

@@ -15,6 +15,7 @@ mod native_clipboard;
 mod network;
 mod palette;
 mod preview;
+mod recent;
 mod search;
 mod shell;
 mod state;

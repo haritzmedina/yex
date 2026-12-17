@@ -186,6 +186,11 @@ pub enum FsMessage {
         request_id: u64,
         result: Result<PropertiesData, String>,
     },
+    PropertiesSha256 {
+        request_id: u64,
+        result: Result<String, String>,
+    },
+    RecentLoaded(crate::recent::RecentHistory),
     MultiPropertiesUpdated {
         request_id: u64,
         data: MultiPropertiesData,
@@ -2599,6 +2604,79 @@ fn friendly_reason(err: &io::Error) -> String {
     }
 }
 
+/// Calcula el SHA-256 de un único archivo en streaming (256 KiB por bloque) sin
+/// cargarlo en RAM. Devuelve `Ok(None)` si se cancela antes de terminar.
+pub(crate) fn compute_sha256_streaming(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, String> {
+    use sha2::{Digest, Sha256};
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let mut file = fs::File::open(path)
+        .map_err(|err| format!("No se pudo abrir «{}»: {err}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 256 * 1024];
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let read = file
+            .read(&mut buffer)
+            .map_err(|err| format!("No se pudo leer «{}»: {err}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(Some(hex))
+}
+
+/// Lanza el cálculo de SHA-256 en un hilo worker cancelable para el modal de Propiedades.
+pub fn spawn_compute_sha256(
+    ctx: egui::Context,
+    tx: Sender<FsMessage>,
+    request_id: u64,
+    path: PathBuf,
+    cancel: Arc<AtomicBool>,
+) {
+    let _ = thread::Builder::new()
+        .name("yex-sha256".to_owned())
+        .spawn(move || {
+            let outcome = compute_sha256_streaming(&path, &cancel);
+            match outcome {
+                Ok(Some(hash)) => {
+                    let _ = tx.send(FsMessage::PropertiesSha256 {
+                        request_id,
+                        result: Ok(hash),
+                    });
+                    ctx.request_repaint();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = tx.send(FsMessage::PropertiesSha256 {
+                        request_id,
+                        result: Err(err),
+                    });
+                    ctx.request_repaint();
+                }
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3250,6 +3328,26 @@ mod tests {
 
         let cancelled = AtomicBool::new(true);
         assert!(aggregate_multi_properties_blocking(&[file_a, sub], &cancelled).is_none());
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn streaming_sha256_computes_known_digest_and_supports_cancellation() {
+        let dir = temp_dir("sha256_stream");
+        let file = dir.join("sample.bin");
+        fs::write(&file, b"hello world").expect("escribir sample.bin");
+
+        let cancel = AtomicBool::new(false);
+        let digest = compute_sha256_streaming(&file, &cancel).expect("calcular sha256");
+        assert_eq!(
+            digest,
+            Some("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9".to_owned())
+        );
+
+        let cancelled = AtomicBool::new(true);
+        let aborted = compute_sha256_streaming(&file, &cancelled).expect("cancelado sin error");
+        assert_eq!(aborted, None);
 
         fs::remove_dir_all(dir).ok();
     }

@@ -24,6 +24,7 @@ use crate::native_clipboard;
 use crate::network;
 use crate::palette::{PaletteAction, PaletteCategory, PaletteEntry};
 use crate::preview::{self, PreviewContent, PreviewData, PreviewMessage};
+use crate::recent::{self, RecentHistory};
 use crate::search::{self, SearchMessage, SearchTask};
 use crate::shell;
 use crate::state::clipboard::{ClipboardShortcut, FileClipboard, clipboard_shortcut_from_events};
@@ -34,8 +35,9 @@ use crate::taskbar::TransferTelemetry;
 use crate::thumbnails::ThumbnailCache;
 use crate::trash_bin::{self, TrashBinMessage, TrashSize};
 use crate::ui::modals::{
-    BulkRenameState, CloseConfirmationState, ConflictState, DefenderResultState, Dialog,
-    ExtractArchiveState, PaletteState, PropertiesState, SettingsSection, SmbLoginState,
+    BulkRenameState, CloseConfirmationState, ConflictState, CustomIntegrationDraft,
+    DefenderResultState, Dialog, ExtractArchiveState, PaletteState, PropertiesState,
+    SettingsSection, Sha256State, SmbLoginState,
 };
 use crate::ui::sidebar::{QuickLink, default_quick_links, favorites_from_config};
 use crate::ui::theme::{
@@ -133,7 +135,10 @@ pub struct YexApp {
     pub(crate) bulk_rename: Option<BulkRenameState>,
     pub(crate) extract_archive: Option<ExtractArchiveState>,
     pub(crate) palette: Option<PaletteState>,
-    pub(crate) recent_dirs: VecDeque<PathBuf>,
+    pub(crate) recent_history: RecentHistory,
+    pub(crate) custom_draft: CustomIntegrationDraft,
+    pub(crate) cached_wt_exe: Option<PathBuf>,
+    pub(crate) cached_gdrive_roots: Vec<PathBuf>,
     pub(crate) transfer_registry: Arc<Mutex<Vec<Arc<TransferTelemetry>>>>,
     pub(crate) taskbar_monitor_running: Arc<AtomicBool>,
     pub(crate) transfers_in_flight: Arc<AtomicUsize>,
@@ -282,7 +287,10 @@ impl YexApp {
             bulk_rename: None,
             extract_archive: None,
             palette: None,
-            recent_dirs: VecDeque::new(),
+            recent_history: RecentHistory::default(),
+            custom_draft: CustomIntegrationDraft::default(),
+            cached_wt_exe: None,
+            cached_gdrive_roots: Vec::new(),
             transfer_registry: Arc::new(Mutex::new(Vec::new())),
             taskbar_monitor_running: Arc::new(AtomicBool::new(false)),
             transfers_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -301,6 +309,13 @@ impl YexApp {
         if restore_session {
             fs_ops::spawn_filter_session_tabs(app.ctx.clone(), app.fs_tx.clone(), session_tabs);
         }
+        if app.config.persist_recent {
+            recent::spawn_load_recent(
+                app.ctx.clone(),
+                app.fs_tx.clone(),
+                app.config.recent_retention,
+            );
+        }
         app.request_drives();
         #[cfg(feature = "hidden-qa")]
         if let Some(config) = crate::hidden_qa::config_path() {
@@ -311,8 +326,14 @@ impl YexApp {
                 vlc: Some(missing.join("vlc.exe")),
                 vscode: Some(missing.join("Code.exe")),
                 notepad_plus_plus: Some(missing.join("notepad++.exe")),
+                notepad_fallback: None,
                 windows_defender: Some(missing.join("MpCmdRun.exe")),
                 terminal: true,
+                use_windows_terminal: false,
+                windows_terminal: None,
+                ai_tools: Vec::new(),
+                google_drive_roots: Vec::new(),
+                custom: Vec::new(),
             };
             return app;
         }
@@ -603,17 +624,18 @@ impl YexApp {
     }
 
     fn record_recent_dir(&mut self, path: &Path) {
-        if let Some(pos) = self
-            .recent_dirs
-            .iter()
-            .position(|existing| same_path(existing, path))
-        {
-            self.recent_dirs.remove(pos);
-        }
-        self.recent_dirs.push_front(path.to_path_buf());
-        while self.recent_dirs.len() > 20 {
-            self.recent_dirs.pop_back();
-        }
+        self.record_recent(path, true);
+    }
+
+    pub(crate) fn record_recent(&mut self, path: &Path, is_dir: bool) {
+        self.recent_history
+            .record(path.to_path_buf(), is_dir, recent::now_unix());
+    }
+
+    pub(crate) fn clear_recent_history(&mut self) {
+        self.recent_history.clear();
+        recent::save_recent_async(self.recent_history.clone(), self.config.recent_retention);
+        self.set_notice(self.lang.strings().notice_recent_cleared, false);
     }
 
     pub(crate) fn poll_archive_messages(&mut self) {
@@ -803,6 +825,9 @@ impl YexApp {
     }
 
     pub(crate) fn open_entry(&mut self, path: PathBuf, is_dir: bool) {
+        if !is_dir {
+            self.record_recent(&path, false);
+        }
         let index = self.active_tab;
         self.open_entry_in_tab(index, path, is_dir);
     }
@@ -890,6 +915,27 @@ impl YexApp {
                             properties.data = None;
                             properties.error = Some(error);
                         }
+                    }
+                }
+                FsMessage::PropertiesSha256 { request_id, result } => {
+                    let Some(properties) = &mut self.properties else {
+                        continue;
+                    };
+                    if properties.request_id != request_id {
+                        continue;
+                    }
+                    properties.sha256 = match result {
+                        Ok(hash) => Sha256State::Ready(hash),
+                        Err(err) => Sha256State::Error(err),
+                    };
+                }
+                FsMessage::RecentLoaded(loaded) => {
+                    if self.config.persist_recent {
+                        self.recent_history.merge_loaded(
+                            loaded,
+                            self.config.recent_retention,
+                            recent::now_unix(),
+                        );
                     }
                 }
                 FsMessage::MultiPropertiesUpdated { request_id, data } => {
@@ -1256,6 +1302,8 @@ impl YexApp {
             match message {
                 IntegrationMessage::Detected { detected } => {
                     self.detecting_integrations = false;
+                    self.cached_wt_exe = detected.windows_terminal.clone();
+                    self.cached_gdrive_roots = detected.google_drive_roots.clone();
                     let overwrite = self.detecting_integrations_manual;
                     if self.apply_detected_integrations(&detected, overwrite) {
                         self.config.save_async();
@@ -1264,6 +1312,46 @@ impl YexApp {
                 }
                 IntegrationMessage::Available { available } => {
                     self.available_integrations = available;
+                }
+                IntegrationMessage::FilePicked { target, path } => {
+                    use crate::integrations::FilePickerTarget;
+                    match target {
+                        FilePickerTarget::SevenZip => {
+                            self.config.integrations.seven_zip.path = path;
+                            self.config.integrations.seven_zip.enabled = true;
+                        }
+                        FilePickerTarget::NotepadPlusPlus => {
+                            self.config.integrations.notepad_plus_plus.path = path;
+                            self.config.integrations.notepad_plus_plus.enabled = true;
+                        }
+                        FilePickerTarget::Vlc => {
+                            self.config.integrations.vlc.path = path;
+                            self.config.integrations.vlc.enabled = true;
+                        }
+                        FilePickerTarget::WindowsDefender => {
+                            self.config.integrations.windows_defender.path = path;
+                            self.config.integrations.windows_defender.enabled = true;
+                        }
+                        FilePickerTarget::VsCode => {
+                            self.config.integrations.vscode.path = path;
+                            self.config.integrations.vscode.enabled = true;
+                        }
+                        FilePickerTarget::AiGui(kind) => {
+                            let cfg = self.config.integrations.ai_tools.get_mut(kind);
+                            cfg.gui_path = path;
+                            cfg.enabled = true;
+                        }
+                        FilePickerTarget::AiCli(kind) => {
+                            let cfg = self.config.integrations.ai_tools.get_mut(kind);
+                            cfg.cli_path = path;
+                            cfg.enabled = true;
+                        }
+                        FilePickerTarget::CustomNew | FilePickerTarget::CustomEdit(_) => {
+                            self.custom_draft.executable = path.display().to_string();
+                        }
+                    }
+                    self.config.save_async();
+                    self.refresh_available_integrations();
                 }
                 IntegrationMessage::Notice { text, is_error } => {
                     self.set_notice(text, is_error);
@@ -1317,6 +1405,35 @@ impl YexApp {
         );
         merge(&mut self.config.integrations.vscode, &detected.vscode);
 
+        for kind in crate::config::AiToolKind::ALL {
+            let found = detected.ai_tool(kind);
+            let cfg = self.config.integrations.ai_tools.get_mut(kind);
+            let mut found_any = false;
+            if let Some(gui) = &found.gui
+                && (overwrite || cfg.gui_path.as_os_str().is_empty())
+                && cfg.gui_path != *gui
+            {
+                cfg.gui_path = gui.clone();
+                changed = true;
+                found_any = true;
+            }
+            if let Some(cli) = &found.cli
+                && (overwrite || cfg.cli_path.as_os_str().is_empty())
+                && cfg.cli_path != *cli
+            {
+                cfg.cli_path = cli.clone();
+                changed = true;
+                found_any = true;
+            }
+            if found_any && !cfg.enabled {
+                cfg.enabled = true;
+                if found.gui.is_none() && found.cli.is_some() && kind.supports_cli() {
+                    cfg.mode = crate::config::AiLaunchMode::Cli;
+                }
+                changed = true;
+            }
+        }
+
         changed
     }
 
@@ -1325,10 +1442,23 @@ impl YexApp {
             self.ctx.clone(),
             self.integration_tx.clone(),
             self.config.integrations.clone(),
+            self.cached_wt_exe.clone(),
+            self.cached_gdrive_roots.clone(),
         );
     }
 
     pub(crate) fn run_integration_action(&mut self, action: IntegrationAction) {
+        match &action {
+            IntegrationAction::NotepadPlusPlus { file, .. } => self.record_recent(file, false),
+            IntegrationAction::SevenZipOpen { archive, .. } => self.record_recent(archive, false),
+            IntegrationAction::VlcPlay { target, .. }
+            | IntegrationAction::VlcEnqueue { target, .. }
+            | IntegrationAction::VsCode { target, .. } => {
+                self.record_recent(target, target.is_dir());
+            }
+            IntegrationAction::AiTool { dir, .. } => self.record_recent(dir, true),
+            _ => {}
+        }
         if matches!(action, IntegrationAction::DefenderScan { .. }) {
             if self.defender_scanning {
                 self.set_notice(self.lang.strings().defender_already_running, false);
@@ -2694,6 +2824,10 @@ impl YexApp {
             let index = self.active_tab;
             let active = !self.tabs[index].search.active;
             self.tabs[index].set_search_active(active);
+            if active {
+                self.tabs[index].filter_select_all = !self.tabs[index].filter.is_empty();
+                self.tabs[index].filter_focus_input = true;
+            }
             self.sync_search();
         }
 
@@ -2747,6 +2881,8 @@ impl YexApp {
             let first = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Home));
             let last = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::End));
             let select_all = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::A));
+            let clear_selection =
+                ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
             let properties = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::Enter));
             let open = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
 
@@ -2791,6 +2927,9 @@ impl YexApp {
             }
             if select_all {
                 self.tabs[active_tab].select_all_visible();
+            }
+            if clear_selection {
+                self.tabs[active_tab].clear_selection();
             }
             if in_recycle_bin {
                 if (permanent_delete || delete) && !self.trash_busy {
@@ -2867,7 +3006,7 @@ impl YexApp {
                             self.open_properties(vec![dir]);
                         }
                     } else {
-                        self.open_native_properties(selected);
+                        self.open_properties(selected);
                     }
                 }
 
@@ -3532,6 +3671,9 @@ impl YexApp {
         }
         if let Some(previous) = self.properties.take() {
             previous.cancel.store(true, AtomicOrdering::Relaxed);
+            if let Sha256State::Computing { cancel } = previous.sha256 {
+                cancel.store(true, AtomicOrdering::Relaxed);
+            }
         }
 
         let request_id = self.next_properties_request_id;
@@ -3547,6 +3689,7 @@ impl YexApp {
             multi: None,
             error: None,
             cancel: cancel.clone(),
+            sha256: Sha256State::Idle,
         });
         if is_multi {
             fs_ops::spawn_load_multi_properties(
@@ -3567,9 +3710,44 @@ impl YexApp {
         }
     }
 
+    pub(crate) fn start_properties_sha256(&mut self) {
+        let Some(properties) = &mut self.properties else {
+            return;
+        };
+        if properties.paths.len() != 1 {
+            return;
+        }
+        if let Sha256State::Computing { cancel } = &properties.sha256 {
+            cancel.store(true, AtomicOrdering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request_id = properties.request_id;
+        let path = properties.paths[0].clone();
+        properties.sha256 = Sha256State::Computing {
+            cancel: Arc::clone(&cancel),
+        };
+        fs_ops::spawn_compute_sha256(
+            self.ctx.clone(),
+            self.fs_tx.clone(),
+            request_id,
+            path,
+            cancel,
+        );
+    }
+
+    pub(crate) fn copy_text_with_notice(&mut self, text: &str, notice: &str) {
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_owned())) {
+            Ok(()) => self.set_notice(notice, false),
+            Err(err) => self.set_error(format!("No se pudo copiar al portapapeles: {err}")),
+        }
+    }
+
     pub(crate) fn close_properties(&mut self) {
         if let Some(properties) = self.properties.take() {
             properties.cancel.store(true, AtomicOrdering::Relaxed);
+            if let Sha256State::Computing { cancel } = properties.sha256 {
+                cancel.store(true, AtomicOrdering::Relaxed);
+            }
         }
     }
 
@@ -3695,20 +3873,378 @@ impl YexApp {
             PaletteAction::OpenRecycleBin,
         ));
 
-        // 4. Carpetas recientes (en memoria)
-        for recent in &self.recent_dirs {
+        // 4. Carpetas y archivos recientes (persistentes si está activado)
+        for recent in self.recent_history.entries() {
             let name = recent
+                .path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| recent.display().to_string());
+                .unwrap_or_else(|| recent.path.display().to_string());
+            let action = if recent.is_dir {
+                PaletteAction::Navigate(recent.path.clone())
+            } else {
+                PaletteAction::OpenFile(recent.path.clone())
+            };
             entries.push(PaletteEntry::new(
                 name,
-                recent.display().to_string(),
+                recent.path.display().to_string(),
                 "",
                 PaletteCategory::Recent,
-                PaletteAction::Navigate(recent.clone()),
+                action,
             ));
+        }
+
+        // 4b. Acciones contextuales e integraciones sobre la selección actual o carpeta actual
+        let active_dir = self.active().current_dir().map(Path::to_path_buf);
+        let selected_entries: Vec<(PathBuf, bool, bool)> = if !self.active().is_recycle_bin()
+            && !self.active().is_archive()
+        {
+            let mut items: Vec<(PathBuf, bool, bool)> = self
+                .active()
+                .selected
+                .iter()
+                .map(|path| {
+                    let entry = self
+                        .active()
+                        .entries
+                        .iter()
+                        .find(|e| same_path(&e.path, path));
+                    let is_dir = entry.map_or_else(|| path.is_dir(), |e| e.is_dir);
+                    let is_mpeg_ts = entry.is_some_and(|e| e.is_mpeg_ts);
+                    (path.clone(), is_dir, is_mpeg_ts)
+                })
+                .collect();
+            items.sort_by_key(|(p, _, _)| p.to_string_lossy().to_lowercase());
+            items
+        } else {
+            Vec::new()
+        };
+
+        let target_subtitle = match selected_entries.as_slice() {
+            [(path, _, _)] => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| path.display().to_string());
+                format!("{} {name}", s.palette_target_prefix)
+            }
+            many if many.len() >= 2 => format!(
+                "{} {}",
+                s.palette_target_prefix,
+                lang.count_elements(many.len())
+            ),
+            _ => format!(
+                "{} {}",
+                s.palette_target_prefix, s.palette_target_current_folder
+            ),
+        };
+
+        let target_paths: Vec<PathBuf> = if !selected_entries.is_empty() {
+            selected_entries.iter().map(|(p, _, _)| p.clone()).collect()
+        } else {
+            active_dir.iter().cloned().collect()
+        };
+
+        if !target_paths.is_empty() {
+            let single_item = (selected_entries.len() == 1).then(|| &selected_entries[0]);
+            let single_folder = single_item
+                .filter(|(_, is_dir, _)| *is_dir)
+                .map(|(p, _, _)| p.clone())
+                .or_else(|| (selected_entries.is_empty()).then(|| active_dir.clone()).flatten());
+
+            if let Some(folder) = &single_folder {
+                entries.push(PaletteEntry::with_keywords(
+                    s.open_new_tab,
+                    &target_subtitle,
+                    "abrir nueva pestana tab carpeta",
+                    "",
+                    PaletteCategory::Action,
+                    PaletteAction::OpenInNewTab(folder.clone()),
+                ));
+                entries.push(PaletteEntry::with_keywords(
+                    s.open_new_window,
+                    &target_subtitle,
+                    "abrir nueva ventana window carpeta",
+                    "",
+                    PaletteCategory::Action,
+                    PaletteAction::OpenInNewWindow(folder.clone()),
+                ));
+                let is_pinned = self
+                    .config
+                    .favorites
+                    .iter()
+                    .any(|fav| same_path(fav, folder));
+                entries.push(PaletteEntry::with_keywords(
+                    if is_pinned { s.ctx_unpin } else { s.ctx_pin },
+                    &target_subtitle,
+                    "fijar desfijar pin unpin favorito",
+                    "",
+                    PaletteCategory::Action,
+                    PaletteAction::TogglePin(folder.clone()),
+                ));
+            }
+
+            entries.push(PaletteEntry::with_keywords(
+                s.ctx_copy_path,
+                &target_subtitle,
+                "copiar ruta path portapapeles clipboard",
+                "Ctrl+Shift+C",
+                PaletteCategory::Action,
+                PaletteAction::CopyPath(target_paths.clone()),
+            ));
+            entries.push(PaletteEntry::with_keywords(
+                s.ctx_copy_name,
+                &target_subtitle,
+                "copiar nombre solo name filename",
+                "",
+                PaletteCategory::Action,
+                PaletteAction::CopyName(target_paths.clone()),
+            ));
+            entries.push(PaletteEntry::with_keywords(
+                s.ctx_copy_unix_path,
+                &target_subtitle,
+                "copiar ruta unix wsl linux slash",
+                "",
+                PaletteCategory::Action,
+                PaletteAction::CopyUnixPath(target_paths.clone()),
+            ));
+            entries.push(PaletteEntry::with_keywords(
+                s.properties,
+                &target_subtitle,
+                "propiedades properties info tamano atributos",
+                "Alt+Enter",
+                PaletteCategory::Action,
+                PaletteAction::OpenProperties(target_paths.clone()),
+            ));
+
+            if let Some((path, _, _)) = single_item {
+                entries.push(PaletteEntry::with_keywords(
+                    s.ctx_open_in_explorer,
+                    &target_subtitle,
+                    "explorador windows explorer revelar mostrar",
+                    "",
+                    PaletteCategory::Action,
+                    PaletteAction::OpenInExplorer {
+                        path: path.clone(),
+                        select: true,
+                    },
+                ));
+            } else if let Some(dir) = &active_dir {
+                entries.push(PaletteEntry::with_keywords(
+                    s.ctx_open_in_explorer,
+                    &target_subtitle,
+                    "explorador windows explorer revelar mostrar",
+                    "",
+                    PaletteCategory::Action,
+                    PaletteAction::OpenInExplorer {
+                        path: dir.clone(),
+                        select: false,
+                    },
+                ));
+            }
+
+            // Calcular SHA-256 solo para exactamente 1 archivo (nunca carpetas ni selección múltiple)
+            if let Some((file_path, false, _)) = single_item {
+                entries.push(PaletteEntry::with_keywords(
+                    s.props_sha256_compute,
+                    &target_subtitle,
+                    "sha256 sha hash checksum huella verificar",
+                    "",
+                    PaletteCategory::Action,
+                    PaletteAction::ComputeSha256(file_path.clone()),
+                ));
+            }
+
+            // Integraciones contextuales en Ctrl+K
+            let avail = &self.available_integrations;
+            let wt_exe = avail.effective_windows_terminal().map(Path::to_path_buf);
+
+            if let Some((path, is_dir, is_mpeg_ts)) = single_item {
+                if !*is_dir && !*is_mpeg_ts && integrations::notepad_editable(path)
+                    && let Some(exe) = avail.effective_notepad()
+                {
+                    let label = if avail.notepad_plus_plus.is_some() {
+                        s.ctx_edit_notepad
+                    } else {
+                        s.ctx_edit_notepad_win
+                    };
+                    entries.push(PaletteEntry::with_keywords(
+                        label,
+                        &target_subtitle,
+                        "notepad bloc notas editar texto",
+                        "",
+                        PaletteCategory::Action,
+                        PaletteAction::RunIntegration(IntegrationAction::NotepadPlusPlus {
+                            exe: exe.to_path_buf(),
+                            file: path.clone(),
+                        }),
+                    ));
+                }
+                if let Some(exe) = &avail.vscode
+                    && (*is_dir || (!*is_mpeg_ts && integrations::vscode_editable(path)))
+                {
+                    entries.push(PaletteEntry::with_keywords(
+                        s.ctx_open_with_vscode,
+                        &target_subtitle,
+                        "vscode visual studio code editar",
+                        "",
+                        PaletteCategory::Action,
+                        PaletteAction::RunIntegration(IntegrationAction::VsCode {
+                            exe: exe.clone(),
+                            target: path.clone(),
+                        }),
+                    ));
+                }
+                if !*is_dir && integrations::is_media(path, *is_mpeg_ts)
+                    && let Some(exe) = &avail.vlc
+                {
+                    entries.push(PaletteEntry::with_keywords(
+                        format!("VLC — {}", s.ctx_vlc_play),
+                        &target_subtitle,
+                        "vlc reproducir video audio media",
+                        "",
+                        PaletteCategory::Action,
+                        PaletteAction::RunIntegration(IntegrationAction::VlcPlay {
+                            exe: exe.clone(),
+                            target: path.clone(),
+                        }),
+                    ));
+                }
+                if !*is_dir && integrations::is_archive(path)
+                    && let Some(exe) = &avail.seven_zip_fm
+                {
+                    entries.push(PaletteEntry::with_keywords(
+                        format!("7-Zip — {}", s.ctx_7z_open),
+                        &target_subtitle,
+                        "7zip 7z archivo descomprimir comprimir",
+                        "",
+                        PaletteCategory::Action,
+                        PaletteAction::RunIntegration(IntegrationAction::SevenZipOpen {
+                            exe: exe.clone(),
+                            archive: path.clone(),
+                        }),
+                    ));
+                }
+            } else if let Some(dir) = &single_folder
+                && let Some(exe) = &avail.vscode
+            {
+                entries.push(PaletteEntry::with_keywords(
+                    s.ctx_open_with_vscode,
+                    &target_subtitle,
+                    "vscode visual studio code",
+                    "",
+                    PaletteCategory::Action,
+                    PaletteAction::RunIntegration(IntegrationAction::VsCode {
+                        exe: exe.clone(),
+                        target: dir.clone(),
+                    }),
+                ));
+            }
+
+            if let Some(exe) = &avail.windows_defender {
+                entries.push(PaletteEntry::with_keywords(
+                    s.ctx_defender_scan,
+                    &target_subtitle,
+                    "defender antivirus analizar escanear virus",
+                    "",
+                    PaletteCategory::Action,
+                    PaletteAction::RunIntegration(IntegrationAction::DefenderScan {
+                        exe: exe.clone(),
+                        paths: target_paths.clone(),
+                    }),
+                ));
+            }
+
+            if let Some(gdrive_target) = single_item
+                .map(|(p, _, _)| p)
+                .or(active_dir.as_ref())
+                && avail.is_in_google_drive(gdrive_target)
+            {
+                entries.push(PaletteEntry::with_keywords(
+                    s.ctx_gdrive_open,
+                    &target_subtitle,
+                    "google drive abrir nube",
+                    "",
+                    PaletteCategory::Action,
+                    PaletteAction::RunIntegration(IntegrationAction::GoogleDrive {
+                        path: gdrive_target.clone(),
+                        action: integrations::GoogleDriveAction::OpenInDrive,
+                    }),
+                ));
+                entries.push(PaletteEntry::with_keywords(
+                    s.ctx_gdrive_copy_link,
+                    &target_subtitle,
+                    "google drive copiar enlace link compartir",
+                    "",
+                    PaletteCategory::Action,
+                    PaletteAction::RunIntegration(IntegrationAction::GoogleDrive {
+                        path: gdrive_target.clone(),
+                        action: integrations::GoogleDriveAction::CopyLink,
+                    }),
+                ));
+            }
+
+            if let Some(folder) = &single_folder {
+                for tool in &avail.ai_tools {
+                    let name = tool.kind.display_name();
+                    entries.push(PaletteEntry::with_keywords(
+                        format!("{} — {name}", s.ctx_open_with_ai),
+                        &target_subtitle,
+                        &format!("ia ai {name} claude codex opencode antigravity"),
+                        "",
+                        PaletteCategory::Action,
+                        PaletteAction::RunIntegration(IntegrationAction::AiTool {
+                            kind: tool.kind,
+                            mode: tool.mode,
+                            exe: tool.exe.clone(),
+                            dir: folder.clone(),
+                            wt_exe: wt_exe.clone(),
+                        }),
+                    ));
+                }
+            }
+
+            if let Some((custom_path, custom_is_dir)) = single_item
+                .map(|(p, d, _)| (p, *d))
+                .or_else(|| active_dir.as_ref().map(|d| (d, true)))
+            {
+                for custom in &avail.custom {
+                    if custom.show_in_palette
+                        && integrations::custom_integration_matches(
+                            custom,
+                            custom_path,
+                            custom_is_dir,
+                        )
+                    {
+                        let work_dir = if custom_is_dir {
+                            custom_path.clone()
+                        } else {
+                            custom_path
+                                .parent()
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|| custom_path.clone())
+                        };
+                        entries.push(PaletteEntry::with_keywords(
+                            custom.name.clone(),
+                            &target_subtitle,
+                            &format!("custom personalizada {}", custom.name),
+                            "",
+                            PaletteCategory::Action,
+                            PaletteAction::RunIntegration(IntegrationAction::Custom {
+                                exe: custom.executable.clone(),
+                                args: integrations::expand_custom_args(
+                                    &custom.arguments,
+                                    custom_path,
+                                    custom_is_dir,
+                                ),
+                                dir: work_dir,
+                            }),
+                        ));
+                    }
+                }
+            }
         }
 
         // 5. Opciones y comandos de la aplicación (con palabras clave para búsqueda directa)
@@ -3779,14 +4315,39 @@ impl YexApp {
             PaletteCategory::Action,
             PaletteAction::NewWindow,
         ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_open_terminal,
-            "",
-            "terminal powershell cmd consola shell",
-            "",
-            PaletteCategory::Action,
-            PaletteAction::OpenTerminalHere,
-        ));
+        if self.available_integrations.terminal {
+            for (title, keywords, shell) in [
+                (
+                    s.cmd_open,
+                    "cmd cm command prompt consola terminal shell",
+                    integrations::TerminalShell::Cmd,
+                ),
+                (
+                    s.cmd_open_admin,
+                    "cmd cm admin administrador elevado uac consola terminal shell",
+                    integrations::TerminalShell::CmdAdmin,
+                ),
+                (
+                    s.ps_open,
+                    "powershell power powe ps terminal consola shell",
+                    integrations::TerminalShell::PowerShell,
+                ),
+                (
+                    s.ps_open_admin,
+                    "powershell power powe ps admin administrador elevado uac terminal consola shell",
+                    integrations::TerminalShell::PowerShellAdmin,
+                ),
+            ] {
+                entries.push(PaletteEntry::with_keywords(
+                    title,
+                    &target_subtitle,
+                    keywords,
+                    "",
+                    PaletteCategory::Action,
+                    PaletteAction::OpenTerminal(shell),
+                ));
+            }
+        }
         entries.push(PaletteEntry::with_keywords(
             s.palette_act_connect_network,
             "",
@@ -3911,6 +4472,7 @@ impl YexApp {
                 }
             }
             PaletteAction::Navigate(path) => self.navigate_active(path),
+            PaletteAction::OpenFile(path) => self.open_entry(path, false),
             PaletteAction::OpenRecycleBin => {
                 let index = self.active_tab;
                 self.load_tab_location(index, TabLocation::RecycleBin, true);
@@ -3953,7 +4515,7 @@ impl YexApp {
                     .unwrap_or_else(|| self.home_dir.clone());
                 fs_ops::spawn_new_window(self.ctx.clone(), self.fs_tx.clone(), path, None);
             }
-            PaletteAction::OpenTerminalHere => {
+            PaletteAction::OpenTerminal(shell) => {
                 let dir = self
                     .active()
                     .current_dir()
@@ -3964,11 +4526,62 @@ impl YexApp {
                             .and_then(|(arch, _)| arch.parent().map(Path::to_path_buf))
                     })
                     .unwrap_or_else(|| self.home_dir.clone());
-                self.run_integration_action(IntegrationAction::Terminal {
-                    dir,
-                    shell: integrations::TerminalShell::PowerShell,
-                });
+                let wt_exe = self
+                    .available_integrations
+                    .effective_windows_terminal()
+                    .map(Path::to_path_buf);
+                self.run_integration_action(IntegrationAction::Terminal { dir, shell, wt_exe });
             }
+            PaletteAction::OpenInNewTab(path) => self.open_new_tab(path),
+            PaletteAction::OpenInNewWindow(path) => {
+                fs_ops::spawn_new_window(self.ctx.clone(), self.fs_tx.clone(), path, None);
+            }
+            PaletteAction::TogglePin(path) => self.toggle_pin(path),
+            PaletteAction::CopyPath(paths) => self.copy_paths_text(paths),
+            PaletteAction::CopyName(paths) => {
+                let text = paths
+                    .iter()
+                    .map(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| p.display().to_string())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let notice = self.lang.strings().ctx_copy_name;
+                self.copy_text_with_notice(&text, notice);
+            }
+            PaletteAction::CopyUnixPath(paths) => {
+                let text = paths
+                    .iter()
+                    .map(|p| integrations::to_unix_wsl_path(p))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let notice = self.lang.strings().ctx_copy_unix_path;
+                self.copy_text_with_notice(&text, notice);
+            }
+            PaletteAction::OpenProperties(paths) => self.open_properties(paths),
+            PaletteAction::OpenInExplorer { path, select } => {
+                let ctx = self.ctx.clone();
+                let tx = self.fs_tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("yex-explorer".to_owned())
+                    .spawn(move || {
+                        if let Err(text) = shell::open_in_windows_explorer(&path, select) {
+                            let _ = tx.send(FsMessage::Notice {
+                                text,
+                                is_error: true,
+                            });
+                            ctx.request_repaint();
+                        }
+                    });
+            }
+            PaletteAction::ComputeSha256(path) => {
+                self.open_properties(vec![path]);
+                self.start_properties_sha256();
+            }
+            PaletteAction::RunIntegration(action) => self.run_integration_action(action),
             PaletteAction::ConnectNetwork => self.open_network_dialog(),
             PaletteAction::Reload => self.reload_active(),
             PaletteAction::NewTextFile => {
@@ -4116,6 +4729,9 @@ impl YexApp {
     }
 
     fn persist_session(&mut self) {
+        if self.config.persist_recent {
+            recent::save_recent_blocking(self.recent_history.clone(), self.config.recent_retention);
+        }
         // Si el filtrado de la sesión anterior aún no ha terminado, no la
         // sobrescribimos con la pestaña provisional de arranque.
         if self.restore_pending {
@@ -4682,5 +5298,29 @@ mod tests {
             Some(Path::new(r"C:\root\docs\nota.md"))
         );
         assert_eq!(tab.selected_paths().len(), 1);
+    }
+
+    #[test]
+    fn clear_selection_empties_selected_items_and_anchor() {
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        tab.entries = vec![EntryInfo {
+            name: "a.txt".to_owned(),
+            name_lower: "a.txt".to_owned(),
+            path: PathBuf::from(r"C:\root\a.txt"),
+            is_dir: false,
+            size: 10,
+            created: None,
+            modified: None,
+            is_mpeg_ts: false,
+            relative_location: None,
+        }];
+        tab.rebuild_order();
+        tab.rebuild_visible();
+        tab.select_row(0, Modifiers::NONE);
+        assert_eq!(tab.selected_paths().len(), 1);
+
+        tab.clear_selection();
+        assert!(tab.selected_paths().is_empty());
+        assert!(tab.anchor.is_none());
     }
 }

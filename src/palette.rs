@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use crate::config::ViewMode;
+use crate::integrations::{IntegrationAction, TerminalShell};
 use crate::state::tab::SortColumn;
 use crate::ui::modals::SettingsSection;
 
@@ -21,6 +22,7 @@ pub(crate) enum PaletteCategory {
 pub(crate) enum PaletteAction {
     SwitchTab(usize),
     Navigate(PathBuf),
+    OpenFile(PathBuf),
     OpenRecycleBin,
     SetThemeDark(bool),
     SetViewMode(ViewMode),
@@ -29,7 +31,7 @@ pub(crate) enum PaletteAction {
     TogglePreview,
     NewTab,
     NewWindow,
-    OpenTerminalHere,
+    OpenTerminal(TerminalShell),
     ConnectNetwork,
     Reload,
     NewTextFile,
@@ -38,6 +40,17 @@ pub(crate) enum PaletteAction {
     OpenSettings(Option<SettingsSection>),
     CheckUpdates,
     EmptyTrash,
+    // Acciones contextuales sobre selección o carpeta actual.
+    OpenInNewTab(PathBuf),
+    OpenInNewWindow(PathBuf),
+    TogglePin(PathBuf),
+    CopyPath(Vec<PathBuf>),
+    CopyName(Vec<PathBuf>),
+    CopyUnixPath(Vec<PathBuf>),
+    OpenProperties(Vec<PathBuf>),
+    OpenInExplorer { path: PathBuf, select: bool },
+    ComputeSha256(PathBuf),
+    RunIntegration(IntegrationAction),
 }
 
 #[derive(Clone, Debug)]
@@ -137,12 +150,51 @@ pub(crate) fn filter_and_rank(entries: &[PaletteEntry], query: &str) -> Vec<usiz
                 PaletteCategory::Drive => 6,
                 PaletteCategory::Recent => 4,
             };
-            scored.push((total_score + category_bonus, idx));
+            let terminal_bonus = terminal_query_bonus(&needle, &entry.action);
+            scored.push((total_score + category_bonus + terminal_bonus, idx));
         }
     }
 
     scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
     scored.into_iter().map(|(_, idx)| idx).collect()
+}
+
+/// Prioriza los 4 comandos de terminal según prefijos naturales (`cm`/`cmd`, `power`/`powe`/`ps`, `terminal`).
+fn terminal_query_bonus(needle: &str, action: &PaletteAction) -> i32 {
+    let PaletteAction::OpenTerminal(shell) = action else {
+        return 0;
+    };
+
+    if needle == "cm" || needle == "cmd" || needle.starts_with("cmd ") {
+        return match shell {
+            TerminalShell::Cmd => 260,
+            TerminalShell::CmdAdmin => 250,
+            TerminalShell::PowerShell | TerminalShell::PowerShellAdmin => -60,
+        };
+    }
+
+    if needle == "ps"
+        || needle == "powe"
+        || needle == "power"
+        || needle.starts_with("powershell")
+    {
+        return match shell {
+            TerminalShell::PowerShell => 260,
+            TerminalShell::PowerShellAdmin => 250,
+            TerminalShell::Cmd | TerminalShell::CmdAdmin => -60,
+        };
+    }
+
+    if needle == "terminal" || needle.starts_with("term") {
+        return match shell {
+            TerminalShell::PowerShell => 260,
+            TerminalShell::PowerShellAdmin => 250,
+            TerminalShell::Cmd => 180,
+            TerminalShell::CmdAdmin => 170,
+        };
+    }
+
+    0
 }
 
 fn match_token(haystack: &str, needle: &str) -> Option<i32> {
@@ -287,5 +339,56 @@ mod tests {
 
         let hits = filter_and_rank(&entries, "vista");
         assert_eq!(hits.first().copied(), Some(2));
+    }
+
+    #[test]
+    fn ranks_four_terminal_commands_for_cmd_power_and_terminal_queries() {
+        let entries = vec![
+            PaletteEntry::with_keywords(
+                "Abrir en CMD",
+                "Sobre: carpeta actual",
+                "cmd terminal consola shell prompt",
+                "",
+                PaletteCategory::Action,
+                PaletteAction::OpenTerminal(TerminalShell::Cmd),
+            ),
+            PaletteEntry::with_keywords(
+                "Abrir en CMD (Administrador)",
+                "Sobre: carpeta actual",
+                "cmd admin administrador terminal consola shell",
+                "",
+                PaletteCategory::Action,
+                PaletteAction::OpenTerminal(TerminalShell::CmdAdmin),
+            ),
+            PaletteEntry::with_keywords(
+                "Abrir en PowerShell",
+                "Sobre: carpeta actual",
+                "powershell ps terminal consola shell",
+                "",
+                PaletteCategory::Action,
+                PaletteAction::OpenTerminal(TerminalShell::PowerShell),
+            ),
+            PaletteEntry::with_keywords(
+                "Abrir en PowerShell (Administrador)",
+                "Sobre: carpeta actual",
+                "powershell ps admin administrador terminal consola shell",
+                "",
+                PaletteCategory::Action,
+                PaletteAction::OpenTerminal(TerminalShell::PowerShellAdmin),
+            ),
+        ];
+
+        for q in ["cm", "cmd"] {
+            let hits = filter_and_rank(&entries, q);
+            assert_eq!(&hits[..2], &[0, 1], "query {q:?} debe priorizar CMD");
+        }
+
+        for q in ["power", "powe", "ps"] {
+            let hits = filter_and_rank(&entries, q);
+            assert_eq!(&hits[..2], &[2, 3], "query {q:?} debe priorizar PowerShell");
+        }
+
+        let hits = filter_and_rank(&entries, "terminal");
+        assert_eq!(hits, vec![2, 3, 0, 1]);
     }
 }

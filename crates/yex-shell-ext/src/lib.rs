@@ -402,6 +402,7 @@ mod tests {
     fn alloc_co_task_mem_wide_roundtrip() {
         let expected = localized_title_for_lang_id(current_ui_lang_id());
         let pwstr = alloc_co_task_mem_wide(expected).expect("debe asignar cadena COM");
+        // SAFETY: `pwstr` fue devuelto por `alloc_co_task_mem_wide` con memoria COM válida terminada en nulo.
         unsafe {
             let text = pwstr.to_string().expect("UTF-16 válido");
             CoTaskMemFree(Some(pwstr.0.cast()));
@@ -413,6 +414,7 @@ mod tests {
     fn class_factory_creates_explorer_command_and_updates_unload_state() {
         let _guard = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut factory_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: Punteros válidos en pila que cumplen el contrato COM de `DllGetClassObject`.
         let hr = unsafe {
             DllGetClassObject(
                 &CLSID_OPEN_WITH_YEX,
@@ -424,7 +426,9 @@ mod tests {
         assert!(!factory_ptr.is_null());
         assert_eq!(DllCanUnloadNow(), S_FALSE);
 
+        // SAFETY: `factory_ptr` es un puntero `IClassFactory` válido devuelto por `DllGetClassObject`.
         let factory = unsafe { IClassFactory::from_raw(factory_ptr) };
+        // SAFETY: `factory` es un `IClassFactory` válido sin agregación (`None`).
         let command: IExplorerCommand = unsafe {
             factory
                 .CreateInstance(None)
@@ -432,6 +436,7 @@ mod tests {
         };
 
         let expected_title = localized_title_for_lang_id(current_ui_lang_id());
+        // SAFETY: `command` es una instancia COM válida de `IExplorerCommand` y `title` se libera con `CoTaskMemFree`.
         unsafe {
             let title = command.GetTitle(None).expect("GetTitle");
             let title_str = title.to_string().expect("UTF-16 válido");
@@ -453,6 +458,7 @@ mod tests {
     fn rejects_unknown_clsid() {
         let mut factory_ptr: *mut c_void = ptr::null_mut();
         let other = GUID::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        // SAFETY: Punteros válidos en pila que cumplen el contrato COM de `DllGetClassObject`.
         let hr = unsafe { DllGetClassObject(&other, &IClassFactory::IID, &mut factory_ptr) };
         assert_eq!(hr, CLASS_E_CLASSNOTAVAILABLE);
         assert!(factory_ptr.is_null());
@@ -462,6 +468,7 @@ mod tests {
     fn lock_server_underflow_does_not_prevent_unload() {
         let _guard = COM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut factory_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: Punteros válidos en pila que cumplen el contrato COM de `DllGetClassObject`.
         let hr = unsafe {
             DllGetClassObject(
                 &CLSID_OPEN_WITH_YEX,
@@ -470,8 +477,10 @@ mod tests {
             )
         };
         assert_eq!(hr, S_OK);
+        // SAFETY: `factory_ptr` es un `IClassFactory` válido devuelto por `DllGetClassObject`.
         let factory = unsafe { IClassFactory::from_raw(factory_ptr) };
 
+        // SAFETY: `factory` es una instancia COM válida de `IClassFactory`.
         unsafe {
             factory.LockServer(false).expect("unlock en cero no debe fallar");
             factory.LockServer(true).expect("lock");

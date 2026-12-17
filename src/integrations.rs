@@ -15,11 +15,47 @@ use std::os::windows::process::CommandExt;
 
 use eframe::egui;
 
-use crate::config::{IntegrationEntry, IntegrationsConfig};
-use crate::util::same_path;
+use crate::config::{
+    AiLaunchMode, AiToolConfig, AiToolKind, CustomIntegration, CustomTargetKind, IntegrationEntry,
+    IntegrationsConfig,
+};
+use crate::shell;
+use crate::util::{path_is_within, same_path};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilePickerTarget {
+    SevenZip,
+    NotepadPlusPlus,
+    Vlc,
+    WindowsDefender,
+    VsCode,
+    AiGui(AiToolKind),
+    AiCli(AiToolKind),
+    CustomNew,
+    CustomEdit(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoogleDriveAction {
+    OpenInDrive,
+    CopyLink,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AiToolAvailability {
+    pub gui: Option<PathBuf>,
+    pub cli: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvailableAiTool {
+    pub kind: AiToolKind,
+    pub mode: AiLaunchMode,
+    pub exe: PathBuf,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct DetectedIntegrations {
@@ -28,6 +64,23 @@ pub struct DetectedIntegrations {
     pub vlc: Option<PathBuf>,
     pub windows_defender: Option<PathBuf>,
     pub vscode: Option<PathBuf>,
+    pub windows_terminal: Option<PathBuf>,
+    pub ai_claude: AiToolAvailability,
+    pub ai_codex: AiToolAvailability,
+    pub ai_opencode: AiToolAvailability,
+    pub ai_antigravity: AiToolAvailability,
+    pub google_drive_roots: Vec<PathBuf>,
+}
+
+impl DetectedIntegrations {
+    pub fn ai_tool(&self, kind: AiToolKind) -> &AiToolAvailability {
+        match kind {
+            AiToolKind::Claude => &self.ai_claude,
+            AiToolKind::Codex => &self.ai_codex,
+            AiToolKind::OpenCode => &self.ai_opencode,
+            AiToolKind::Antigravity => &self.ai_antigravity,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -37,6 +90,10 @@ pub enum IntegrationMessage {
     },
     Available {
         available: AvailableIntegrations,
+    },
+    FilePicked {
+        target: FilePickerTarget,
+        path: PathBuf,
     },
     Notice {
         text: String,
@@ -55,29 +112,87 @@ pub struct AvailableIntegrations {
     pub seven_zip_fm: Option<PathBuf>,
     pub seven_zip_g: Option<PathBuf>,
     pub notepad_plus_plus: Option<PathBuf>,
+    pub notepad_fallback: Option<PathBuf>,
     pub vlc: Option<PathBuf>,
     pub windows_defender: Option<PathBuf>,
     pub vscode: Option<PathBuf>,
     pub terminal: bool,
+    pub use_windows_terminal: bool,
+    pub windows_terminal: Option<PathBuf>,
+    pub ai_tools: Vec<AvailableAiTool>,
+    pub google_drive_roots: Vec<PathBuf>,
+    pub custom: Vec<CustomIntegration>,
 }
 
 impl AvailableIntegrations {
+    #[cfg(test)]
     pub fn from_config(config: &IntegrationsConfig) -> Self {
+        Self::from_config_with_cached(config, None, Vec::new())
+    }
+
+    pub fn from_config_with_cached(
+        config: &IntegrationsConfig,
+        cached_wt: Option<PathBuf>,
+        cached_gdrive_roots: Vec<PathBuf>,
+    ) -> Self {
         let (seven_zip_fm, seven_zip_g) = seven_zip_pair(&config.seven_zip);
+        let notepad_plus_plus = active_path(&config.notepad_plus_plus);
+        let notepad_fallback = find_windows_notepad();
+
+        let mut ai_tools = Vec::new();
+        for kind in AiToolKind::ALL {
+            if let Some((mode, exe)) = resolve_ai_tool_launch(config.ai_tools.get(kind), kind) {
+                ai_tools.push(AvailableAiTool { kind, mode, exe });
+            }
+        }
+
+        let custom = config
+            .custom
+            .iter()
+            .filter(|entry| {
+                !entry.name.trim().is_empty() && !entry.executable.as_os_str().is_empty()
+            })
+            .cloned()
+            .collect();
 
         Self {
             seven_zip_fm,
             seven_zip_g,
-            notepad_plus_plus: active_path(&config.notepad_plus_plus),
+            notepad_plus_plus,
+            notepad_fallback,
             vlc: active_path(&config.vlc),
             windows_defender: active_path(&config.windows_defender),
             vscode: active_path(&config.vscode),
             terminal: config.terminal,
+            use_windows_terminal: config.use_windows_terminal,
+            windows_terminal: cached_wt,
+            ai_tools,
+            google_drive_roots: cached_gdrive_roots,
+            custom,
         }
     }
 
     pub fn seven_zip_available(&self) -> bool {
         self.seven_zip_fm.is_some() || self.seven_zip_g.is_some()
+    }
+
+    /// Devuelve Notepad++ si está disponible, o el Bloc de notas de Windows (`notepad.exe`) como respaldo.
+    pub fn effective_notepad(&self) -> Option<&Path> {
+        self.notepad_plus_plus
+            .as_deref()
+            .or(self.notepad_fallback.as_deref())
+    }
+
+    pub fn effective_windows_terminal(&self) -> Option<&Path> {
+        if self.use_windows_terminal {
+            self.windows_terminal.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn is_in_google_drive(&self, path: &Path) -> bool {
+        is_google_drive_path(path, &self.google_drive_roots)
     }
 }
 
@@ -89,7 +204,7 @@ pub enum TerminalShell {
     PowerShellAdmin,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IntegrationAction {
     SevenZipOpen {
         exe: PathBuf,
@@ -127,10 +242,27 @@ pub enum IntegrationAction {
     Terminal {
         shell: TerminalShell,
         dir: PathBuf,
+        wt_exe: Option<PathBuf>,
     },
     DefenderScan {
         exe: PathBuf,
         paths: Vec<PathBuf>,
+    },
+    GoogleDrive {
+        path: PathBuf,
+        action: GoogleDriveAction,
+    },
+    AiTool {
+        kind: AiToolKind,
+        mode: AiLaunchMode,
+        exe: PathBuf,
+        dir: PathBuf,
+        wt_exe: Option<PathBuf>,
+    },
+    Custom {
+        exe: PathBuf,
+        args: Vec<String>,
+        dir: PathBuf,
     },
 }
 
@@ -226,17 +358,41 @@ pub fn spawn_detect_integrations(ctx: egui::Context, tx: Sender<IntegrationMessa
     });
 }
 
-/// Resuelve en segundo plano qué integraciones configuradas existen realmente.
+/// Resuelve en segundo plano qué integraciones configuradas existen realmente,
+/// preservando las rutas ya detectadas de `wt.exe` y Google Drive sin reescanear.
 pub fn spawn_refresh_available(
     ctx: egui::Context,
     tx: Sender<IntegrationMessage>,
     config: IntegrationsConfig,
+    cached_wt: Option<PathBuf>,
+    cached_gdrive_roots: Vec<PathBuf>,
 ) {
     thread::spawn(move || {
-        let available = AvailableIntegrations::from_config(&config);
+        let available = AvailableIntegrations::from_config_with_cached(
+            &config,
+            cached_wt,
+            cached_gdrive_roots,
+        );
         let _ = tx.send(IntegrationMessage::Available { available });
         ctx.request_repaint();
     });
+}
+
+/// Abre el selector nativo de archivos de Windows en un hilo worker sin bloquear la UI.
+pub fn spawn_pick_executable(
+    ctx: egui::Context,
+    tx: Sender<IntegrationMessage>,
+    target: FilePickerTarget,
+    title: String,
+) {
+    let _ = thread::Builder::new()
+        .name("yex-file-picker".to_owned())
+        .spawn(move || {
+            if let Some(path) = shell::pick_executable_file(&title) {
+                let _ = tx.send(IntegrationMessage::FilePicked { target, path });
+                ctx.request_repaint();
+            }
+        });
 }
 
 fn detect_integrations() -> DetectedIntegrations {
@@ -260,7 +416,239 @@ fn detect_integrations() -> DetectedIntegrations {
             ],
         )
         .or_else(|| find_in_path(&["Code.exe", "code.cmd"])),
+        windows_terminal: find_standard(
+            &roots,
+            &[r"Microsoft\WindowsApps\wt.exe"],
+        )
+        .or_else(|| find_in_path(&["wt.exe"])),
+        ai_claude: AiToolAvailability {
+            gui: find_standard(
+                &roots,
+                &[
+                    r"AnthropicClaude\claude.exe",
+                    r"Programs\Claude\Claude.exe",
+                    r"Claude\Claude.exe",
+                ],
+            ),
+            cli: find_in_path(&["claude.exe", "claude.cmd", "claude.bat"]),
+        },
+        ai_codex: AiToolAvailability {
+            gui: find_standard(
+                &roots,
+                &[
+                    r"Programs\Codex\Codex.exe",
+                    r"Codex\Codex.exe",
+                    r"Programs\ChatGPT\ChatGPT.exe",
+                ],
+            ),
+            cli: find_in_path(&["codex.exe", "codex.cmd", "codex.bat"]),
+        },
+        ai_opencode: AiToolAvailability {
+            gui: find_standard(
+                &roots,
+                &[
+                    r"Programs\OpenCode\OpenCode.exe",
+                    r"OpenCode\OpenCode.exe",
+                ],
+            ),
+            cli: find_in_path(&["opencode.exe", "opencode.cmd", "opencode.bat"]),
+        },
+        ai_antigravity: AiToolAvailability {
+            gui: find_standard(
+                &roots,
+                &[
+                    r"Programs\Antigravity\Antigravity.exe",
+                    r"Antigravity\Antigravity.exe",
+                ],
+            )
+            .or_else(|| find_in_path(&["antigravity.exe", "antigravity.cmd"])),
+            cli: None,
+        },
+        google_drive_roots: detect_google_drive_roots(),
     }
+}
+
+fn find_windows_notepad() -> Option<PathBuf> {
+    if let Some(windir) = env::var_os("SystemRoot").or_else(|| env::var_os("WINDIR")) {
+        let candidate = PathBuf::from(windir).join("System32").join("notepad.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    find_in_path(&["notepad.exe"])
+}
+
+fn detect_google_drive_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+
+        for letter in b'C'..=b'Z' {
+            let root = PathBuf::from(format!("{}:\\", letter as char));
+            let wide: Vec<u16> = root
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: `wide` es UTF-16 terminado en nulo válido durante `GetDriveTypeW`.
+            let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            if drive_type <= 1 {
+                continue;
+            }
+            let mut label = [0u16; 261];
+            // SAFETY: `wide` es UTF-16 terminado en nulo y `label` tiene capacidad `label.len()`.
+            let ok = unsafe {
+                GetVolumeInformationW(
+                    wide.as_ptr(),
+                    label.as_mut_ptr(),
+                    u32::try_from(label.len()).unwrap_or(261),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if ok != 0 {
+                let end = label.iter().position(|&c| c == 0).unwrap_or(label.len());
+                let name = String::from_utf16_lossy(&label[..end]);
+                if name.to_ascii_lowercase().contains("google drive") {
+                    roots.push(root);
+                }
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let mirror = home.join("Google Drive");
+        if mirror.is_dir() && !roots.iter().any(|existing| same_path(existing, &mirror)) {
+            roots.push(mirror);
+        }
+    }
+    roots
+}
+
+pub fn is_google_drive_path(path: &Path, roots: &[PathBuf]) -> bool {
+    let clean = clean_vscode_target_path(path);
+    roots.iter().any(|root| path_is_within(&clean, root))
+}
+
+pub fn resolve_ai_tool_launch(
+    cfg: &AiToolConfig,
+    kind: AiToolKind,
+) -> Option<(AiLaunchMode, PathBuf)> {
+    if !cfg.enabled {
+        return None;
+    }
+    let gui = (!cfg.gui_path.as_os_str().is_empty() && cfg.gui_path.is_file())
+        .then(|| cfg.gui_path.clone());
+    let cli = (kind.supports_cli()
+        && !cfg.cli_path.as_os_str().is_empty()
+        && cfg.cli_path.is_file())
+    .then(|| cfg.cli_path.clone());
+
+    match cfg.mode {
+        AiLaunchMode::Gui => gui
+            .map(|p| (AiLaunchMode::Gui, p))
+            .or_else(|| cli.map(|p| (AiLaunchMode::Cli, p))),
+        AiLaunchMode::Cli => cli
+            .map(|p| (AiLaunchMode::Cli, p))
+            .or_else(|| gui.map(|p| (AiLaunchMode::Gui, p))),
+    }
+}
+
+/// Comprueba si una integración personalizada aplica a `path` según tipo y extensiones.
+pub fn custom_integration_matches(
+    custom: &CustomIntegration,
+    path: &Path,
+    is_dir: bool,
+) -> bool {
+    if custom.name.trim().is_empty() || custom.executable.as_os_str().is_empty() {
+        return false;
+    }
+    match custom.target_kind {
+        CustomTargetKind::FilesOnly if is_dir => return false,
+        CustomTargetKind::FoldersOnly if !is_dir => return false,
+        _ => {}
+    }
+
+    if is_dir || custom.extensions.trim().is_empty() {
+        return true;
+    }
+
+    let Some(ext) = path.extension().map(|e| e.to_string_lossy().to_lowercase()) else {
+        return false;
+    };
+    custom.extensions.split([',', ';', ' ']).any(|raw| {
+        let token = raw.trim().trim_start_matches('.');
+        !token.is_empty() && token.eq_ignore_ascii_case(&ext)
+    })
+}
+
+/// Expande `{path}`, `{dir}` y `{name}` de forma segura en argumentos separados (sin inyección de shell).
+pub fn expand_custom_args(template: &str, path: &Path, is_dir: bool) -> Vec<String> {
+    let clean = clean_vscode_target_path(path);
+    let path_str = clean.to_string_lossy().into_owned();
+    let dir_str = if is_dir {
+        path_str.clone()
+    } else {
+        clean
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path_str.clone())
+    };
+    let name_str = clean
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path_str.clone());
+
+    split_quoted_args(template)
+        .into_iter()
+        .map(|token| {
+            token
+                .replace("{path}", &path_str)
+                .replace("{dir}", &dir_str)
+                .replace("{name}", &name_str)
+        })
+        .collect()
+}
+
+fn split_quoted_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+
+    for ch in input.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    args.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        args.push(current);
+    }
+    args
+}
+
+/// Convierte una ruta de Windows a estilo Unix/WSL (`/`), eliminando el prefijo `\\?\`.
+pub fn to_unix_wsl_path(path: &Path) -> String {
+    clean_vscode_target_path(path)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 fn standard_roots() -> Vec<PathBuf> {
@@ -441,7 +829,32 @@ fn run_action(action: &IntegrationAction) -> Result<(), String> {
             command.arg("--playlist-enqueue").arg(target);
         }),
         IntegrationAction::VsCode { exe, target } => spawn_vscode(exe, target),
-        IntegrationAction::Terminal { shell, dir } => spawn_terminal(*shell, dir),
+        IntegrationAction::Terminal { shell, dir, wt_exe } => {
+            spawn_terminal(*shell, dir, wt_exe.as_deref())
+        }
+        IntegrationAction::GoogleDrive { path, action } => {
+            shell::invoke_google_drive_context_action(
+                path,
+                matches!(action, GoogleDriveAction::CopyLink),
+            )
+        }
+        IntegrationAction::AiTool {
+            mode,
+            exe,
+            dir,
+            wt_exe,
+            ..
+        } => spawn_ai_tool(*mode, exe, dir, wt_exe.as_deref()),
+        IntegrationAction::Custom { exe, args, dir } => {
+            let clean_dir = clean_vscode_target_path(dir);
+            spawn_command(exe, |command| {
+                command.args(args).current_dir(&clean_dir);
+                #[cfg(windows)]
+                if is_script_executable(exe) {
+                    command.creation_flags(CREATE_NO_WINDOW);
+                }
+            })
+        }
         IntegrationAction::DefenderScan { .. } => unreachable!("Defender se ejecuta aparte"),
     }
 }
@@ -536,71 +949,144 @@ fn spawn_vscode(exe: &Path, target: &Path) -> Result<(), String> {
     })
 }
 
-fn spawn_terminal(shell: TerminalShell, dir: &Path) -> Result<(), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TerminalLaunchSpec {
+    program: PathBuf,
+    args: Vec<String>,
+    elevated: bool,
+}
+
+fn build_terminal_spec(
+    shell: TerminalShell,
+    dir: &Path,
+    wt_exe: Option<&Path>,
+) -> TerminalLaunchSpec {
+    let clean_dir = clean_vscode_target_path(dir);
+    let dir_str = clean_dir.to_string_lossy().into_owned();
+
+    if let Some(wt) = wt_exe {
+        let profile_exe = match shell {
+            TerminalShell::Cmd | TerminalShell::CmdAdmin => "cmd.exe",
+            TerminalShell::PowerShell | TerminalShell::PowerShellAdmin => "powershell.exe",
+        };
+        let elevated = matches!(
+            shell,
+            TerminalShell::CmdAdmin | TerminalShell::PowerShellAdmin
+        );
+        return TerminalLaunchSpec {
+            program: wt.to_path_buf(),
+            args: vec!["-d".to_owned(), dir_str, profile_exe.to_owned()],
+            elevated,
+        };
+    }
+
     match shell {
-        TerminalShell::Cmd => {
-            let mut command = Command::new("cmd.exe");
-            command.arg("/K").current_dir(dir);
-            #[cfg(windows)]
-            command.creation_flags(CREATE_NEW_CONSOLE);
-            command
-                .spawn()
-                .map(|_| ())
-                .map_err(|err| format!("No se pudo abrir CMD: {err}"))
-        }
-        TerminalShell::PowerShell => {
-            let script = format!(
-                "Set-Location -LiteralPath {}",
-                ps_quote(&dir.to_string_lossy())
-            );
-            let mut command = Command::new("powershell.exe");
-            command.args(["-NoExit", "-Command", &script]);
-            #[cfg(windows)]
-            command.creation_flags(CREATE_NEW_CONSOLE);
-            command
-                .spawn()
-                .map(|_| ())
-                .map_err(|err| format!("No se pudo abrir PowerShell: {err}"))
-        }
-        TerminalShell::CmdAdmin => {
-            let arguments = format!("/K cd /d \"{}\"", dir.display());
-            let script = format!(
-                "Start-Process -FilePath 'cmd.exe' -ArgumentList {} -Verb RunAs",
-                ps_quote(&arguments)
-            );
-            run_elevated(&script)
-        }
-        TerminalShell::PowerShellAdmin => {
-            let directory = ps_quote(&dir.to_string_lossy());
-            let arguments = format!("-NoExit -Command \"Set-Location -LiteralPath {directory}\"");
-            let script = format!(
-                "Start-Process -FilePath 'powershell.exe' -ArgumentList {} -Verb RunAs",
-                ps_quote(&arguments)
-            );
-            run_elevated(&script)
-        }
+        TerminalShell::Cmd => TerminalLaunchSpec {
+            program: PathBuf::from("cmd.exe"),
+            args: vec!["/K".to_owned()],
+            elevated: false,
+        },
+        TerminalShell::PowerShell => TerminalLaunchSpec {
+            program: PathBuf::from("powershell.exe"),
+            args: vec![
+                "-NoExit".to_owned(),
+                "-Command".to_owned(),
+                format!("Set-Location -LiteralPath {}", ps_quote(&dir_str)),
+            ],
+            elevated: false,
+        },
+        TerminalShell::CmdAdmin => TerminalLaunchSpec {
+            program: PathBuf::from("cmd.exe"),
+            args: vec!["/K".to_owned(), format!("cd /d \"{dir_str}\"")],
+            elevated: true,
+        },
+        TerminalShell::PowerShellAdmin => TerminalLaunchSpec {
+            program: PathBuf::from("powershell.exe"),
+            args: vec![
+                "-NoExit".to_owned(),
+                "-Command".to_owned(),
+                format!("Set-Location -LiteralPath {}", ps_quote(&dir_str)),
+            ],
+            elevated: true,
+        },
     }
 }
 
-fn run_elevated(script: &str) -> Result<(), String> {
-    let mut command = Command::new("powershell.exe");
-    command.args(["-NoProfile", "-Command", script]);
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
+fn format_windows_parameters(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.contains(' ') && !(arg.starts_with('"') && arg.ends_with('"')) {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
-    let output = command
-        .output()
-        .map_err(|err| format!("No se pudo solicitar elevación: {err}"))?;
-    if output.status.success() {
-        return Ok(());
+fn spawn_terminal(
+    shell: TerminalShell,
+    dir: &Path,
+    wt_exe: Option<&Path>,
+) -> Result<(), String> {
+    let clean_dir = clean_vscode_target_path(dir);
+    let spec = build_terminal_spec(shell, &clean_dir, wt_exe);
+    if spec.elevated {
+        let params = format_windows_parameters(&spec.args);
+        return shell::launch_elevated(&spec.program, &params, &clean_dir);
     }
 
-    let detail = output_text(&output.stderr);
-    Err(if detail.is_empty() {
-        "La elevación se canceló o no se pudo completar.".to_owned()
-    } else {
-        format!("La elevación no se pudo completar: {detail}")
-    })
+    let mut command = Command::new(&spec.program);
+    command.args(&spec.args).current_dir(&clean_dir);
+    #[cfg(windows)]
+    if wt_exe.is_none() {
+        command.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("No se pudo abrir «{}»: {err}", spec.program.display()))
+}
+
+fn spawn_ai_tool(
+    mode: AiLaunchMode,
+    exe: &Path,
+    dir: &Path,
+    wt_exe: Option<&Path>,
+) -> Result<(), String> {
+    let clean_dir = clean_vscode_target_path(dir);
+    match mode {
+        AiLaunchMode::Gui => spawn_command(exe, |command| {
+            command.arg(&clean_dir);
+            #[cfg(windows)]
+            if is_script_executable(exe) {
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+        }),
+        AiLaunchMode::Cli => {
+            if let Some(wt) = wt_exe {
+                spawn_command(wt, |command| {
+                    command
+                        .arg("-d")
+                        .arg(&clean_dir)
+                        .arg(exe);
+                })
+            } else {
+                let mut command = Command::new("cmd.exe");
+                command
+                    .arg("/K")
+                    .arg(exe)
+                    .current_dir(&clean_dir);
+                #[cfg(windows)]
+                command.creation_flags(CREATE_NEW_CONSOLE);
+                command
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|err| format!("No se pudo abrir «{}»: {err}", exe.display()))
+            }
+        }
+    }
 }
 
 fn ps_quote(value: &str) -> String {
@@ -854,5 +1340,149 @@ mod tests {
         assert!(!available.seven_zip_available());
 
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn terminal_spec_uses_windows_terminal_when_available_and_falls_back_cleanly() {
+        let dir = Path::new(r"\\?\E:\DevelopProjects\yex\");
+        let wt = Path::new(r"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\wt.exe");
+
+        let wt_cmd = build_terminal_spec(TerminalShell::Cmd, dir, Some(wt));
+        assert_eq!(wt_cmd.program, wt);
+        assert_eq!(wt_cmd.args, vec!["-d", r"E:\DevelopProjects\yex", "cmd.exe"]);
+        assert!(!wt_cmd.elevated);
+
+        let wt_ps_admin = build_terminal_spec(TerminalShell::PowerShellAdmin, dir, Some(wt));
+        assert_eq!(wt_ps_admin.program, wt);
+        assert_eq!(
+            wt_ps_admin.args,
+            vec!["-d", r"E:\DevelopProjects\yex", "powershell.exe"]
+        );
+        assert!(wt_ps_admin.elevated);
+
+        let classic_cmd = build_terminal_spec(TerminalShell::Cmd, dir, None);
+        assert_eq!(classic_cmd.program, Path::new("cmd.exe"));
+        assert!(!classic_cmd.elevated);
+
+        let classic_ps_admin = build_terminal_spec(TerminalShell::PowerShellAdmin, dir, None);
+        assert_eq!(classic_ps_admin.program, Path::new("powershell.exe"));
+        assert!(classic_ps_admin.elevated);
+    }
+
+    #[test]
+    fn ai_tool_launch_respects_gui_vs_cli_mode_and_fallback() {
+        let root = temp_dir("ai_mode");
+        let gui = root.join("Claude.exe");
+        let cli = root.join("claude.cmd");
+        fs::write(&gui, b"x").expect("gui");
+        fs::write(&cli, b"x").expect("cli");
+
+        let mut cfg = AiToolConfig {
+            enabled: true,
+            mode: AiLaunchMode::Cli,
+            gui_path: gui.clone(),
+            cli_path: cli.clone(),
+        };
+        assert_eq!(
+            resolve_ai_tool_launch(&cfg, AiToolKind::Claude),
+            Some((AiLaunchMode::Cli, cli.clone()))
+        );
+
+        cfg.mode = AiLaunchMode::Gui;
+        assert_eq!(
+            resolve_ai_tool_launch(&cfg, AiToolKind::Claude),
+            Some((AiLaunchMode::Gui, gui.clone()))
+        );
+
+        // Antigravity es solo GUI incluso si el modo fuera Cli.
+        cfg.mode = AiLaunchMode::Cli;
+        assert_eq!(
+            resolve_ai_tool_launch(&cfg, AiToolKind::Antigravity),
+            Some((AiLaunchMode::Gui, gui))
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn notepad_falls_back_to_windows_notepad_when_notepad_plus_plus_missing() {
+        let cfg = IntegrationsConfig::default();
+        let available = AvailableIntegrations::from_config(&cfg);
+        assert!(available.notepad_plus_plus.is_none());
+        #[cfg(windows)]
+        assert!(
+            available
+                .effective_notepad()
+                .is_some_and(|p| p.to_string_lossy().to_lowercase().ends_with("notepad.exe"))
+        );
+    }
+
+    #[test]
+    fn custom_integrations_match_targets_extensions_and_expand_placeholders_safely() {
+        let custom = CustomIntegration {
+            id: "1".to_owned(),
+            name: "Lint Rust".to_owned(),
+            executable: PathBuf::from(r"C:\Tools\tool.exe"),
+            arguments: r#"--dir "{dir}" --name {name} --path {path}"#.to_owned(),
+            target_kind: CustomTargetKind::FilesOnly,
+            extensions: ".rs, toml".to_owned(),
+            show_in_context_menu: true,
+            show_in_palette: true,
+        };
+
+        assert!(custom_integration_matches(
+            &custom,
+            Path::new(r"E:\repo\main.rs"),
+            false
+        ));
+        assert!(custom_integration_matches(
+            &custom,
+            Path::new(r"E:\repo\Cargo.TOML"),
+            false
+        ));
+        assert!(!custom_integration_matches(
+            &custom,
+            Path::new(r"E:\repo\notes.txt"),
+            false
+        ));
+        assert!(!custom_integration_matches(
+            &custom,
+            Path::new(r"E:\repo\src"),
+            true
+        ));
+
+        let expanded = expand_custom_args(
+            &custom.arguments,
+            Path::new(r"\\?\E:\Mi Proyecto\main.rs"),
+            false,
+        );
+        assert_eq!(
+            expanded,
+            vec![
+                "--dir",
+                r"E:\Mi Proyecto",
+                "--name",
+                "main.rs",
+                "--path",
+                r"E:\Mi Proyecto\main.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn google_drive_and_unix_wsl_path_helpers_work() {
+        let roots = vec![PathBuf::from(r"G:\")];
+        assert!(is_google_drive_path(
+            Path::new(r"G:\Mi unidad\proyecto\doc.pdf"),
+            &roots
+        ));
+        assert!(!is_google_drive_path(
+            Path::new(r"E:\DevelopProjects\yex"),
+            &roots
+        ));
+        assert_eq!(
+            to_unix_wsl_path(Path::new(r"\\?\E:\DevelopProjects\yex\src\main.rs")),
+            "E:/DevelopProjects/yex/src/main.rs"
+        );
     }
 }
