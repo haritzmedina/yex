@@ -194,9 +194,18 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         if flock.as_bool() {
             LOCK_COUNT.fetch_add(1, Ordering::AcqRel);
         } else {
-            let _ = LOCK_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                Some(count.saturating_sub(1))
-            });
+            let mut current = LOCK_COUNT.load(Ordering::Acquire);
+            while current > 0 {
+                match LOCK_COUNT.compare_exchange_weak(
+                    current,
+                    current - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(next) => current = next,
+                }
+            }
         }
         Ok(())
     }
