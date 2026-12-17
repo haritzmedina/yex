@@ -706,6 +706,21 @@ mod tests {
         );
     }
 
+    fn wait_for_non_empty_file(path: &Path, timeout: std::time::Duration) -> String {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Ok(content) = fs::read_to_string(path)
+                && !content.trim().is_empty()
+            {
+                return content;
+            }
+            if std::time::Instant::now() >= deadline {
+                return fs::read_to_string(path).unwrap_or_default();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+
     #[test]
     fn launches_cmd_wrappers_for_vscode() {
         let root = temp_dir("vscode-script");
@@ -714,12 +729,7 @@ mod tests {
         fs::write(&script, format!("@echo %~1>\"{}\"\r\n", output.display())).expect("script");
 
         spawn_vscode(&script, &root).expect("lanzar script");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !output.is_file() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-        }
-
-        let written = fs::read_to_string(&output).unwrap_or_default();
+        let written = wait_for_non_empty_file(&output, std::time::Duration::from_secs(5));
         assert!(
             written.trim().eq_ignore_ascii_case(&root.to_string_lossy()),
             "argumento inesperado: {written:?}"
@@ -788,12 +798,7 @@ mod tests {
         let extended = PathBuf::from(format!(r"\\?\{}\", folder.display()));
 
         spawn_vscode(&script, &extended).expect("lanzar script");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !output.is_file() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-        }
-
-        let written = fs::read_to_string(&output).unwrap_or_default();
+        let written = wait_for_non_empty_file(&output, std::time::Duration::from_secs(5));
         assert_eq!(written.trim(), folder.to_string_lossy());
         fs::remove_dir_all(root).ok();
     }
