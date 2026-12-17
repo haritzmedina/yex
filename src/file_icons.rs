@@ -464,7 +464,7 @@ unsafe fn icon_to_rgba(
         return None;
     }
 
-    let all_alpha_zero = pixels.chunks_exact(4).all(|pixel| pixel[3] == 0);
+    let all_alpha_zero = pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0);
     if all_alpha_zero {
         let mask_stride = (width as usize).div_ceil(32) * 4;
         let mut mask_info = BitmapInfo1Bpp {
@@ -501,13 +501,13 @@ unsafe fn icon_to_rgba(
                 }
             }
         } else {
-            for pixel in pixels.chunks_exact_mut(4) {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
         }
     }
 
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
 
@@ -572,7 +572,7 @@ mod tests {
             icon.rgba.len(),
             icon.width as usize * icon.height as usize * 4
         );
-        assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        assert!(icon.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
     }
 
     #[test]
