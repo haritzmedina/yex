@@ -60,33 +60,6 @@ pub(crate) struct PropertiesState {
     pub(crate) sha256: Sha256State,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct CustomIntegrationDraft {
-    pub(crate) editing_id: Option<String>,
-    pub(crate) name: String,
-    pub(crate) executable: String,
-    pub(crate) arguments: String,
-    pub(crate) target_kind: crate::config::CustomTargetKind,
-    pub(crate) extensions: String,
-    pub(crate) show_in_context_menu: bool,
-    pub(crate) show_in_palette: bool,
-}
-
-impl Default for CustomIntegrationDraft {
-    fn default() -> Self {
-        Self {
-            editing_id: None,
-            name: String::new(),
-            executable: String::new(),
-            arguments: "{path}".to_owned(),
-            target_kind: crate::config::CustomTargetKind::Both,
-            extensions: String::new(),
-            show_in_context_menu: true,
-            show_in_palette: true,
-        }
-    }
-}
-
 pub(crate) struct DefenderResultState {
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) result: Result<String, String>,
@@ -759,15 +732,9 @@ impl YexApp {
         let mut vlc_path = integrations.vlc.path.display().to_string();
         let mut defender_path = integrations.windows_defender.path.display().to_string();
         let mut vscode_path = integrations.vscode.path.display().to_string();
-        let mut ai_cli_paths: [String; 4] = std::array::from_fn(|idx| {
-            integrations
-                .ai_tools
-                .get(crate::config::AiToolKind::ALL[idx])
-                .cli_path
-                .display()
-                .to_string()
-        });
-        let mut custom_draft = self.custom_draft.clone();
+        let mut custom_integrations = self.config.custom_integrations.clone();
+        let mut open_config_toml = false;
+        let mut reload_config = false;
         let mut browse_request: Option<(crate::integrations::FilePickerTarget, String)> = None;
         let mut detect_integrations = false;
         let mut import_pins = false;
@@ -1352,394 +1319,124 @@ impl YexApp {
                                                 );
                                             });
 
-                                            ui.add_space(10.0);
-                                            ui.label(
-                                                RichText::new(s.settings_ai_tools)
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .weak(),
-                                            );
-                                            ui.add_space(4.0);
-                                            card_frame(dark_mode).show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                for (idx, kind) in
-                                                    crate::config::AiToolKind::ALL.iter().enumerate()
-                                                {
-                                                    let tool_cfg =
-                                                        integrations.ai_tools.get_mut(*kind);
-                                                    let gui_detected = available.ai_gui_protocols[idx];
-                                                    let cli_detected =
-                                                        !tool_cfg.cli_path.as_os_str().is_empty()
-                                                            && tool_cfg.cli_path.is_file();
-                                                    let any_detected = gui_detected || cli_detected;
-                                                    let status_text = if any_detected {
-                                                        let mut parts = Vec::new();
-                                                        if gui_detected
-                                                            && let Some(proto) =
-                                                                crate::integrations::ai_gui_protocol(
-                                                                    *kind,
-                                                                )
-                                                        {
-                                                            parts.push(format!("{proto}://"));
-                                                        }
-                                                        if cli_detected {
-                                                            if *kind
-                                                                == crate::config::AiToolKind::OpenCode
-                                                                && let Some(ver) =
-                                                                    &available.opencode_version
-                                                            {
-                                                                parts.push(format!("CLI ({ver})"));
-                                                            } else {
-                                                                parts.push("CLI".to_owned());
-                                                            }
-                                                        }
-                                                        format!(
-                                                            "{} ({})",
-                                                            s.settings_detected,
-                                                            parts.join(" + ")
-                                                        )
-                                                    } else {
-                                                        s.settings_not_found.to_owned()
-                                                    };
-
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(kind.display_name())
-                                                                .size(13.0)
-                                                                .strong(),
-                                                        );
-                                                        ui.with_layout(
-                                                            Layout::right_to_left(Align::Center),
-                                                            |ui| {
-                                                                Self::toggle_switch(
-                                                                    ui,
-                                                                    &mut tool_cfg.enabled,
-                                                                    lang,
-                                                                );
-                                                                if kind.supports_gui() {
-                                                                    let mode_label = |m| match m {
-                                                                        crate::config::AiLaunchMode::Gui => s.settings_ai_mode_gui,
-                                                                        crate::config::AiLaunchMode::Cli => s.settings_ai_mode_cli,
-                                                                    };
-                                                                    egui::ComboBox::from_id_salt((
-                                                                        "yex_ai_mode",
-                                                                        idx,
-                                                                    ))
-                                                                    .selected_text(mode_label(
-                                                                        tool_cfg.mode,
-                                                                    ))
-                                                                    .width(125.0)
-                                                                    .show_ui(ui, |ui| {
-                                                                        ui.selectable_value(
-                                                                            &mut tool_cfg.mode,
-                                                                            crate::config::AiLaunchMode::Gui,
-                                                                            s.settings_ai_mode_gui,
-                                                                        );
-                                                                        ui.selectable_value(
-                                                                            &mut tool_cfg.mode,
-                                                                            crate::config::AiLaunchMode::Cli,
-                                                                            s.settings_ai_mode_cli,
-                                                                        );
-                                                                    });
-                                                                }
-                                                            },
-                                                        );
-                                                    });
-                                                    let status_color = if any_detected {
-                                                        Color32::from_rgb(86, 190, 120)
-                                                    } else {
-                                                        ui.visuals().weak_text_color()
-                                                    };
-                                                    ui.label(
-                                                        RichText::new(status_text)
-                                                            .color(status_color)
-                                                            .size(11.5),
-                                                    );
-                                                    ui.add_space(3.0);
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(s.settings_ai_cli_path)
-                                                                .weak()
-                                                                .size(11.5),
-                                                        );
-                                                        ui.add_sized(
-                                                            Vec2::new(250.0, 24.0),
-                                                            egui::TextEdit::singleline(
-                                                                &mut ai_cli_paths[idx],
-                                                            )
-                                                            .font(egui::TextStyle::Monospace)
-                                                            .hint_text(s.settings_exe_path_hint)
-                                                            .background_color(text_edit_bg(
-                                                                dark_mode,
-                                                            )),
-                                                        );
-                                                        if ui.button(s.settings_browse).clicked() {
-                                                            browse_request = Some((
-                                                                crate::integrations::FilePickerTarget::AiCli(*kind),
-                                                                format!(
-                                                                    "{} (CLI)",
-                                                                    kind.display_name()
-                                                                ),
-                                                            ));
-                                                        }
-                                                    });
-                                                    if idx + 1 < crate::config::AiToolKind::ALL.len()
-                                                    {
-                                                        ui.add_space(5.0);
-                                                        ui.separator();
-                                                        ui.add_space(5.0);
-                                                    }
-                                                }
-                                            });
-
-                                            ui.add_space(10.0);
-                                            egui::CollapsingHeader::new(
-                                                RichText::new(s.settings_advanced_custom)
-                                                    .size(12.5)
-                                                    .strong(),
-                                            )
-                                            .default_open(false)
-                                            .show(ui, |ui| {
+                                            if !custom_integrations.is_empty() {
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new(s.settings_custom_from_toml)
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .weak(),
+                                                );
+                                                ui.add_space(4.0);
                                                 card_frame(dark_mode).show(ui, |ui| {
                                                     ui.set_width(ui.available_width());
-                                                    let mut remove_custom_idx: Option<usize> = None;
+                                                    let total = custom_integrations.len();
                                                     for (idx, item) in
-                                                        integrations.custom.iter().enumerate()
+                                                        custom_integrations.iter_mut().enumerate()
                                                     {
                                                         ui.horizontal(|ui| {
-                                                            ui.vertical(|ui| {
-                                                                ui.label(
-                                                                    RichText::new(&item.name)
-                                                                        .size(13.0)
-                                                                        .strong(),
-                                                                );
+                                                            ui.label(
+                                                                RichText::new(&item.name)
+                                                                    .size(13.0)
+                                                                    .strong(),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(item.kind.badge())
+                                                                    .monospace()
+                                                                    .size(10.5)
+                                                                    .weak(),
+                                                            );
+                                                            if let Some(group) = item
+                                                                .group
+                                                                .as_deref()
+                                                                .map(str::trim)
+                                                                .filter(|g| !g.is_empty())
+                                                            {
                                                                 ui.label(
                                                                     RichText::new(format!(
-                                                                        "{} {}",
-                                                                        item.executable.display(),
-                                                                        item.arguments
+                                                                        "· {group}"
                                                                     ))
                                                                     .size(11.0)
                                                                     .weak(),
                                                                 );
-                                                            });
+                                                            }
                                                             ui.with_layout(
                                                                 Layout::right_to_left(
                                                                     Align::Center,
                                                                 ),
                                                                 |ui| {
-                                                                    if ui
-                                                                        .button(s.remove)
-                                                                        .clicked()
-                                                                    {
-                                                                        remove_custom_idx =
-                                                                            Some(idx);
-                                                                    }
-                                                                    if ui
-                                                                        .button(
-                                                                            s.settings_custom_edit,
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        custom_draft = CustomIntegrationDraft {
-                                                                            editing_id: Some(item.id.clone()),
-                                                                            name: item.name.clone(),
-                                                                            executable: item.executable.display().to_string(),
-                                                                            arguments: item.arguments.clone(),
-                                                                            target_kind: item.target_kind,
-                                                                            extensions: item.extensions.clone(),
-                                                                            show_in_context_menu: item.show_in_context_menu,
-                                                                            show_in_palette: item.show_in_palette,
-                                                                        };
-                                                                    }
+                                                                    Self::toggle_switch(
+                                                                        ui,
+                                                                        &mut item.enabled,
+                                                                        lang,
+                                                                    );
                                                                 },
                                                             );
                                                         });
-                                                        ui.separator();
-                                                    }
-                                                    if let Some(idx) = remove_custom_idx {
-                                                        integrations.custom.remove(idx);
-                                                    }
-
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(s.settings_custom_name)
-                                                                .size(11.5)
-                                                                .weak(),
-                                                        );
-                                                        ui.add_sized(
-                                                            Vec2::new(260.0, 24.0),
-                                                            egui::TextEdit::singleline(
-                                                                &mut custom_draft.name,
-                                                            )
-                                                            .background_color(text_edit_bg(
-                                                                dark_mode,
-                                                            )),
-                                                        );
-                                                    });
-                                                    ui.add_space(3.0);
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(s.settings_custom_exe)
-                                                                .size(11.5)
-                                                                .weak(),
-                                                        );
-                                                        ui.add_sized(
-                                                            Vec2::new(220.0, 24.0),
-                                                            egui::TextEdit::singleline(
-                                                                &mut custom_draft.executable,
-                                                            )
-                                                            .font(egui::TextStyle::Monospace)
-                                                            .background_color(text_edit_bg(
-                                                                dark_mode,
-                                                            )),
-                                                        );
-                                                        if ui.button(s.settings_browse).clicked() {
-                                                            let target = custom_draft
-                                                                .editing_id
-                                                                .clone()
-                                                                .map_or(
-                                                                    crate::integrations::FilePickerTarget::CustomNew,
-                                                                    crate::integrations::FilePickerTarget::CustomEdit,
-                                                                );
-                                                            browse_request = Some((
-                                                                target,
-                                                                s.settings_custom_exe.to_owned(),
-                                                            ));
-                                                        }
-                                                    });
-                                                    ui.add_space(3.0);
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(s.settings_custom_args)
-                                                                .size(11.5)
-                                                                .weak(),
-                                                        );
-                                                        ui.add_sized(
-                                                            Vec2::new(230.0, 24.0),
-                                                            egui::TextEdit::singleline(
-                                                                &mut custom_draft.arguments,
-                                                            )
-                                                            .font(egui::TextStyle::Monospace)
-                                                            .background_color(text_edit_bg(
-                                                                dark_mode,
-                                                            )),
-                                                        );
-                                                    });
-                                                    ui.add_space(3.0);
-                                                    let target_label = |k| match k {
-                                                        crate::config::CustomTargetKind::FilesOnly => s.settings_custom_target_files,
-                                                        crate::config::CustomTargetKind::FoldersOnly => s.settings_custom_target_folders,
-                                                        crate::config::CustomTargetKind::Both => s.settings_custom_target_both,
-                                                    };
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(s.settings_custom_target)
-                                                                .size(11.5)
-                                                                .weak(),
-                                                        );
-                                                        egui::ComboBox::from_id_salt(
-                                                            "yex_custom_target_kind",
-                                                        )
-                                                        .selected_text(target_label(
-                                                            custom_draft.target_kind,
-                                                        ))
-                                                        .width(120.0)
-                                                        .show_ui(ui, |ui| {
-                                                            for kind in crate::config::CustomTargetKind::ALL {
-                                                                ui.selectable_value(
-                                                                    &mut custom_draft.target_kind,
-                                                                    kind,
-                                                                    target_label(kind),
-                                                                );
-                                                            }
+                                                        ui.add_space(2.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.checkbox(
+                                                                &mut item.show_in_context_menu,
+                                                                s.settings_custom_show_ctx,
+                                                            );
+                                                            ui.checkbox(
+                                                                &mut item.show_in_palette,
+                                                                s.settings_custom_show_palette,
+                                                            );
                                                         });
-                                                        ui.add_sized(
-                                                            Vec2::new(165.0, 24.0),
-                                                            egui::TextEdit::singleline(
-                                                                &mut custom_draft.extensions,
-                                                            )
-                                                            .hint_text(s.settings_custom_extensions)
-                                                            .background_color(text_edit_bg(
-                                                                dark_mode,
-                                                            )),
-                                                        );
-                                                    });
-                                                    ui.add_space(3.0);
-                                                    ui.horizontal(|ui| {
-                                                        ui.checkbox(
-                                                            &mut custom_draft.show_in_context_menu,
-                                                            s.settings_custom_show_ctx,
-                                                        );
-                                                        ui.checkbox(
-                                                            &mut custom_draft.show_in_palette,
-                                                            s.settings_custom_show_palette,
-                                                        );
-                                                    });
-                                                    ui.add_space(4.0);
-                                                    let can_save =
-                                                        !custom_draft.name.trim().is_empty()
-                                                            && !custom_draft
-                                                                .executable
-                                                                .trim()
-                                                                .is_empty();
-                                                    ui.horizontal(|ui| {
-                                                        let save_label = if custom_draft
-                                                            .editing_id
-                                                            .is_some()
-                                                        {
-                                                            s.settings_custom_save
-                                                        } else {
-                                                            s.settings_custom_add
-                                                        };
-                                                        if ui
-                                                            .add_enabled(
-                                                                can_save,
-                                                                egui::Button::new(save_label),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            let id = custom_draft
-                                                                .editing_id
-                                                                .clone()
-                                                                .unwrap_or_else(|| {
-                                                                    format!(
-                                                                        "custom-{}",
-                                                                        crate::undo::unix_now()
+                                                        if matches!(
+                                                            item.kind,
+                                                            crate::config::CustomIntegrationKind::Executable
+                                                                | crate::config::CustomIntegrationKind::Terminal
+                                                        ) {
+                                                            ui.add_space(3.0);
+                                                            ui.horizontal(|ui| {
+                                                                let edit_width =
+                                                                    (ui.available_width() - 96.0)
+                                                                        .max(160.0);
+                                                                ui.add_sized(
+                                                                    Vec2::new(edit_width, 24.0),
+                                                                    egui::TextEdit::singleline(
+                                                                        &mut item.command,
                                                                     )
-                                                                });
-                                                            let entry = crate::config::CustomIntegration {
-                                                                id: id.clone(),
-                                                                name: custom_draft.name.trim().to_owned(),
-                                                                executable: PathBuf::from(
-                                                                    custom_draft.executable.trim(),
-                                                                ),
-                                                                arguments: custom_draft.arguments.trim().to_owned(),
-                                                                target_kind: custom_draft.target_kind,
-                                                                extensions: custom_draft.extensions.trim().to_owned(),
-                                                                show_in_context_menu: custom_draft.show_in_context_menu,
-                                                                show_in_palette: custom_draft.show_in_palette,
-                                                            };
-                                                            if let Some(existing) = integrations
-                                                                .custom
-                                                                .iter_mut()
-                                                                .find(|c| c.id == id)
-                                                            {
-                                                                *existing = entry;
-                                                            } else {
-                                                                integrations.custom.push(entry);
-                                                            }
-                                                            custom_draft =
-                                                                CustomIntegrationDraft::default();
+                                                                    .font(
+                                                                        egui::TextStyle::Monospace,
+                                                                    )
+                                                                    .background_color(
+                                                                        text_edit_bg(dark_mode),
+                                                                    ),
+                                                                );
+                                                                if ui
+                                                                    .button(s.settings_browse)
+                                                                    .clicked()
+                                                                {
+                                                                    browse_request = Some((
+                                                                        crate::integrations::FilePickerTarget::CustomIndex(idx),
+                                                                        item.name.clone(),
+                                                                    ));
+                                                                }
+                                                            });
                                                         }
-                                                        if custom_draft.editing_id.is_some()
-                                                            && ui.button(s.cancel).clicked()
-                                                        {
-                                                            custom_draft =
-                                                                CustomIntegrationDraft::default();
+                                                        if idx + 1 < total {
+                                                            ui.add_space(5.0);
+                                                            ui.separator();
+                                                            ui.add_space(5.0);
                                                         }
-                                                    });
+                                                    }
                                                 });
+                                            }
+
+                                            ui.add_space(10.0);
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .button(s.settings_open_config_toml)
+                                                    .clicked()
+                                                {
+                                                    open_config_toml = true;
+                                                }
+                                                if ui.button(s.settings_reload_config).clicked() {
+                                                    reload_config = true;
+                                                }
                                             });
                                         }
                                         SettingsSection::Updates => {
@@ -2115,19 +1812,11 @@ impl YexApp {
         }
 
         self.settings_section = section;
-        self.custom_draft = custom_draft;
         integrations.seven_zip.path = PathBuf::from(seven_zip_path.trim());
         integrations.notepad_plus_plus.path = PathBuf::from(notepad_path.trim());
         integrations.vlc.path = PathBuf::from(vlc_path.trim());
         integrations.windows_defender.path = PathBuf::from(defender_path.trim());
         integrations.vscode.path = PathBuf::from(vscode_path.trim());
-        for (idx, kind) in crate::config::AiToolKind::ALL.iter().enumerate() {
-            let cfg = integrations.ai_tools.get_mut(*kind);
-            cfg.cli_path = PathBuf::from(ai_cli_paths[idx].trim());
-            if !kind.supports_gui() {
-                cfg.mode = crate::config::AiLaunchMode::Cli;
-            }
-        }
 
         let mut changed = false;
 
@@ -2224,6 +1913,45 @@ impl YexApp {
             self.config.integrations = integrations;
             self.refresh_available_integrations();
             changed = true;
+        }
+
+        if custom_integrations != self.config.custom_integrations {
+            self.config.custom_integrations = custom_integrations;
+            self.refresh_available_integrations();
+            changed = true;
+        }
+
+        if open_config_toml {
+            let cfg_snapshot = self.config.clone();
+            let ctx = self.ctx.clone();
+            let tx = self.fs_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("yex-open-config".to_owned())
+                .spawn(move || {
+                    let path = crate::config::config_path();
+                    if !path.exists() {
+                        cfg_snapshot.save_blocking();
+                    }
+                    if let Err(text) = crate::shell::open_path_native(&path) {
+                        let _ = tx.send(crate::fs_ops::FsMessage::Notice {
+                            text,
+                            is_error: true,
+                        });
+                        ctx.request_repaint();
+                    }
+                });
+        }
+
+        if reload_config {
+            let ctx = self.ctx.clone();
+            let tx = self.fs_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("yex-reload-config".to_owned())
+                .spawn(move || {
+                    let loaded = crate::config::Config::load();
+                    let _ = tx.send(crate::fs_ops::FsMessage::ConfigReloaded(loaded));
+                    ctx.request_repaint();
+                });
         }
 
         if show_hidden != self.config.show_hidden || show_system != self.config.show_system {

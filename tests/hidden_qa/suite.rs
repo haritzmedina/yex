@@ -413,7 +413,7 @@ fn end_to_end_hidden_desktop() {
     // Native resize hit testing, resize and maximize while the desktop stays inactive.
     let top = bounds.top + 2;
     let middle = bounds.left + (bounds.right - bounds.left) / 2;
-    let point = (((top as u16) as u32) << 16) | (middle as u16) as u32;
+    let point = (u32::from(top as u16) << 16) | u32::from(middle as u16);
     assert_eq!(send(window, WM_NCHITTEST, point as isize), HTTOP as usize);
     assert_ne!(
         unsafe {

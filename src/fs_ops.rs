@@ -191,6 +191,7 @@ pub enum FsMessage {
         result: Result<String, String>,
     },
     RecentLoaded(crate::recent::RecentHistory),
+    ConfigReloaded(crate::config::Config),
     MultiPropertiesUpdated {
         request_id: u64,
         data: MultiPropertiesData,

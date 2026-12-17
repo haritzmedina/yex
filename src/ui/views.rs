@@ -739,15 +739,20 @@ pub(crate) fn folder_context_menu(
         }
     }
 
-    let extra_folder_ai = !options.integrations.ai_tools.is_empty();
     let extra_folder_gdrive = options.integrations.is_in_google_drive(dir);
+    let custom_ctx = integrations::CustomTargetContext {
+        path: dir,
+        is_dir: true,
+        is_background: true,
+        is_multiple: false,
+    };
     let extra_folder_custom: Vec<&crate::config::CustomIntegration> = options
         .integrations
         .custom
         .iter()
-        .filter(|c| c.show_in_context_menu && integrations::custom_integration_matches(c, dir, true))
+        .filter(|c| c.show_in_context_menu && integrations::custom_integration_matches(c, &custom_ctx))
         .collect();
-    if extra_folder_ai || extra_folder_gdrive || !extra_folder_custom.is_empty() {
+    if extra_folder_gdrive || !extra_folder_custom.is_empty() {
         if spec.tools.is_empty() {
             context_separator(ui);
         }
@@ -769,33 +774,30 @@ pub(crate) fn folder_context_menu(
                 }
             });
         }
-        if extra_folder_ai {
-            context_menu_submenu(ui, ContextMenuIcon::Terminal, s.ctx_open_with_ai, |ui| {
-                for tool in &options.integrations.ai_tools {
-                    if ui.button(tool.kind.display_name()).clicked() {
-                        action = Some(ContextAction::Integration(IntegrationAction::AiTool {
-                            kind: tool.kind,
-                            mode: tool.mode,
-                            exe: tool.exe.clone(),
-                            dir: dir.to_path_buf(),
-                            wt_exe: options
-                                .integrations
-                                .effective_windows_terminal()
-                                .map(Path::to_path_buf),
-                        }));
+        let wt_exe = options
+            .integrations
+            .effective_windows_terminal()
+            .map(Path::to_path_buf);
+        let (standalone_custom, grouped_custom) =
+            integrations::group_custom_integrations(&extra_folder_custom);
+        for custom in standalone_custom {
+            if context_menu_row(ui, ContextMenuIcon::Open, &custom.name, None, false).clicked() {
+                action = Some(ContextAction::Integration(
+                    integrations::build_custom_action(custom, dir, true, wt_exe.clone()),
+                ));
+            }
+        }
+        for (group_name, items) in grouped_custom {
+            context_menu_submenu(ui, ContextMenuIcon::Open, &group_name, |ui| {
+                for custom in items {
+                    if ui.button(&custom.name).clicked() {
+                        action = Some(ContextAction::Integration(
+                            integrations::build_custom_action(custom, dir, true, wt_exe.clone()),
+                        ));
                         ui.close();
                     }
                 }
             });
-        }
-        for custom in extra_folder_custom {
-            if context_menu_row(ui, ContextMenuIcon::Open, &custom.name, None, false).clicked() {
-                action = Some(ContextAction::Integration(IntegrationAction::Custom {
-                    exe: custom.executable.clone(),
-                    args: integrations::expand_custom_args(&custom.arguments, dir, true),
-                    dir: dir.to_path_buf(),
-                }));
-            }
         }
     }
 
@@ -3646,82 +3648,76 @@ fn entry_context_menu(
         }
     }
 
-    if selection.len() == 1 {
-        let extra_gdrive = options.integrations.is_in_google_drive(&entry.path);
-        let extra_ai = entry.is_dir && !options.integrations.ai_tools.is_empty();
-        let extra_custom: Vec<&crate::config::CustomIntegration> = options
-            .integrations
-            .custom
-            .iter()
-            .filter(|c| {
-                c.show_in_context_menu
-                    && integrations::custom_integration_matches(c, &entry.path, entry.is_dir)
-            })
-            .collect();
-        if extra_gdrive || extra_ai || !extra_custom.is_empty() {
-            if spec.tools.is_empty() {
-                context_separator(ui);
-            }
-            if extra_gdrive {
-                context_menu_submenu(ui, ContextMenuIcon::Open, "Google Drive", |ui| {
-                    if ui.button(s.ctx_gdrive_open).clicked() {
-                        action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
-                            path: entry.path.clone(),
-                            action: integrations::GoogleDriveAction::OpenInDrive,
-                        }));
-                        ui.close();
-                    }
-                    if ui.button(s.ctx_gdrive_copy_link).clicked() {
-                        action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
-                            path: entry.path.clone(),
-                            action: integrations::GoogleDriveAction::CopyLink,
-                        }));
-                        ui.close();
-                    }
-                });
-            }
-            if extra_ai {
-                context_menu_submenu(ui, ContextMenuIcon::Terminal, s.ctx_open_with_ai, |ui| {
-                    for tool in &options.integrations.ai_tools {
-                        if ui.button(tool.kind.display_name()).clicked() {
-                            action = Some(ContextAction::Integration(IntegrationAction::AiTool {
-                                kind: tool.kind,
-                                mode: tool.mode,
-                                exe: tool.exe.clone(),
-                                dir: entry.path.clone(),
-                                wt_exe: options
-                                    .integrations
-                                    .effective_windows_terminal()
-                                    .map(Path::to_path_buf),
-                            }));
-                            ui.close();
-                        }
-                    }
-                });
-            }
-            for custom in extra_custom {
-                if context_menu_row(ui, ContextMenuIcon::Open, &custom.name, None, false).clicked()
-                {
-                    let work_dir = if entry.is_dir {
-                        entry.path.clone()
-                    } else {
-                        entry
-                            .path
-                            .parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(|| entry.path.clone())
-                    };
-                    action = Some(ContextAction::Integration(IntegrationAction::Custom {
-                        exe: custom.executable.clone(),
-                        args: integrations::expand_custom_args(
-                            &custom.arguments,
-                            &entry.path,
-                            entry.is_dir,
-                        ),
-                        dir: work_dir,
+    let extra_gdrive =
+        selection.len() == 1 && options.integrations.is_in_google_drive(&entry.path);
+    let custom_ctx = integrations::CustomTargetContext {
+        path: &entry.path,
+        is_dir: entry.is_dir,
+        is_background: false,
+        is_multiple: selection.len() > 1,
+    };
+    let extra_custom: Vec<&crate::config::CustomIntegration> = options
+        .integrations
+        .custom
+        .iter()
+        .filter(|c| c.show_in_context_menu && integrations::custom_integration_matches(c, &custom_ctx))
+        .collect();
+    if extra_gdrive || !extra_custom.is_empty() {
+        if spec.tools.is_empty() {
+            context_separator(ui);
+        }
+        if extra_gdrive {
+            context_menu_submenu(ui, ContextMenuIcon::Open, "Google Drive", |ui| {
+                if ui.button(s.ctx_gdrive_open).clicked() {
+                    action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
+                        path: entry.path.clone(),
+                        action: integrations::GoogleDriveAction::OpenInDrive,
                     }));
+                    ui.close();
                 }
+                if ui.button(s.ctx_gdrive_copy_link).clicked() {
+                    action = Some(ContextAction::Integration(IntegrationAction::GoogleDrive {
+                        path: entry.path.clone(),
+                        action: integrations::GoogleDriveAction::CopyLink,
+                    }));
+                    ui.close();
+                }
+            });
+        }
+        let wt_exe = options
+            .integrations
+            .effective_windows_terminal()
+            .map(Path::to_path_buf);
+        let (standalone_custom, grouped_custom) =
+            integrations::group_custom_integrations(&extra_custom);
+        for custom in standalone_custom {
+            if context_menu_row(ui, ContextMenuIcon::Open, &custom.name, None, false).clicked() {
+                action = Some(ContextAction::Integration(
+                    integrations::build_custom_action(
+                        custom,
+                        &entry.path,
+                        entry.is_dir,
+                        wt_exe.clone(),
+                    ),
+                ));
             }
+        }
+        for (group_name, items) in grouped_custom {
+            context_menu_submenu(ui, ContextMenuIcon::Open, &group_name, |ui| {
+                for custom in items {
+                    if ui.button(&custom.name).clicked() {
+                        action = Some(ContextAction::Integration(
+                            integrations::build_custom_action(
+                                custom,
+                                &entry.path,
+                                entry.is_dir,
+                                wt_exe.clone(),
+                            ),
+                        ));
+                        ui.close();
+                    }
+                }
+            });
         }
     }
 
@@ -3961,5 +3957,89 @@ mod tests {
             assert!(labels.contains(&"7-Zip") && labels.contains(&s.ctx_defender_scan));
             assert!(labels.ends_with(&[s.properties, "Alt+Enter"]));
         }
+    }
+
+    #[test]
+    fn context_menu_groups_google_drive_and_custom_submenus() {
+        let integrations = AvailableIntegrations {
+            google_drive_roots: vec![PathBuf::from(r"G:\")],
+            custom: vec![
+                crate::config::CustomIntegration {
+                    name: "Claude Code".to_owned(),
+                    enabled: true,
+                    group: Some("Abrir con IA".to_owned()),
+                    kind: crate::config::CustomIntegrationKind::Terminal,
+                    command: "claude".to_owned(),
+                    args: Vec::new(),
+                    target: crate::config::CustomTarget::FolderOrBackground,
+                    allow_multiple: false,
+                    extensions: Vec::new(),
+                    show_in_context_menu: true,
+                    show_in_palette: true,
+                },
+                crate::config::CustomIntegration {
+                    name: "Quick Diff".to_owned(),
+                    enabled: true,
+                    group: None,
+                    kind: crate::config::CustomIntegrationKind::Executable,
+                    command: "diff.exe".to_owned(),
+                    args: vec!["{path}".to_owned()],
+                    target: crate::config::CustomTarget::Both,
+                    allow_multiple: false,
+                    extensions: Vec::new(),
+                    show_in_context_menu: true,
+                    show_in_palette: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let gdrive_folder = fake_entry(r"G:\Mi unidad\Proyecto", true);
+        let local_folder = fake_entry(r"C:\demo\Proyecto", true);
+        let columns = crate::config::ColumnSettings::default();
+        let pinned = HashSet::new();
+        let options = TabUiOptions {
+            lang: Lang::Es,
+            integrations: &integrations,
+            columns: &columns,
+            pinned: &pinned,
+            has_clipboard: false,
+            hide_known_extensions: false,
+            view_mode: crate::config::ViewMode::Details,
+            trash_busy: false,
+            archive_busy: false,
+        };
+
+        let render_labels = |entry: &EntryInfo| -> Vec<String> {
+            let entries = [entry.clone()];
+            let selected = HashSet::from([entry.path.clone()]);
+            let parent = entry.path.parent().unwrap_or(Path::new(r"C:\"));
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                entry_context_menu(ui, entry, true, &entries, &selected, parent, &options);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let gdrive_labels = render_labels(&gdrive_folder);
+        assert!(gdrive_labels.iter().any(|l| l == "Google Drive"));
+        assert!(gdrive_labels.iter().any(|l| l == "Abrir con IA"));
+        assert!(gdrive_labels.iter().any(|l| l == "Quick Diff"));
+        // Los 2 subelementos de Google Drive están agrupados en el submenú, no sueltos en raíz.
+        let s = Lang::Es.strings();
+        assert!(!gdrive_labels.iter().any(|l| l == s.ctx_gdrive_open));
+        assert!(!gdrive_labels.iter().any(|l| l == s.ctx_gdrive_copy_link));
+
+        let local_labels = render_labels(&local_folder);
+        assert!(!local_labels.iter().any(|l| l == "Google Drive"));
+        assert!(local_labels.iter().any(|l| l == "Abrir con IA"));
     }
 }

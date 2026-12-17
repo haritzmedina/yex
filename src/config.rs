@@ -90,116 +90,102 @@ impl RecentRetention {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AiLaunchMode {
+#[serde(rename_all = "snake_case")]
+pub enum CustomIntegrationKind {
     #[default]
-    Gui,
-    Cli,
+    Executable,
+    Terminal,
+    Uri,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AiToolKind {
-    Claude,
-    Codex,
-    OpenCode,
-    Antigravity,
-}
-
-impl AiToolKind {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::OpenCode, Self::Antigravity];
-
-    pub const fn display_name(self) -> &'static str {
+impl CustomIntegrationKind {
+    pub const fn badge(self) -> &'static str {
         match self {
-            Self::Claude => "Claude",
-            Self::Codex => "Codex",
-            Self::OpenCode => "OpenCode",
-            Self::Antigravity => "Antigravity",
-        }
-    }
-
-    pub const fn supports_gui(self) -> bool {
-        !matches!(self, Self::Antigravity)
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AiToolConfig {
-    pub enabled: bool,
-    pub mode: AiLaunchMode,
-    pub gui_path: PathBuf,
-    pub cli_path: PathBuf,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AiToolsConfig {
-    pub claude: AiToolConfig,
-    pub codex: AiToolConfig,
-    pub opencode: AiToolConfig,
-    pub antigravity: AiToolConfig,
-}
-
-impl AiToolsConfig {
-    pub fn get(&self, kind: AiToolKind) -> &AiToolConfig {
-        match kind {
-            AiToolKind::Claude => &self.claude,
-            AiToolKind::Codex => &self.codex,
-            AiToolKind::OpenCode => &self.opencode,
-            AiToolKind::Antigravity => &self.antigravity,
-        }
-    }
-
-    pub fn get_mut(&mut self, kind: AiToolKind) -> &mut AiToolConfig {
-        match kind {
-            AiToolKind::Claude => &mut self.claude,
-            AiToolKind::Codex => &mut self.codex,
-            AiToolKind::OpenCode => &mut self.opencode,
-            AiToolKind::Antigravity => &mut self.antigravity,
+            Self::Executable => "Executable",
+            Self::Terminal => "Terminal",
+            Self::Uri => "URI",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CustomTargetKind {
-    FilesOnly,
-    FoldersOnly,
+pub enum CustomTarget {
+    File,
+    Folder,
+    Background,
+    FolderOrBackground,
     #[default]
     Both,
 }
 
-impl CustomTargetKind {
-    pub const ALL: [Self; 3] = [Self::FilesOnly, Self::FoldersOnly, Self::Both];
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomIntegration {
-    pub id: String,
     pub name: String,
-    pub executable: PathBuf,
-    pub arguments: String,
-    pub target_kind: CustomTargetKind,
-    pub extensions: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub group: Option<String>,
+    pub kind: CustomIntegrationKind,
+    pub command: String,
+    pub args: Vec<String>,
+    pub target: CustomTarget,
+    pub allow_multiple: bool,
+    pub extensions: Vec<String>,
+    #[serde(default = "default_true")]
     pub show_in_context_menu: bool,
+    #[serde(default = "default_true")]
     pub show_in_palette: bool,
 }
 
 impl Default for CustomIntegration {
     fn default() -> Self {
         Self {
-            id: String::new(),
             name: String::new(),
-            executable: PathBuf::new(),
-            arguments: "{path}".to_owned(),
-            target_kind: CustomTargetKind::Both,
-            extensions: String::new(),
+            enabled: true,
+            group: None,
+            kind: CustomIntegrationKind::Executable,
+            command: String::new(),
+            args: Vec::new(),
+            target: CustomTarget::Both,
+            allow_multiple: false,
+            extensions: Vec::new(),
             show_in_context_menu: true,
             show_in_palette: true,
         }
     }
+}
+
+/// Deserializa `[[custom_integrations]]` de forma tolerante: si una entrada está
+/// mal formada, se registra un aviso y se omite sin romper el arranque de `yex`.
+fn deserialize_custom_integrations<'de, D>(
+    deserializer: D,
+) -> Result<Vec<CustomIntegration>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_items: Vec<toml::Value> = Vec::deserialize(deserializer)?;
+    let mut valid = Vec::with_capacity(raw_items.len());
+    for (idx, item) in raw_items.into_iter().enumerate() {
+        match item.try_into::<CustomIntegration>() {
+            Ok(entry) if !entry.name.trim().is_empty() && !entry.command.trim().is_empty() => {
+                valid.push(entry);
+            }
+            Ok(_) => {
+                eprintln!(
+                    "yex: custom_integrations[{idx}] ignorada por tener `name` o `command` vacío."
+                );
+            }
+            Err(err) => {
+                eprintln!("yex: custom_integrations[{idx}] mal formada e ignorada: {err}");
+            }
+        }
+    }
+    Ok(valid)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,10 +200,6 @@ pub struct IntegrationsConfig {
     pub terminal: bool,
     /// Usa Windows Terminal (`wt.exe`) si está instalado para CMD y PowerShell.
     pub use_windows_terminal: bool,
-    /// Herramientas de IA configurables (GUI y/o CLI).
-    pub ai_tools: AiToolsConfig,
-    /// Integraciones personalizadas definidas por el usuario.
-    pub custom: Vec<CustomIntegration>,
 }
 
 impl Default for IntegrationsConfig {
@@ -230,8 +212,6 @@ impl Default for IntegrationsConfig {
             vscode: IntegrationEntry::default(),
             terminal: true,
             use_windows_terminal: true,
-            ai_tools: AiToolsConfig::default(),
-            custom: Vec::new(),
         }
     }
 }
@@ -266,6 +246,9 @@ pub struct Config {
     pub persist_recent_network: bool,
     /// Retención del historial persistente de recientes.
     pub recent_retention: RecentRetention,
+    /// Integraciones personalizadas declarativas (`[[custom_integrations]]`).
+    #[serde(default, deserialize_with = "deserialize_custom_integrations")]
+    pub custom_integrations: Vec<CustomIntegration>,
 }
 
 impl Default for Config {
@@ -289,6 +272,7 @@ impl Default for Config {
             persist_recent: true,
             persist_recent_network: false,
             recent_retention: RecentRetention::Week,
+            custom_integrations: Vec::new(),
         }
     }
 }
@@ -495,25 +479,6 @@ mod tests {
                 vscode: IntegrationEntry::default(),
                 terminal: false,
                 use_windows_terminal: false,
-                ai_tools: AiToolsConfig {
-                    claude: AiToolConfig {
-                        enabled: true,
-                        mode: AiLaunchMode::Cli,
-                        gui_path: PathBuf::from(r"C:\Users\demo\Claude.exe"),
-                        cli_path: PathBuf::from(r"C:\Users\demo\claude.cmd"),
-                    },
-                    ..AiToolsConfig::default()
-                },
-                custom: vec![CustomIntegration {
-                    id: "custom-1".to_owned(),
-                    name: "Mi Script".to_owned(),
-                    executable: PathBuf::from(r"C:\Tools\run.exe"),
-                    arguments: "--file {path}".to_owned(),
-                    target_kind: CustomTargetKind::FilesOnly,
-                    extensions: ".rs, .toml".to_owned(),
-                    show_in_context_menu: true,
-                    show_in_palette: true,
-                }],
             },
             network_links: vec![PathBuf::from(r"\\servidor\recurso")],
             transfer_details: true,
@@ -526,6 +491,34 @@ mod tests {
             persist_recent: false,
             persist_recent_network: true,
             recent_retention: RecentRetention::Month,
+            custom_integrations: vec![
+                CustomIntegration {
+                    name: "Mi Script".to_owned(),
+                    enabled: true,
+                    group: Some("Herramientas".to_owned()),
+                    kind: CustomIntegrationKind::Executable,
+                    command: r"C:\Tools\run.exe".to_owned(),
+                    args: vec!["--file".to_owned(), "{path}".to_owned()],
+                    target: CustomTarget::File,
+                    allow_multiple: false,
+                    extensions: vec!["rs".to_owned(), "toml".to_owned()],
+                    show_in_context_menu: true,
+                    show_in_palette: true,
+                },
+                CustomIntegration {
+                    name: "Claude Desktop".to_owned(),
+                    enabled: true,
+                    group: Some("Abrir con IA".to_owned()),
+                    kind: CustomIntegrationKind::Uri,
+                    command: "claude://code/new?folder={path_url}".to_owned(),
+                    args: Vec::new(),
+                    target: CustomTarget::FolderOrBackground,
+                    allow_multiple: false,
+                    extensions: Vec::new(),
+                    show_in_context_menu: true,
+                    show_in_palette: true,
+                },
+            ],
         };
 
         let text = toml::to_string_pretty(&config).expect("serializar configuración");
@@ -553,5 +546,50 @@ mod tests {
         assert!(loaded.transfer_details);
         assert!(loaded.restore_session);
         assert_eq!(loaded.last_session_tabs, config.last_session_tabs);
+        assert_eq!(loaded.custom_integrations, config.custom_integrations);
+    }
+
+    #[test]
+    fn custom_integrations_deserialization_uses_defaults_and_skips_malformed_entries() {
+        let toml_text = r#"
+[[custom_integrations]]
+name = "Claude Code"
+group = "Abrir con IA"
+kind = "terminal"
+command = "claude"
+target = "folder_or_background"
+
+[[custom_integrations]]
+name = "Malformada"
+kind = "tipo_invalido"
+command = "foo"
+
+[[custom_integrations]]
+name = ""
+command = "sin_nombre"
+
+[[custom_integrations]]
+name = "Abrir URI"
+kind = "uri"
+command = "claude://code/new?folder={path_url}"
+"#;
+
+        let loaded: Config = toml::from_str(toml_text).expect("deserializar tolerante");
+        assert_eq!(loaded.custom_integrations.len(), 2);
+
+        let first = &loaded.custom_integrations[0];
+        assert_eq!(first.name, "Claude Code");
+        assert!(first.enabled);
+        assert_eq!(first.group.as_deref(), Some("Abrir con IA"));
+        assert_eq!(first.kind, CustomIntegrationKind::Terminal);
+        assert_eq!(first.target, CustomTarget::FolderOrBackground);
+        assert!(!first.allow_multiple);
+        assert!(first.show_in_context_menu);
+        assert!(first.show_in_palette);
+
+        let second = &loaded.custom_integrations[1];
+        assert_eq!(second.name, "Abrir URI");
+        assert_eq!(second.kind, CustomIntegrationKind::Uri);
+        assert_eq!(second.target, CustomTarget::Both);
     }
 }

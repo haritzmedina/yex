@@ -35,9 +35,9 @@ use crate::taskbar::TransferTelemetry;
 use crate::thumbnails::ThumbnailCache;
 use crate::trash_bin::{self, TrashBinMessage, TrashSize};
 use crate::ui::modals::{
-    BulkRenameState, CloseConfirmationState, ConflictState, CustomIntegrationDraft,
-    DefenderResultState, Dialog, ExtractArchiveState, PaletteState, PropertiesState,
-    SettingsSection, Sha256State, SmbLoginState,
+    BulkRenameState, CloseConfirmationState, ConflictState, DefenderResultState, Dialog,
+    ExtractArchiveState, PaletteState, PropertiesState, SettingsSection, Sha256State,
+    SmbLoginState,
 };
 use crate::ui::sidebar::{QuickLink, default_quick_links, favorites_from_config};
 use crate::ui::theme::{
@@ -136,11 +136,8 @@ pub struct YexApp {
     pub(crate) extract_archive: Option<ExtractArchiveState>,
     pub(crate) palette: Option<PaletteState>,
     pub(crate) recent_history: RecentHistory,
-    pub(crate) custom_draft: CustomIntegrationDraft,
     pub(crate) cached_wt_exe: Option<PathBuf>,
     pub(crate) cached_gdrive_roots: Vec<PathBuf>,
-    pub(crate) cached_ai_gui_protocols: [bool; 4],
-    pub(crate) cached_opencode_version: Option<String>,
     pub(crate) transfer_registry: Arc<Mutex<Vec<Arc<TransferTelemetry>>>>,
     pub(crate) taskbar_monitor_running: Arc<AtomicBool>,
     pub(crate) transfers_in_flight: Arc<AtomicUsize>,
@@ -290,11 +287,8 @@ impl YexApp {
             extract_archive: None,
             palette: None,
             recent_history: RecentHistory::default(),
-            custom_draft: CustomIntegrationDraft::default(),
             cached_wt_exe: None,
             cached_gdrive_roots: Vec::new(),
-            cached_ai_gui_protocols: [false; 4],
-            cached_opencode_version: None,
             transfer_registry: Arc::new(Mutex::new(Vec::new())),
             taskbar_monitor_running: Arc::new(AtomicBool::new(false)),
             transfers_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -335,9 +329,6 @@ impl YexApp {
                 terminal: true,
                 use_windows_terminal: false,
                 windows_terminal: None,
-                ai_tools: Vec::new(),
-                ai_gui_protocols: [false; 4],
-                opencode_version: None,
                 google_drive_roots: Vec::new(),
                 custom: Vec::new(),
             };
@@ -1303,6 +1294,26 @@ impl YexApp {
                 FsMessage::ClipboardRead { target_dir, native } => {
                     self.complete_paste(target_dir, native);
                 }
+                FsMessage::ConfigReloaded(reloaded) => {
+                    self.config = reloaded;
+                    self.dark_mode = effective_dark(self.config.theme, self.system_dark);
+                    apply_theme(&self.ctx, self.dark_mode);
+                    win_frame::apply_dark_mode(self.window_hwnd, self.dark_mode);
+                    self.lang = Lang::resolve(self.config.language, self.system_lang);
+                    self.favorites = favorites_from_config(&self.config);
+                    for tab in &mut self.tabs {
+                        tab.folders_first = self.config.folders_first;
+                        tab.rebuild_order();
+                        tab.rebuild_visible();
+                    }
+                    self.recent_history
+                        .prune(self.config.recent_retention, recent::now_unix());
+                    if !self.config.persist_recent_network {
+                        self.recent_history.retain_local_only(&self.remote_drives);
+                    }
+                    self.refresh_available_integrations();
+                    self.set_notice(self.lang.strings().notice_config_reloaded, false);
+                }
                 FsMessage::Notice { text, is_error } => {
                     self.notice = Some(Notice {
                         text,
@@ -1321,13 +1332,6 @@ impl YexApp {
                     self.detecting_integrations = false;
                     self.cached_wt_exe = detected.windows_terminal.clone();
                     self.cached_gdrive_roots = detected.google_drive_roots.clone();
-                    self.cached_ai_gui_protocols = std::array::from_fn(|idx| {
-                        detected
-                            .ai_tool(crate::config::AiToolKind::ALL[idx])
-                            .gui_protocol
-                            .is_some()
-                    });
-                    self.cached_opencode_version = detected.ai_opencode.version.clone();
                     let overwrite = self.detecting_integrations_manual;
                     if self.apply_detected_integrations(&detected, overwrite) {
                         self.config.save_async();
@@ -1360,13 +1364,11 @@ impl YexApp {
                             self.config.integrations.vscode.path = path;
                             self.config.integrations.vscode.enabled = true;
                         }
-                        FilePickerTarget::AiCli(kind) => {
-                            let cfg = self.config.integrations.ai_tools.get_mut(kind);
-                            cfg.cli_path = path;
-                            cfg.enabled = true;
-                        }
-                        FilePickerTarget::CustomNew | FilePickerTarget::CustomEdit(_) => {
-                            self.custom_draft.executable = path.display().to_string();
+                        FilePickerTarget::CustomIndex(idx) => {
+                            if let Some(custom) = self.config.custom_integrations.get_mut(idx) {
+                                custom.command = path.display().to_string();
+                                custom.enabled = true;
+                            }
                         }
                     }
                     self.config.save_async();
@@ -1424,31 +1426,6 @@ impl YexApp {
         );
         merge(&mut self.config.integrations.vscode, &detected.vscode);
 
-        for kind in crate::config::AiToolKind::ALL {
-            let found = detected.ai_tool(kind);
-            let cfg = self.config.integrations.ai_tools.get_mut(kind);
-            let mut found_any = found.gui_protocol.is_some();
-            if let Some(cli) = &found.cli
-                && (overwrite || cfg.cli_path.as_os_str().is_empty())
-                && cfg.cli_path != *cli
-            {
-                cfg.cli_path = cli.clone();
-                changed = true;
-                found_any = true;
-            }
-            if !kind.supports_gui() && cfg.mode != crate::config::AiLaunchMode::Cli {
-                cfg.mode = crate::config::AiLaunchMode::Cli;
-                changed = true;
-            }
-            if found_any && !cfg.enabled {
-                cfg.enabled = true;
-                if found.gui_protocol.is_none() && found.cli.is_some() {
-                    cfg.mode = crate::config::AiLaunchMode::Cli;
-                }
-                changed = true;
-            }
-        }
-
         changed
     }
 
@@ -1457,10 +1434,9 @@ impl YexApp {
             self.ctx.clone(),
             self.integration_tx.clone(),
             self.config.integrations.clone(),
+            self.config.custom_integrations.clone(),
             self.cached_wt_exe.clone(),
             self.cached_gdrive_roots.clone(),
-            self.cached_ai_gui_protocols,
-            self.cached_opencode_version.clone(),
         );
     }
 
@@ -1473,7 +1449,6 @@ impl YexApp {
             | IntegrationAction::VsCode { target, .. } => {
                 self.record_recent(target, target.is_dir());
             }
-            IntegrationAction::AiTool { dir, .. } => self.record_recent(dir, true),
             _ => {}
         }
         if matches!(action, IntegrationAction::DefenderScan { .. }) {
@@ -4208,61 +4183,45 @@ impl YexApp {
                 ));
             }
 
-            if let Some(folder) = &single_folder {
-                for tool in &avail.ai_tools {
-                    let name = tool.kind.display_name();
-                    entries.push(PaletteEntry::with_keywords(
-                        format!("{} — {name}", s.ctx_open_with_ai),
-                        &target_subtitle,
-                        &format!("ia ai {name} claude codex opencode antigravity"),
-                        "",
-                        PaletteCategory::Action,
-                        PaletteAction::RunIntegration(IntegrationAction::AiTool {
-                            kind: tool.kind,
-                            mode: tool.mode,
-                            exe: tool.exe.clone(),
-                            dir: folder.clone(),
-                            wt_exe: wt_exe.clone(),
-                        }),
-                    ));
-                }
-            }
-
-            if let Some((custom_path, custom_is_dir)) = single_item
-                .map(|(p, d, _)| (p, *d))
-                .or_else(|| active_dir.as_ref().map(|d| (d, true)))
-            {
+            let custom_target = if let Some((path, is_dir, _)) = selected_entries.first() {
+                Some((path.as_path(), *is_dir, false, selected_entries.len() > 1))
+            } else {
+                active_dir
+                    .as_deref()
+                    .map(|dir| (dir, true, true, false))
+            };
+            if let Some((custom_path, custom_is_dir, is_background, is_multiple)) = custom_target {
+                let custom_ctx = integrations::CustomTargetContext {
+                    path: custom_path,
+                    is_dir: custom_is_dir,
+                    is_background,
+                    is_multiple,
+                };
                 for custom in &avail.custom {
                     if custom.show_in_palette
-                        && integrations::custom_integration_matches(
-                            custom,
-                            custom_path,
-                            custom_is_dir,
-                        )
+                        && integrations::custom_integration_matches(custom, &custom_ctx)
                     {
-                        let work_dir = if custom_is_dir {
-                            custom_path.clone()
-                        } else {
-                            custom_path
-                                .parent()
-                                .map(Path::to_path_buf)
-                                .unwrap_or_else(|| custom_path.clone())
+                        let title = match custom.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+                            Some(group) => format!("{group} — {}", custom.name),
+                            None => custom.name.clone(),
                         };
+                        let keywords = format!(
+                            "custom personalizada {} {}",
+                            custom.name,
+                            custom.group.as_deref().unwrap_or("")
+                        );
                         entries.push(PaletteEntry::with_keywords(
-                            custom.name.clone(),
+                            title,
                             &target_subtitle,
-                            &format!("custom personalizada {}", custom.name),
+                            &keywords,
                             "",
                             PaletteCategory::Action,
-                            PaletteAction::RunIntegration(IntegrationAction::Custom {
-                                exe: custom.executable.clone(),
-                                args: integrations::expand_custom_args(
-                                    &custom.arguments,
-                                    custom_path,
-                                    custom_is_dir,
-                                ),
-                                dir: work_dir,
-                            }),
+                            PaletteAction::RunIntegration(integrations::build_custom_action(
+                                custom,
+                                custom_path,
+                                custom_is_dir,
+                                wt_exe.clone(),
+                            )),
                         ));
                     }
                 }
