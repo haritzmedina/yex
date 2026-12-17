@@ -683,10 +683,10 @@ fn real_code_exe_opens_a_folder_on_hidden_desktop() {
 }
 
 #[test]
-#[ignore = "captures v1.2.0 release screenshots and verifies Settings update status"]
-fn capture_v120_screenshots() {
+#[ignore = "captures v1.3.0 release screenshots and verifies Settings update status"]
+fn capture_v130_screenshots() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let sandbox_root = std::env::temp_dir().join(format!("yex_v120_shots_{}", std::process::id()));
+    let sandbox_root = std::env::temp_dir().join(format!("yex_v130_shots_{}", std::process::id()));
     let _ = fs::remove_dir_all(&sandbox_root);
     fs::create_dir_all(&sandbox_root).unwrap();
     fs::write(
@@ -729,7 +729,7 @@ fn capture_v120_screenshots() {
 
     let report = std::env::temp_dir()
         .join("yex_qa_reports")
-        .join("v120-shots");
+        .join("v130-shots");
     fs::create_dir_all(&report).unwrap();
 
     // 1. Dark mode screenshot (README + Store)
@@ -806,5 +806,5 @@ fn capture_v120_screenshots() {
     drop(desktop_thread);
     drop(desktop);
     let _ = fs::remove_dir_all(&sandbox_root);
-    println!("v1.2.0 screenshots captured and Settings verified cleanly.");
+    println!("v1.3.0 screenshots captured and Settings verified cleanly.");
 }

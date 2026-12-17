@@ -21,10 +21,10 @@ fn main() {
         resource.set("CompanyName", "yex");
         resource.set("LegalCopyright", "Copyright © 2026 yex");
         resource.set("OriginalFilename", "yex.exe");
-        resource.set("FileVersion", "1.2.0.0");
-        resource.set("ProductVersion", "1.2.0.0");
-        // 1.2.0.0: versión mayor 1, menor 2, revisión 0 y build 0.
-        let version = 0x0001_0002_0000_0000;
+        resource.set("FileVersion", "1.3.0.0");
+        resource.set("ProductVersion", "1.3.0.0");
+        // 1.3.0.0: versión mayor 1, menor 3, revisión 0 y build 0.
+        let version = 0x0001_0003_0000_0000;
         resource.set_version_info(winresource::VersionInfo::FILEVERSION, version);
         resource.set_version_info(winresource::VersionInfo::PRODUCTVERSION, version);
 

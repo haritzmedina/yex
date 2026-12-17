@@ -3,7 +3,7 @@
 ;   iscc.exe installer\yex.iss
 
 #define MyAppName "yex"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "yex"
 #define MyAppExeName "yex.exe"
 #define MyAppId "{{6E2E0F5A-7B2C-4A91-9D3B-2F6A1C8E4B77}"
@@ -28,8 +28,8 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 CloseApplications=yes
 RestartApplications=yes
-VersionInfoVersion=1.2.0.0
-VersionInfoProductVersion=1.2.0.0
+VersionInfoVersion=1.3.0.0
+VersionInfoProductVersion=1.3.0.0
 VersionInfoDescription=yex Setup
 VersionInfoCompany=yex
 
