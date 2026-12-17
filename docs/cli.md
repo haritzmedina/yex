@@ -1,0 +1,114 @@
+# Command-Line Interface (CLI) Reference
+
+`yex.exe` works both as a native GUI launcher and as a fast, headless CLI tool for PowerShell, CMD, scripts, and AI agents.
+
+When installed via the Microsoft Store (MSIX) or the per-user installer, `yex` is available directly on your `PATH`.
+
+---
+
+## Exit Codes
+
+- `0` — Command succeeded.
+- `1` — Invalid arguments or runtime error (error message printed to `stderr`).
+
+---
+
+## Opening the GUI
+
+```powershell
+# Open in your home folder (or restore last session if restore_session = true)
+yex
+
+# Open a specific folder (relative, absolute, UNC, or smb://)
+yex .
+yex 'E:\Projects\yex'
+yex '\\fileserver\shared'
+yex 'smb://fileserver/shared'
+
+# Pass a file path to open its parent folder with the file selected
+yex '.\Cargo.toml'
+
+# Explorer-compatible /select,<path> syntax
+yex '/select,E:\Projects\yex\Cargo.toml'
+
+# Explicit open subcommand with optional --select
+yex open 'E:\Projects\yex'
+yex open 'E:\Projects\yex' --select 'E:\Projects\yex\Cargo.toml'
+yex open 'E:\Projects\yex' --select='E:\Projects\yex\Cargo.toml'
+```
+
+> Each GUI invocation opens a fresh native `yex` window at the requested target without touching other open windows.
+
+---
+
+## Headless Subcommands
+
+Headless commands attach to the parent console on Windows, write clean text or JSON to `stdout`, and exit immediately without creating a window.
+
+### `yex ls` — List Directory Contents
+
+```powershell
+yex ls [path] [--json] [--hidden] [--sort name|size|date]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `[path]` | `.` | Target directory (supports local, UNC, and `smb://` paths) |
+| `--json` | `false` | Emit structured JSON (`{ path, count, entries: [{ name, path, kind, size, modified, created, relative_location }] }`) |
+| `--hidden` | `false` | Include hidden and system entries |
+| `--sort <key>` / `--sort=<key>` | `name` | `name` (`nombre`), `size` (`tamano`/`tamaño`), or `date` (`fecha`/`modified`) |
+
+### `yex search` — Recursive Search
+
+```powershell
+yex search <root> <pattern> [--json] [--max-results N]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `<root>` | *(required)* | Starting folder |
+| `<pattern>` | *(required)* | Filename pattern (substring or glob, e.g. `"*.rs"`) |
+| `--json` | `false` | Emit structured JSON (`{ root, pattern, count, truncated, errors, entries }`) |
+| `--max-results N` / `--max-results=N` | built-in limit | Maximum number of results (`N > 0`) |
+
+### `yex info` — File or Folder Metadata
+
+```powershell
+yex info <path> [--json]
+```
+
+Emits path, name, kind (`"file"` / `"directory"`), volume (`"local"` / `"network"`), size, timestamps (`created`, `modified`, `accessed` in RFC 3339 UTC for JSON), attributes (`readonly`, `hidden`, `system`), recursive `files`/`folders` counts for directories, and `disk` (`total`, `available`) capacity.
+
+### `yex --help`
+
+```powershell
+yex --help
+yex -h
+yex help
+```
+
+---
+
+## Practical Automation Examples
+
+### PowerShell: Find Largest Files in a Folder
+
+```powershell
+(yex ls . --json --sort size | ConvertFrom-Json).entries |
+    Where-Object kind -eq 'file' |
+    Select-Object -Last 10 name, size
+```
+
+### PowerShell: Recursive Search into JSON Pipeline
+
+```powershell
+$res = yex search 'E:\Projects\yex' '*.rs' --max-results 50 --json | ConvertFrom-Json
+$res.entries | ForEach-Object { $_.path }
+```
+
+### PowerShell Alias to Open Current Directory
+
+```powershell
+# Add to $PROFILE
+function e { param([string]$Path = ".") yex $Path }
+```

@@ -1467,4 +1467,64 @@ mod tests {
             Some(Path::new(r"C:\Program Files\Notepad++\notepad++.exe"))
         );
     }
+
+    #[test]
+    fn documented_toml_examples_deserialize_with_real_config_and_expand_placeholders() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sample_file = Path::new(r"\\?\E:\Projects\My App\README.md");
+        let sample_dir = Path::new(r"\\?\E:\Projects\My App\");
+
+        for rel in [
+            "llms.txt",
+            "docs/configuration.md",
+            "docs/custom-integrations.md",
+        ] {
+            let text = std::fs::read_to_string(root.join(rel))
+                .unwrap_or_else(|err| panic!("failed to read {rel}: {err}"));
+            let mut in_toml = false;
+            let mut current = String::new();
+            let mut block_idx = 0usize;
+
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if !in_toml {
+                    if trimmed == "```toml" {
+                        in_toml = true;
+                        current.clear();
+                    }
+                } else if trimmed == "```" {
+                    in_toml = false;
+                    let cfg: crate::config::Config = toml::from_str(&current).unwrap_or_else(|err| {
+                        panic!("Config failed to deserialize {rel} block #{block_idx}: {err}")
+                    });
+                    for custom in &cfg.custom_integrations {
+                        let (target_path, is_dir) = match custom.target {
+                            crate::config::CustomTarget::File => (sample_file, false),
+                            _ => (sample_dir, true),
+                        };
+                        let IntegrationAction::Custom { command, args, .. } =
+                            build_custom_action(custom, target_path, is_dir, None)
+                        else {
+                            panic!("expected IntegrationAction::Custom");
+                        };
+                        assert!(
+                            !command.contains('{') && !command.contains('}'),
+                            "unexpanded placeholder in command '{command}' ({rel} block #{block_idx})"
+                        );
+                        for arg in &args {
+                            assert!(
+                                !arg.contains('{') && !arg.contains('}'),
+                                "unexpanded placeholder in arg '{arg}' ({rel} block #{block_idx})"
+                            );
+                        }
+                    }
+                    block_idx += 1;
+                } else {
+                    current.push_str(line);
+                    current.push('\n');
+                }
+            }
+            assert!(block_idx > 0, "expected TOML blocks in {rel}");
+        }
+    }
 }

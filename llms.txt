@@ -1,0 +1,251 @@
+# yex — AI Agent Configuration & Automation Reference
+
+> **Note for AI Agents:** This specification is written in concise technical English for maximum accuracy across models. You should always reply to the user in the user's preferred language.
+
+## 1. Overview
+
+`yex` is a fast, native, lightweight file explorer for Windows written in Rust (`0%` idle CPU, zero UI-thread I/O).
+
+User data files live under `%APPDATA%\yex\`:
+- **Configuration:** `%APPDATA%\yex\config.toml`
+- **Persistent recent history:** `%APPDATA%\yex\recent.json` (JSON array of `{ "path": "...", "last_used": <unix_secs>, "is_dir": true|false }`, capped at `500` entries)
+
+---
+
+## 2. Safe Editing Rules for AI Agents
+
+1. **Read before writing:** Always read the entire `%APPDATA%\yex\config.toml` first. Never overwrite, truncate, or drop existing user preferences (`theme`, `favorites`, `integrations`, `columns`, etc.). Append or update only the requested entries.
+2. **Use TOML single-quoted literal strings for Windows paths:** Always wrap Windows paths containing backslashes in single quotes (`'C:\Program Files\...'`), never double quotes (`"..."`), to avoid TOML escape sequence errors (`\U`, `\t`, `\n`, etc.).
+3. **Verify before adding an integration:** Before adding a `[[custom_integrations]]` entry, verify on the user's machine that the executable or URI protocol actually exists:
+   - Check `PATH` (resolving `.exe`, `.cmd`, `.bat`).
+   - Check common Windows locations: `C:\Program Files\nodejs\`, `%APPDATA%\npm`, `%LOCALAPPDATA%\Programs\`, `%USERPROFILE%\.local\bin`, `%USERPROFILE%\.opencode\bin`.
+   - For `kind = "uri"`, verify the protocol handler exists in `HKCU\Software\Classes\<proto>\shell\open\command`, `HKCR\<proto>`, or the installed MSIX package manifest.
+4. **Avoid duplicates:** Check existing `[[custom_integrations]]` entries before appending.
+5. **Apply without restarting:** After saving `config.toml`, tell the user to click **Reload configuration** (*Recargar configuración*) in **Settings → Integrations** to apply changes live without restarting `yex`.
+
+---
+
+## 3. Exact `config.toml` Schema
+
+All keys are optional (missing keys fall back to their defaults). Enums are lowercase / `snake_case`.
+
+| Key | Type | Allowed values / Default |
+|---|---|---|
+| `theme` | string | `"dark"` *(default)*, `"light"`, `"system"` |
+| `language` | string | `"system"` *(default)*, `"en"`, `"es"`, `"eu"`, `"fr"`, `"de"`, `"pt"`, `"it"` |
+| `favorites` | `string[]` | `[]` — Pinned Quick Access folder paths |
+| `show_hidden` | bool | `false` |
+| `show_system` | bool | `false` |
+| `hide_known_extensions` | bool | `false` |
+| `folders_first` | bool | `true` |
+| `view_mode` | string | `"details"` *(default)*, `"list"`, `"small_icons"`, `"large_icons"` |
+| `network_links` | `string[]` | `[]` — Saved UNC network paths in the sidebar |
+| `transfer_details` | bool | `false` — Show speed, ETA, and graph in transfer panel |
+| `auto_check_updates` | bool | `true` |
+| `restore_session` | bool | `false` — Reopen last session tabs when launched without arguments |
+| `last_session_tabs` | `string[]` | `[]` — Managed automatically by `yex` on exit |
+| `persist_recent` | bool | `true` — Persist recent folders/files in `recent.json` |
+| `persist_recent_network` | bool | `false` — Include UNC and `DRIVE_REMOTE` paths in `recent.json` |
+| `recent_retention` | string | `"day"`, `"week"` *(default)*, `"month"` |
+| `custom_integrations` | `table[]` | `[]` — Declarative `[[custom_integrations]]` array |
+
+### `[columns]`
+
+| Key | Type | Default |
+|---|---|---|
+| `size` | bool | `true` |
+| `modified` | bool | `true` |
+| `created` | bool | `false` |
+| `kind` | bool | `false` |
+
+### `[integrations]`
+
+| Key | Type | Default |
+|---|---|---|
+| `terminal` | bool | `true` |
+| `use_windows_terminal` | bool | `true` — Use `wt.exe` when installed for CMD/PowerShell and `kind = "terminal"` |
+
+Each built-in tool table (`[integrations.seven_zip]`, `[integrations.notepad_plus_plus]`, `[integrations.vlc]`, `[integrations.windows_defender]`, `[integrations.vscode]`) has:
+- `enabled: bool` *(default `false`, auto-enabled when detected)*
+- `path: string` *(default `""`, literal Windows path `'...'`)*
+
+*(Note: Google Drive for Desktop is auto-detected from mounted Drive roots and requires no config key. Windows `notepad.exe` is used automatically as a fallback if Notepad++ is not installed.)*
+
+---
+
+## 4. Exact `[[custom_integrations]]` Schema & Placeholders
+
+Deserialization is fault-tolerant: malformed entries or entries with empty `name` or `command` are skipped with a warning without breaking startup.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | *(required)* | Display label in context menu and `Ctrl+K` palette |
+| `enabled` | bool | `true` | Enable/disable without removing the entry |
+| `group` | string (optional) | *(none)* | Entries sharing the same `group` (case-insensitive) are grouped into a single `<group> ▸` submenu in the context menu |
+| `kind` | string | `"executable"` | `"executable"`, `"terminal"`, or `"uri"` |
+| `command` | string | *(required)* | Executable path/name in `PATH` (`executable`/`terminal`), or URI template (`uri`) |
+| `args` | `string[]` | `[]` | Argument list passed directly without shell concatenation (no shell injection) |
+| `target` | string | `"both"` | `"file"`, `"folder"`, `"background"` (folder empty space only), `"folder_or_background"` (1 selected folder or folder background), or `"both"` |
+| `allow_multiple` | bool | `false` | When `false`, hidden if 2+ items are selected |
+| `extensions` | `string[]` | `[]` | Allowed file extensions (case-insensitive, with or without leading `.`, e.g. `["md", "rs"]`); empty = any |
+| `show_in_context_menu` | bool | `true` | Show in right-click context menu |
+| `show_in_palette` | bool | `true` | Show in `Ctrl+K` command palette |
+
+### How `kind` executes
+- `"executable"`: Spawns `command` directly with `args` and working directory `{dir}` on a worker thread (no shell). Placeholders are expanded in `args`.
+- `"terminal"`: Opens a console in `{dir}` (using `wt.exe` if enabled and installed, otherwise `powershell.exe`) running `command` + `args`. Placeholders are expanded in `args`.
+- `"uri"`: Expands placeholders in `command` and opens the resulting URI via Windows Shell (`ShellExecuteExW`) on a worker thread. `args` is ignored.
+
+### Supported Placeholders
+
+All paths are normalized (extended `\\?\` prefix stripped; trailing slashes trimmed except drive roots like `C:\`).
+
+| Placeholder | Value |
+|---|---|
+| `{path}` | Normalized target path (file or folder) |
+| `{dir}` | Target folder itself if folder/background, or parent folder if file |
+| `{name}` | File or folder name (`file_name`) |
+| `{path_unix}` | `{path}` with forward slashes (`/`) |
+| `{dir_unix}` | `{dir}` with forward slashes (`/`) |
+| `{path_url}` | Percent-encoded `{path}` for URI query parameters |
+| `{dir_url}` | Percent-encoded `{dir}` for URI query parameters |
+
+---
+
+## 5. Verified Ready-to-Use Recipes
+
+> Always verify the executable path or URI protocol on the user's machine before writing any recipe into `%APPDATA%\yex\config.toml`.
+
+### OpenCode Desktop (GUI — via executable + deep link or URI)
+
+OpenCode Desktop handles project opening via the `opencode://open-project?directory=<url_encoded_dir>` deep link (both on cold start and when already running).
+
+```toml
+[[custom_integrations]]
+name = "OpenCode"
+group = "Open with AI"
+kind = "executable"
+command = 'C:\Users\USERNAME\AppData\Local\Programs\@opencode-aidesktop\OpenCode.exe'
+args = ["opencode://open-project?directory={dir_url}"]
+target = "folder_or_background"
+show_in_context_menu = true
+show_in_palette = true
+```
+
+Or via the registered `opencode://` URI protocol (portable across user profiles):
+
+```toml
+[[custom_integrations]]
+name = "OpenCode (URI)"
+group = "Open with AI"
+kind = "uri"
+command = "opencode://open-project?directory={dir_url}"
+target = "folder_or_background"
+show_in_context_menu = true
+show_in_palette = true
+```
+
+### OpenCode CLI (v2)
+
+```toml
+[[custom_integrations]]
+name = "OpenCode CLI"
+group = "Open with AI"
+kind = "terminal"
+command = "opencode"
+args = ["{dir}"]
+target = "folder_or_background"
+show_in_context_menu = true
+show_in_palette = true
+```
+
+### Claude Code (CLI) & Claude Desktop (GUI via `claude://`)
+
+```toml
+[[custom_integrations]]
+name = "Claude Code"
+group = "Open with AI"
+kind = "terminal"
+command = "claude"
+args = []
+target = "folder_or_background"
+show_in_context_menu = true
+show_in_palette = true
+
+# Requires the `claude://` protocol handler to be registered on Windows.
+[[custom_integrations]]
+name = "Claude Desktop"
+group = "Open with AI"
+kind = "uri"
+command = "claude://code/new?folder={dir_url}"
+target = "folder_or_background"
+show_in_context_menu = true
+show_in_palette = true
+```
+
+### Codex (CLI) & Codex Desktop (GUI via `codex://`)
+
+```toml
+[[custom_integrations]]
+name = "Codex CLI"
+group = "Open with AI"
+kind = "terminal"
+command = "codex"
+args = ["--cd", "{dir}"]
+target = "folder_or_background"
+show_in_context_menu = true
+show_in_palette = true
+
+# Requires the `codex://` protocol handler to be registered on Windows.
+[[custom_integrations]]
+name = "Codex Desktop"
+group = "Open with AI"
+kind = "uri"
+command = "codex://threads/new?path={dir_url}"
+target = "folder_or_background"
+show_in_context_menu = true
+show_in_palette = true
+```
+
+### Antigravity CLI (`agy`)
+
+```toml
+[[custom_integrations]]
+name = "Antigravity (agy)"
+group = "Open with AI"
+kind = "terminal"
+command = "agy"
+args = []
+target = "folder_or_background"
+show_in_context_menu = true
+show_in_palette = true
+```
+
+### Custom Script / Tool Filtered by Extension
+
+```toml
+[[custom_integrations]]
+name = "Format Markdown"
+kind = "executable"
+command = 'C:\Tools\mdfmt.exe'
+args = ["--write", "{path}"]
+target = "file"
+extensions = ["md", "markdown"]
+allow_multiple = false
+show_in_context_menu = true
+show_in_palette = true
+```
+
+---
+
+## 6. CLI Invocation
+
+`yex.exe` supports both GUI launch and headless CLI commands (exit code `0` on success, `1` on error):
+
+- `yex` — Open GUI in the user's home folder (or restore last session if `restore_session = true`).
+- `yex <path>` — Open GUI at `<path>` (if `<path>` is a file, opens its parent folder and selects the file; also supports `smb://` URLs and Explorer-style `/select,<path>`).
+- `yex open <path> [--select <file>]` — Open GUI at `<path>`, optionally pre-selecting `<file>` (`--select <file>` or `--select=<file>`).
+- `yex ls [path] [--json] [--hidden] [--sort name|size|date]` — List directory contents (defaults to `.` and `--sort name`; `--hidden` includes hidden and system files).
+- `yex search <root> <pattern> [--json] [--max-results N]` — Recursive filename search (`--max-results` must be `> 0`).
+- `yex info <path> [--json]` — Print file/folder metadata, attributes, counts (for folders), volume type (`local`/`network`), and disk free/total space.
+- `yex -h` | `yex --help` | `yex help` — Print CLI usage summary.

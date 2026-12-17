@@ -25,8 +25,8 @@
 - **Blazing fast:** cold start in `<361 ms` on large folders with zero UI-thread I/O.
 - **Zero idle cost:** `0%` CPU at rest, including automatic folder refresh via OS filesystem events.
 - **Titlebar-integrated tabs:** native Windows 11 tab strip in the title bar with Recycle Bin tab and virtual `.zip` browsing.
-- **Power features built in:** quick command palette (`Ctrl+K`), bulk rename (`F2`), smart context menu, recursive search, and preview pane (`Alt+P`).
-- **Native Windows 11 experience:** modern context menu, Windows Quick Access pin sync, SMB/UNC network shares, and system icons.
+- **Power features built in:** contextual command palette (`Ctrl+K`) with 4 terminal profiles (`wt.exe` / Admin), bulk rename (`F2`), smart context menu, recursive search (`Ctrl+Shift+F`), streaming SHA-256 (`Alt+Enter`), persistent recent history (`recent.json`), and preview pane (`Alt+P`).
+- **Native Windows 11 experience:** modern context menu, Windows Quick Access pin sync, Google Drive submenu, SMB/UNC network shares, and declarative `[[custom_integrations]]` in `config.toml`.
 - **7 languages & 100% local:** English, Spanish, Basque, French, German, Portuguese, and Italian — no telemetry, no accounts, no background services.
 
 ## Installation
@@ -50,6 +50,14 @@ Download [`yex-portable.zip`](https://github.com/haritzmedina/yex/releases/lates
 ```powershell
 winget install hmsoft.yex
 ```
+
+## Documentation & Customization
+
+- **[User Guide](docs/guide.md)** — Navigation, `Ctrl+K` command palette, virtual `.zip` & Recycle Bin views, bulk rename, Properties + SHA-256, and full keyboard shortcuts.
+- **[Configuration Reference](docs/configuration.md)** — Complete `config.toml` and `recent.json` reference with live reload.
+- **[Custom Integrations & AI Setup](docs/custom-integrations.md)** — Add declarative `[[custom_integrations]]` (`executable`, `terminal`, `uri`) grouped into submenus, or let your AI agent configure them in one step.
+- **[CLI Reference](docs/cli.md)** — Headless `ls`, `search`, `info` (JSON/text) and GUI launch flags.
+- **[`llms.txt`](llms.txt)** — Compact AI-ready specification so Claude, Codex, OpenCode, or Gemini can customize your `%APPDATA%\yex\config.toml` accurately on the first try.
 
 ## Quick CLI
 
