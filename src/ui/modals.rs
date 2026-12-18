@@ -15,7 +15,7 @@ use crate::bulk_rename::{
     self, BulkNumberFormat, BulkRenameConflict, BulkRenameMode, BulkRenameOptions,
     BulkRenamePreviewRow, BulkRenameSource, BulkRenameStatus,
 };
-use crate::config::{ThemeMode, ViewMode};
+use crate::config::{ColumnWidths, QuickAccessItem, ThemeMode, ViewMode};
 use crate::fs_ops::{
     self, ConflictChoice, ConflictInfo, ConflictResponse, MultiKind, MultiPropertiesData,
     PropertiesData,
@@ -183,6 +183,7 @@ pub(crate) enum Dialog {
     ConfirmTrashEmpty {
         count: usize,
     },
+    ConfirmDefaultExplorer,
 }
 
 pub(crate) enum DialogSubmit {
@@ -193,6 +194,7 @@ pub(crate) enum DialogSubmit {
     ConfirmDelete { paths: Vec<PathBuf> },
     ConfirmTrashPurge { items: Vec<TrashItem> },
     ConfirmTrashEmpty,
+    ConfirmDefaultExplorer,
 }
 
 fn select_name_range(ui: &egui::Ui, response: &egui::Response, text: &str, select_all: bool) {
@@ -271,7 +273,8 @@ impl YexApp {
         let modal = egui::Modal::new(egui::Id::unique("yex_dialog")).show(
             &self.ctx,
             |ui| {
-                ui.set_width(470.0);
+                let max_dialog_w = (self.ctx.content_rect().width() - 32.0).clamp(300.0, 470.0);
+                ui.set_width(max_dialog_w);
                 let mut modal_focus = ModalFocus::default();
 
                 match &mut dialog {
@@ -641,6 +644,34 @@ impl YexApp {
                             }
                         });
                     }
+                    Dialog::ConfirmDefaultExplorer => {
+                        ui.heading(s.dlg_default_explorer_title);
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(s.dlg_default_explorer_warning).size(13.0))
+                                .wrap_mode(TextWrapMode::Wrap),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(s.dlg_default_explorer_revert_note)
+                                    .size(12.0)
+                                    .weak(),
+                            )
+                            .wrap_mode(TextWrapMode::Wrap),
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            let confirm = ui.button(s.dlg_default_explorer_confirm);
+                            modal_focus.set_first(&confirm);
+                            if confirm.clicked() {
+                                submit = Some(DialogSubmit::ConfirmDefaultExplorer);
+                            }
+                            if ui.button(s.cancel).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    }
                 }
                 modal_focus.finish(ui);
             },
@@ -698,6 +729,9 @@ impl YexApp {
             DialogSubmit::ConfirmTrashEmpty => {
                 self.execute_trash_empty();
             }
+            DialogSubmit::ConfirmDefaultExplorer => {
+                self.request_set_default_explorer(true);
+            }
         }
     }
 
@@ -718,6 +752,12 @@ impl YexApp {
         let mut folders_first = self.config.folders_first;
         let mut view_mode = self.config.view_mode;
         let mut columns = self.config.columns;
+        let mut reset_column_widths = false;
+        let mut hidden_quick_access = self.config.hidden_quick_access.clone();
+        let mut default_explorer_toggle = self.default_explorer_enabled;
+        let default_explorer_busy = self.default_explorer_busy;
+        let is_msix = updater::is_packaged_msix();
+        let mut request_default_explorer: Option<bool> = None;
         let mut restore_session = self.config.restore_session;
         let mut persist_recent = self.config.persist_recent;
         let mut persist_recent_network = self.config.persist_recent_network;
@@ -756,8 +796,13 @@ impl YexApp {
         let modal = egui::Modal::new(egui::Id::unique("yex_settings")).show(
             &self.ctx,
             |ui| {
-                ui.set_width(660.0);
-                ui.set_min_height(460.0);
+                let modal_w = (self.ctx.content_rect().width() - 32.0).clamp(340.0, 660.0);
+                let nav_w = if modal_w < 520.0 { 126.0 } else { 165.0 };
+                let content_w = (modal_w - nav_w - 30.0).max(180.0);
+                let modal_h = (self.ctx.content_rect().height() - 60.0).clamp(280.0, 460.0);
+                let body_h = (modal_h - 50.0).max(220.0);
+                ui.set_width(modal_w);
+                ui.set_min_height(modal_h);
                 let mut modal_focus = ModalFocus::default();
 
                 ui.horizontal(|ui| {
@@ -776,7 +821,7 @@ impl YexApp {
 
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(165.0, 410.0),
+                        Vec2::new(nav_w, body_h),
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             for (value, icon, label) in [
@@ -820,12 +865,12 @@ impl YexApp {
                     );
                     ui.separator();
                     ui.allocate_ui_with_layout(
-                        Vec2::new(445.0, 410.0),
+                        Vec2::new(content_w, body_h),
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             egui::ScrollArea::vertical()
                                 .id_salt("yex_settings_content")
-                                .max_height(410.0)
+                                .max_height(body_h)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     match section {
@@ -1168,7 +1213,7 @@ impl YexApp {
                                                     ui,
                                                     s.col_kind,
                                                     s.settings_col_kind_desc,
-                                                    false,
+                                                    true,
                                                     |ui| {
                                                         Self::toggle_switch(
                                                             ui,
@@ -1177,6 +1222,11 @@ impl YexApp {
                                                         );
                                                     },
                                                 );
+                                                ui.horizontal(|ui| {
+                                                    if ui.button(s.col_reset_widths).clicked() {
+                                                        reset_column_widths = true;
+                                                    }
+                                                });
                                             });
                                         }
                                         SettingsSection::Integrations => {
@@ -1308,7 +1358,7 @@ impl YexApp {
                                                     ui,
                                                     s.settings_use_wt,
                                                     s.settings_use_wt_desc,
-                                                    false,
+                                                    true,
                                                     |ui| {
                                                         Self::toggle_switch(
                                                             ui,
@@ -1317,6 +1367,30 @@ impl YexApp {
                                                         );
                                                     },
                                                 );
+                                                let prev_default = default_explorer_toggle;
+                                                ui.add_enabled_ui(!is_msix && !default_explorer_busy, |ui| {
+                                                    Self::settings_row(
+                                                        ui,
+                                                        s.settings_default_explorer,
+                                                        if is_msix {
+                                                            s.settings_default_explorer_msix_note
+                                                        } else {
+                                                            s.settings_default_explorer_desc
+                                                        },
+                                                        false,
+                                                        |ui| {
+                                                            Self::toggle_switch(
+                                                                ui,
+                                                                &mut default_explorer_toggle,
+                                                                lang,
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                if default_explorer_toggle != prev_default && !is_msix {
+                                                    request_default_explorer =
+                                                        Some(default_explorer_toggle);
+                                                }
                                             });
 
                                             if !custom_integrations.is_empty() {
@@ -1594,6 +1668,54 @@ impl YexApp {
                                                     .size(16.0),
                                             );
                                             ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new(s.settings_quick_access_defaults)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .weak(),
+                                            );
+                                            ui.add_space(4.0);
+                                            card_frame(dark_mode).show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                let items = [
+                                                    (QuickAccessItem::Home, s.sidebar_home),
+                                                    (QuickAccessItem::Desktop, s.sidebar_desktop),
+                                                    (QuickAccessItem::Downloads, s.sidebar_downloads),
+                                                    (QuickAccessItem::Documents, s.sidebar_documents),
+                                                    (QuickAccessItem::Pictures, s.sidebar_pictures),
+                                                    (QuickAccessItem::Music, s.sidebar_music),
+                                                    (QuickAccessItem::Videos, s.sidebar_videos),
+                                                    (QuickAccessItem::RecycleBin, s.sidebar_trash),
+                                                ];
+                                                let total = items.len();
+                                                for (idx, (item, label)) in items.into_iter().enumerate() {
+                                                    let mut visible = !hidden_quick_access.contains(&item);
+                                                    let prev = visible;
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(RichText::new(label).size(13.0));
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                Self::toggle_switch(ui, &mut visible, lang);
+                                                            },
+                                                        );
+                                                    });
+                                                    if visible != prev {
+                                                        if visible {
+                                                            hidden_quick_access.retain(|x| *x != item);
+                                                        } else if !hidden_quick_access.contains(&item) {
+                                                            hidden_quick_access.push(item);
+                                                        }
+                                                    }
+                                                    if idx + 1 < total {
+                                                        ui.add_space(2.0);
+                                                        ui.separator();
+                                                        ui.add_space(2.0);
+                                                    }
+                                                }
+                                            });
+
+                                            ui.add_space(10.0);
                                             card_frame(dark_mode).show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
                                                 ui.horizontal(|ui| {
@@ -1860,12 +1982,31 @@ impl YexApp {
 
         if view_mode != self.config.view_mode {
             self.config.view_mode = view_mode;
+            self.thumbnails.cancel_pending();
             changed = true;
         }
 
         if columns != self.config.columns {
             self.config.columns = columns;
             changed = true;
+        }
+
+        if reset_column_widths {
+            self.config.column_widths = ColumnWidths::default();
+            changed = true;
+        }
+
+        if hidden_quick_access != self.config.hidden_quick_access {
+            self.config.hidden_quick_access = hidden_quick_access;
+            changed = true;
+        }
+
+        if let Some(enable) = request_default_explorer {
+            if enable {
+                self.dialog = Some(Dialog::ConfirmDefaultExplorer);
+            } else {
+                self.request_set_default_explorer(false);
+            }
         }
 
         if restore_session != self.config.restore_session {

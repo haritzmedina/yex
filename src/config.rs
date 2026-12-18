@@ -29,14 +29,120 @@ pub enum ViewMode {
     List,
     SmallIcons,
     LargeIcons,
+    #[serde(alias = "extra_large_icons")]
+    GiantIcons,
 }
 
 impl ViewMode {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Details,
         Self::List,
         Self::SmallIcons,
         Self::LargeIcons,
+        Self::GiantIcons,
+    ];
+
+    /// Sube un nivel en la escala ordenada de vistas (`Detalles` → `Iconos gigantes`).
+    pub const fn zoom_in(self) -> Self {
+        match self {
+            Self::Details => Self::List,
+            Self::List => Self::SmallIcons,
+            Self::SmallIcons => Self::LargeIcons,
+            Self::LargeIcons | Self::GiantIcons => Self::GiantIcons,
+        }
+    }
+
+    /// Baja un nivel en la escala ordenada de vistas (`Iconos gigantes` → `Detalles`).
+    pub const fn zoom_out(self) -> Self {
+        match self {
+            Self::Details | Self::List => Self::Details,
+            Self::SmallIcons => Self::List,
+            Self::LargeIcons => Self::SmallIcons,
+            Self::GiantIcons => Self::LargeIcons,
+        }
+    }
+
+    /// Dimensión máxima de miniatura solicitada al worker para este modo de vista.
+    pub const fn thumbnail_size(self) -> Option<u32> {
+        match self {
+            Self::Details | Self::List => None,
+            Self::SmallIcons => Some(96),
+            Self::LargeIcons => Some(160),
+            Self::GiantIcons => Some(256),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnWidths {
+    pub name: f32,
+    pub size: f32,
+    pub modified: f32,
+    pub created: f32,
+    pub kind: f32,
+}
+
+impl Default for ColumnWidths {
+    fn default() -> Self {
+        Self {
+            name: 340.0,
+            size: 110.0,
+            modified: 190.0,
+            created: 190.0,
+            kind: 130.0,
+        }
+    }
+}
+
+impl ColumnWidths {
+    pub const MIN_NAME: f32 = 120.0;
+    pub const MAX_NAME: f32 = 960.0;
+    pub const MIN_SIZE: f32 = 70.0;
+    pub const MAX_SIZE: f32 = 260.0;
+    pub const MIN_DATE: f32 = 110.0;
+    pub const MAX_DATE: f32 = 340.0;
+    pub const MIN_KIND: f32 = 80.0;
+    pub const MAX_KIND: f32 = 320.0;
+
+    pub fn clamped(self) -> Self {
+        Self {
+            name: self.name.clamp(Self::MIN_NAME, Self::MAX_NAME),
+            size: self.size.clamp(Self::MIN_SIZE, Self::MAX_SIZE),
+            modified: self.modified.clamp(Self::MIN_DATE, Self::MAX_DATE),
+            created: self.created.clamp(Self::MIN_DATE, Self::MAX_DATE),
+            kind: self.kind.clamp(Self::MIN_KIND, Self::MAX_KIND),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickAccessItem {
+    Home,
+    Desktop,
+    Downloads,
+    Documents,
+    Pictures,
+    Music,
+    Videos,
+    RecycleBin,
+}
+
+impl QuickAccessItem {
+    pub const ALL: [Self; 8] = [
+        Self::Home,
+        Self::Desktop,
+        Self::Downloads,
+        Self::Documents,
+        Self::Pictures,
+        Self::Music,
+        Self::Videos,
+        Self::RecycleBin,
     ];
 }
 
@@ -229,6 +335,8 @@ pub struct Config {
     pub folders_first: bool,
     pub view_mode: ViewMode,
     pub columns: ColumnSettings,
+    pub column_widths: ColumnWidths,
+    pub hidden_quick_access: Vec<QuickAccessItem>,
     pub integrations: IntegrationsConfig,
     /// Enlaces de red guardados manualmente en la barra lateral.
     pub network_links: Vec<PathBuf>,
@@ -263,6 +371,8 @@ impl Default for Config {
             folders_first: true,
             view_mode: ViewMode::Details,
             columns: ColumnSettings::default(),
+            column_widths: ColumnWidths::default(),
+            hidden_quick_access: Vec::new(),
             integrations: IntegrationsConfig::default(),
             network_links: Vec::new(),
             transfer_details: false,
@@ -278,6 +388,25 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn is_quick_access_visible(&self, item: QuickAccessItem) -> bool {
+        !self.hidden_quick_access.contains(&item)
+    }
+
+    #[cfg(test)]
+    pub fn set_quick_access_visible(&mut self, item: QuickAccessItem, visible: bool) {
+        if visible {
+            self.hidden_quick_access.retain(|candidate| *candidate != item);
+        } else if !self.hidden_quick_access.contains(&item) {
+            self.hidden_quick_access.push(item);
+        }
+    }
+
+    pub fn all_quick_access_hidden(&self) -> bool {
+        QuickAccessItem::ALL
+            .iter()
+            .all(|item| self.hidden_quick_access.contains(item))
+    }
+
     pub fn load() -> Self {
         let path = config_path();
         let Ok(text) = fs::read_to_string(&path) else {
@@ -468,6 +597,14 @@ mod tests {
                 created: true,
                 kind: true,
             },
+            column_widths: ColumnWidths {
+                name: 420.0,
+                size: 130.0,
+                modified: 210.0,
+                created: 185.0,
+                kind: 145.0,
+            },
+            hidden_quick_access: vec![QuickAccessItem::Music, QuickAccessItem::RecycleBin],
             integrations: IntegrationsConfig {
                 seven_zip: IntegrationEntry {
                     enabled: true,
@@ -591,5 +728,81 @@ command = "claude://code/new?folder={path_url}"
         assert_eq!(second.name, "Abrir URI");
         assert_eq!(second.kind, CustomIntegrationKind::Uri);
         assert_eq!(second.target, CustomTarget::Both);
+    }
+
+    #[test]
+    fn view_mode_migration_and_zoom_progression_cover_all_five_modes() {
+        for (raw, expected) in [
+            ("details", ViewMode::Details),
+            ("list", ViewMode::List),
+            ("small_icons", ViewMode::SmallIcons),
+            ("large_icons", ViewMode::LargeIcons),
+            ("giant_icons", ViewMode::GiantIcons),
+            ("extra_large_icons", ViewMode::GiantIcons),
+        ] {
+            let cfg: Config =
+                toml::from_str(&format!("view_mode = \"{raw}\"")).expect("deserializar view_mode");
+            assert_eq!(cfg.view_mode, expected);
+        }
+
+        let mut mode = ViewMode::Details;
+        let expected_up = [
+            ViewMode::List,
+            ViewMode::SmallIcons,
+            ViewMode::LargeIcons,
+            ViewMode::GiantIcons,
+            ViewMode::GiantIcons,
+        ];
+        for target in expected_up {
+            mode = mode.zoom_in();
+            assert_eq!(mode, target);
+        }
+
+        let expected_down = [
+            ViewMode::LargeIcons,
+            ViewMode::SmallIcons,
+            ViewMode::List,
+            ViewMode::Details,
+            ViewMode::Details,
+        ];
+        for target in expected_down {
+            mode = mode.zoom_out();
+            assert_eq!(mode, target);
+        }
+    }
+
+    #[test]
+    fn column_widths_persist_clamp_and_reset() {
+        let mut widths = ColumnWidths {
+            name: 40.0,
+            size: 500.0,
+            modified: 205.0,
+            created: 190.0,
+            kind: 10.0,
+        }
+        .clamped();
+        assert_eq!(widths.name, ColumnWidths::MIN_NAME);
+        assert_eq!(widths.size, ColumnWidths::MAX_SIZE);
+        assert_eq!(widths.modified, 205.0);
+        assert_eq!(widths.kind, ColumnWidths::MIN_KIND);
+
+        widths.reset();
+        assert_eq!(widths, ColumnWidths::default());
+    }
+
+    #[test]
+    fn hidden_quick_access_toggles_and_detects_all_hidden() {
+        let mut cfg = Config::default();
+        assert!(!cfg.all_quick_access_hidden());
+        for item in QuickAccessItem::ALL {
+            assert!(cfg.is_quick_access_visible(item));
+            cfg.set_quick_access_visible(item, false);
+            assert!(!cfg.is_quick_access_visible(item));
+        }
+        assert!(cfg.all_quick_access_hidden());
+
+        cfg.set_quick_access_visible(QuickAccessItem::Downloads, true);
+        assert!(!cfg.all_quick_access_hidden());
+        assert!(cfg.is_quick_access_visible(QuickAccessItem::Downloads));
     }
 }

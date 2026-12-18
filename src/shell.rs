@@ -922,6 +922,250 @@ pub fn open_uri(uri: &str) -> Result<(), String> {
     open::that(uri).map_err(|err| format!("No se pudo abrir «{uri}»: {err}"))
 }
 
+pub(crate) const DEFAULT_EXPLORER_VERB: &str = "yex_default";
+const DEFAULT_EXPLORER_ROOTS: [&str; 2] = [
+    r"Software\Classes\Directory\shell",
+    r"Software\Classes\Drive\shell",
+];
+
+#[cfg(windows)]
+struct OwnedHkey(windows_sys::Win32::System::Registry::HKEY);
+
+#[cfg(windows)]
+impl Drop for OwnedHkey {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` es un `HKEY` abierto propiedad exclusiva de `OwnedHkey`.
+            unsafe {
+                windows_sys::Win32::System::Registry::RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+/// Comprueba en `HKCU` si `yex` está configurado como explorador de carpetas predeterminado.
+#[cfg(windows)]
+pub fn is_default_folder_explorer() -> bool {
+    if crate::updater::is_packaged_msix() {
+        return false;
+    }
+    read_hkcu_default_value(DEFAULT_EXPLORER_ROOTS[0])
+        .is_some_and(|value| value.eq_ignore_ascii_case(DEFAULT_EXPLORER_VERB))
+}
+
+#[cfg(not(windows))]
+pub fn is_default_folder_explorer() -> bool {
+    false
+}
+
+/// Activa o desactiva `yex` como explorador de carpetas predeterminado usando únicamente
+/// claves por usuario en `HKCU\Software\Classes\Directory\shell` y `Drive\shell`.
+#[cfg(windows)]
+pub fn set_default_folder_explorer(enabled: bool) -> Result<(), String> {
+    if crate::updater::is_packaged_msix() {
+        return Err(
+            "Esta opción solo está disponible en el instalador estándar o la versión portable."
+                .to_owned(),
+        );
+    }
+
+    if enabled {
+        let exe = std::env::current_exe()
+            .map_err(|err| format!("No se pudo localizar el ejecutable actual: {err}"))?;
+        let exe_str = exe.to_string_lossy();
+        let command = format!("\"{exe_str}\" \"%1\"");
+        let icon = format!("{exe_str},0");
+
+        for root in DEFAULT_EXPLORER_ROOTS {
+            let verb_key = format!(r"{root}\{DEFAULT_EXPLORER_VERB}");
+            let cmd_key = format!(r"{verb_key}\command");
+            write_hkcu_string(&verb_key, None, "Open with yex")?;
+            write_hkcu_string(&verb_key, Some("Icon"), &icon)?;
+            write_hkcu_string(&cmd_key, None, &command)?;
+            write_hkcu_string(root, None, DEFAULT_EXPLORER_VERB)?;
+        }
+    } else {
+        for root in DEFAULT_EXPLORER_ROOTS {
+            let verb_key = format!(r"{root}\{DEFAULT_EXPLORER_VERB}");
+            delete_hkcu_tree(&verb_key);
+            if read_hkcu_default_value(root)
+                .is_some_and(|val| val.eq_ignore_ascii_case(DEFAULT_EXPLORER_VERB))
+            {
+                let _ = delete_hkcu_default_value(root);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_default_folder_explorer(_enabled: bool) -> Result<(), String> {
+    Err("Solo disponible en Windows.".to_owned())
+}
+
+#[cfg(windows)]
+fn read_hkcu_default_value(subkey: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ, RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    let wide_subkey = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: `wide_subkey` es UTF-16 terminado en nulo y `hkey` es un puntero de salida válido.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            wide_subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return None;
+    }
+    let guard = OwnedHkey(hkey);
+
+    let mut value_type = 0u32;
+    let mut byte_len = 0u32;
+    // SAFETY: Consulta de tamaño con buffer nulo sobre un `HKEY` válido.
+    let status = unsafe {
+        RegQueryValueExW(
+            guard.0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut value_type,
+            std::ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if status != ERROR_SUCCESS || value_type != REG_SZ || byte_len == 0 || byte_len > 4096 {
+        return None;
+    }
+
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let mut actual_len = u32::try_from(buf.len() * 2).unwrap_or(0);
+    // SAFETY: `buf` tiene capacidad exacta `actual_len` bytes para recibir la cadena UTF-16.
+    let status = unsafe {
+        RegQueryValueExW(
+            guard.0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut value_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut actual_len,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let units = (actual_len as usize / 2).min(buf.len());
+    let trimmed = buf[..units]
+        .iter()
+        .position(|&ch| ch == 0)
+        .unwrap_or(units);
+    Some(String::from_utf16_lossy(&buf[..trimmed]))
+}
+
+#[cfg(windows)]
+fn write_hkcu_string(subkey: &str, name: Option<&str>, value: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCreateKeyExW,
+        RegSetValueExW,
+    };
+
+    let wide_subkey = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: `wide_subkey` es UTF-16 terminado en nulo y `hkey` se envuelve en `OwnedHkey`.
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            wide_subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return Err(format!("No se pudo abrir la clave HKCU\\{subkey} (código {status})."));
+    }
+    let guard = OwnedHkey(hkey);
+
+    let wide_name = name.map(to_wide);
+    let name_ptr = wide_name
+        .as_ref()
+        .map_or(std::ptr::null(), |buf| buf.as_ptr());
+    let wide_value = to_wide(value);
+    let byte_len = u32::try_from(wide_value.len() * 2).unwrap_or(0);
+    // SAFETY: `wide_value` es UTF-16 terminado en nulo y `byte_len` coincide con su longitud en bytes.
+    let status = unsafe {
+        RegSetValueExW(
+            guard.0,
+            name_ptr,
+            0,
+            REG_SZ,
+            wide_value.as_ptr().cast::<u8>(),
+            byte_len,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "No se pudo escribir el valor en HKCU\\{subkey} (código {status})."
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_hkcu_tree(subkey: &str) {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+
+    let wide_subkey = to_wide(subkey);
+    // SAFETY: `wide_subkey` es UTF-16 terminado en nulo bajo `HKEY_CURRENT_USER`.
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, wide_subkey.as_ptr());
+    }
+}
+
+#[cfg(windows)]
+fn delete_hkcu_default_value(subkey: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, RegDeleteValueW, RegOpenKeyExW,
+    };
+
+    let wide_subkey = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: `wide_subkey` es UTF-16 terminado en nulo y `hkey` se envuelve en `OwnedHkey`.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            wide_subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return Ok(());
+    }
+    let guard = OwnedHkey(hkey);
+    // SAFETY: `guard.0` es un `HKEY` válido con `KEY_SET_VALUE`; `null` elimina el valor `(Default)`.
+    let status = unsafe { RegDeleteValueW(guard.0, std::ptr::null()) };
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "No se pudo restaurar el valor predeterminado en HKCU\\{subkey} (código {status})."
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

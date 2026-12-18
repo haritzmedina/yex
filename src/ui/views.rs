@@ -4,13 +4,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Layout, Margin, Modifiers, RichText, Sense, Stroke, Vec2,
+    self, Align, Align2, Color32, CursorIcon, FontId, Layout, Margin, Modifiers, RichText, Sense,
+    Stroke, Vec2,
 };
 use egui_extras::{Column, TableBuilder};
 
 use crate::app::YexApp;
 use crate::archive::ArchiveEntry;
-use crate::config::{ColumnSettings, ViewMode};
+use crate::config::{ColumnSettings, ColumnWidths, ViewMode};
 use crate::fs_ops::EntryInfo;
 use crate::i18n::Lang;
 use crate::integrations::{self, AvailableIntegrations, IntegrationAction, TerminalShell};
@@ -824,6 +825,7 @@ impl YexApp {
         let hide_known_extensions = self.config.hide_known_extensions;
         let view_mode = self.config.view_mode;
         let columns = self.config.columns;
+        let column_widths = self.config.column_widths;
         let pinned_keys = self.pinned_path_keys();
         let integrations = self.available_integrations.clone();
         let tab_options = TabUiOptions {
@@ -831,6 +833,7 @@ impl YexApp {
             hide_known_extensions,
             view_mode,
             columns: &columns,
+            column_widths,
             pinned: &pinned_keys,
             integrations: &integrations,
             lang: self.lang,
@@ -840,16 +843,61 @@ impl YexApp {
         let dark_mode = self.dark_mode;
         let content = content_bg(dark_mode);
         let mut action: Option<TabAction> = None;
+        let mut zoom_steps: i32 = 0;
 
-        egui::CentralPanel::default()
+        let panel_resp = egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(content)
                     .inner_margin(Margin::symmetric(6, 6)),
             )
             .show(ui, |ui| {
+                let area_rect = ui.available_rect_before_wrap();
+                let can_zoom_view = !self.overlay_open()
+                    && !self.active().is_recycle_bin()
+                    && !self.active().is_archive();
+                if can_zoom_view {
+                    let pointer_in_area = ui.ctx().input(|input| {
+                        input
+                            .pointer
+                            .hover_pos()
+                            .is_some_and(|pos| area_rect.contains(pos))
+                    });
+                    if pointer_in_area {
+                        let delta_y = ui.ctx().input_mut(|input| {
+                            if !input.modifiers.ctrl {
+                                return 0.0_f32;
+                            }
+                            let mut sum = 0.0_f32;
+                            input.events.retain(|event| match event {
+                                egui::Event::MouseWheel { delta, .. } => {
+                                    sum += delta.y;
+                                    false
+                                }
+                                egui::Event::Zoom(factor) if (*factor - 1.0).abs() > 0.001 => {
+                                    sum += if *factor > 1.0 { 1.0 } else { -1.0 };
+                                    false
+                                }
+                                _ => true,
+                            });
+                            sum
+                        });
+                        if delta_y > 0.0 {
+                            zoom_steps = 1;
+                        } else if delta_y < 0.0 {
+                            zoom_steps = -1;
+                        }
+                    }
+                }
                 action = self.show_pane(ui, self.active_tab, &tab_options);
             });
+        let _ = panel_resp;
+
+        if zoom_steps > 0 {
+            self.step_view_mode(true);
+        } else if zoom_steps < 0 {
+            self.step_view_mode(false);
+        }
 
         if let Some(action) = action {
             self.handle_tab_action_for(self.active_tab, action);
@@ -1895,8 +1943,9 @@ impl Tab {
         match options.view_mode {
             ViewMode::Details => self.show_table(ui, options, thumbnails),
             ViewMode::List => self.show_list(ui, options, thumbnails),
-            ViewMode::SmallIcons => self.show_icons(ui, options, thumbnails, false),
-            ViewMode::LargeIcons => self.show_icons(ui, options, thumbnails, true),
+            ViewMode::SmallIcons | ViewMode::LargeIcons | ViewMode::GiantIcons => {
+                self.show_icons(ui, options, thumbnails, options.view_mode)
+            }
         }
     }
 
@@ -1980,139 +2029,97 @@ impl Tab {
         let kind_sort = (self.sort_column == SortColumn::Kind).then_some(self.sort_ascending);
         let columns = *options.columns;
         let mut pending_columns: Option<ColumnSettings> = None;
+        let mut next_widths = options.column_widths.clamped();
+        let mut widths_changed = false;
+        let mut reset_widths = false;
+
         let content_rect = ui.available_rect_before_wrap();
         let mut item_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
         let selection_fill = ui.visuals().selection.bg_fill;
         let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
-        let table_clip = ui.clip_rect();
-        let table_left = content_rect.left();
-        let table_right = content_rect.right();
+        let sep_color = border_color(ui.visuals().dark_mode);
+        let accent = ui.visuals().hyperlink_color;
 
         let entries = if search_active {
             &self.search.results
         } else {
             &self.entries
         };
-        let scroll_row = if self.scroll_to_selected {
-            self.anchor.as_ref().and_then(|anchor| {
-                self.visible.iter().position(|&index| {
-                    entries
-                        .get(index)
-                        .is_some_and(|entry| &entry.path == anchor)
-                })
-            })
-        } else {
-            None
-        };
+        let row_height = if search_active { 36.0 } else { ROW_HEIGHT };
+        let scroll_offset = self.scroll_offset_for_row(row_height);
         let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
+        let collect_marquee_rects = self.marquee.is_some()
+            || ui.input(|input| input.pointer.primary_pressed() || input.pointer.primary_down());
 
-        let collect_marquee_rects =
-            self.marquee.is_some() || ui.input(|input| input.pointer.primary_pressed() || input.pointer.primary_down());
-        let mut table = TableBuilder::new(ui)
-            .id_salt((
-                "yex_table",
-                self.id,
-                search_active,
-                columns.size,
-                columns.modified,
-                columns.created,
-                columns.kind,
-            ))
-            .striped(false)
-            .resizable(true)
-            .sense(Sense::click_and_drag())
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .cell_margin(Margin::symmetric(8, 3))
-            .auto_shrink([false, false])
-            .min_scrolled_height(0.0)
-            .column(
-                Column::remainder()
-                    .at_least(if compact { 120.0 } else { 220.0 })
-                    .clip(true),
-            );
+        // Columnas activas compartidas exactamente entre cabecera y filas virtualizadas.
+        let mut active_cols: Vec<(SortColumn, f32)> = Vec::with_capacity(5);
+        active_cols.push((SortColumn::Name, next_widths.name));
         if columns.size {
-            table = table.column(
-                Column::initial(if compact { 80.0 } else { 110.0 }).at_least(if compact {
-                    65.0
-                } else {
-                    90.0
-                }),
-            );
+            active_cols.push((SortColumn::Size, next_widths.size));
         }
         if columns.modified {
-            table = table.column(
-                Column::initial(if compact { 150.0 } else { 230.0 }).at_least(if compact {
-                    110.0
-                } else {
-                    190.0
-                }),
-            );
+            active_cols.push((SortColumn::Modified, next_widths.modified));
         }
         if columns.created {
-            table = table.column(
-                Column::initial(if compact { 150.0 } else { 230.0 }).at_least(if compact {
-                    110.0
-                } else {
-                    190.0
-                }),
-            );
+            active_cols.push((SortColumn::Created, next_widths.created));
         }
         if columns.kind {
-            table = table.column(
-                Column::initial(if compact { 90.0 } else { 130.0 }).at_least(if compact {
-                    70.0
-                } else {
-                    100.0
-                }),
-            );
+            active_cols.push((SortColumn::Kind, next_widths.kind));
         }
 
-        if scroll_to_top {
-            table = table.vertical_scroll_offset(0.0);
-        } else if let Some(row) = scroll_row {
-            table = table.scroll_to_row(row, Some(Align::Center));
-        }
+        let other_cols_sum: f32 = active_cols.iter().skip(1).map(|(_, w)| *w).sum();
+        let viewport_w = content_rect.width().max(200.0);
+        // Si la tabla es más estrecha que el viewport, ampliamos Nombre visualmente para llenar el ancho
+        // sin alterar el valor persistido hasta que el usuario arrastre el separador.
+        let render_name_w = next_widths
+            .name
+            .max((viewport_w - other_cols_sum - 14.0).max(ColumnWidths::MIN_NAME));
+        active_cols[0].1 = render_name_w;
+        let total_table_w: f32 = active_cols.iter().map(|(_, w)| *w).sum::<f32>().max(viewport_w);
 
         let visible = &self.visible;
         let selected = &self.selected;
         let current_dir = self.current_dir().map(Path::to_path_buf)?;
-        let row_height = if search_active { 36.0 } else { ROW_HEIGHT };
-
         let s = options.lang.strings();
-        table
-            .header(HEADER_HEIGHT, |mut header| {
-                header.col(|ui| {
-                    if sort_header(
-                        ui,
-                        s.col_name,
-                        name_sort,
-                        false,
-                        columns,
-                        options.lang,
-                        &mut pending_columns,
-                    ) {
-                        sort_click = Some(SortColumn::Name);
-                    }
-                });
-                if columns.size {
-                    header.col(|ui| {
-                        if sort_header(
-                            ui,
-                            s.col_size,
-                            size_sort,
-                            true,
-                            columns,
-                            options.lang,
-                            &mut pending_columns,
-                        ) {
-                            sort_click = Some(SortColumn::Size);
-                        }
-                    });
-                }
-                if columns.modified {
-                    header.col(|ui| {
-                        if sort_header(
-                            ui,
+
+        egui::ScrollArea::horizontal()
+            .id_salt(("yex_table_hscroll", self.id, search_active))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(total_table_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                // --- Cabecera fija sincronizada con los anchos exactos ---
+                let (header_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(total_table_w, HEADER_HEIGHT),
+                    Sense::hover(),
+                );
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(header_rect.left(), header_rect.bottom() - 0.5),
+                        egui::pos2(header_rect.right(), header_rect.bottom() - 0.5),
+                    ],
+                    Stroke::new(1.0, sep_color),
+                );
+
+                let mut col_x = header_rect.left();
+                for &(col, col_w) in &active_cols {
+                    let cell_rect = egui::Rect::from_min_size(
+                        egui::pos2(col_x, header_rect.top()),
+                        Vec2::new(col_w, HEADER_HEIGHT),
+                    );
+                    let inner_rect = cell_rect.shrink2(Vec2::new(8.0, 2.0));
+                    let mut cell_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(inner_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    cell_ui.set_clip_rect(cell_rect);
+
+                    let (label, sorted, right_aligned) = match col {
+                        SortColumn::Name => (s.col_name, name_sort, false),
+                        SortColumn::Size => (s.col_size, size_sort, true),
+                        SortColumn::Modified => (
                             if compact {
                                 s.col_modified_short
                             } else {
@@ -2120,18 +2127,8 @@ impl Tab {
                             },
                             modified_sort,
                             true,
-                            columns,
-                            options.lang,
-                            &mut pending_columns,
-                        ) {
-                            sort_click = Some(SortColumn::Modified);
-                        }
-                    });
-                }
-                if columns.created {
-                    header.col(|ui| {
-                        if sort_header(
-                            ui,
+                        ),
+                        SortColumn::Created => (
                             if compact {
                                 s.col_created_short
                             } else {
@@ -2139,226 +2136,321 @@ impl Tab {
                             },
                             created_sort,
                             true,
-                            columns,
-                            options.lang,
-                            &mut pending_columns,
-                        ) {
-                            sort_click = Some(SortColumn::Created);
-                        }
-                    });
-                }
-                if columns.kind {
-                    header.col(|ui| {
-                        if sort_header(
-                            ui,
-                            s.col_kind,
-                            kind_sort,
-                            false,
-                            columns,
-                            options.lang,
-                            &mut pending_columns,
-                        ) {
-                            sort_click = Some(SortColumn::Kind);
-                        }
-                    });
-                }
-            })
-            .body(|body| {
-                body.rows(row_height, visible.len(), |mut row| {
-                    let visible_position = row.index();
-                    let Some(entry) = visible
-                        .get(visible_position)
-                        .and_then(|&index| entries.get(index))
-                    else {
-                        return;
+                        ),
+                        SortColumn::Kind => (s.col_kind, kind_sort, false),
                     };
 
-                    let display_name =
-                        display_file_name(&entry.name, entry.is_dir, options.hide_known_extensions);
-                    let is_selected = selected.contains(&entry.path);
+                    if sort_header(
+                        &mut cell_ui,
+                        label,
+                        sorted,
+                        right_aligned,
+                        columns,
+                        options.lang,
+                        &mut pending_columns,
+                        &mut reset_widths,
+                    ) {
+                        sort_click = Some(col);
+                    }
 
-                    row.col(|ui| {
-                        let row_rect = egui::Rect::from_min_max(
-                            egui::pos2(table_left + 2.0, ui.max_rect().top() + 1.0),
-                            egui::pos2(table_right - 2.0, ui.max_rect().bottom() - 1.0),
+                    // Separador arrastrable en el borde derecho de cada columna.
+                    let handle_x = cell_rect.right();
+                    let handle_rect = egui::Rect::from_min_max(
+                        egui::pos2(handle_x - 4.0, header_rect.top() + 2.0),
+                        egui::pos2(handle_x + 4.0, header_rect.bottom() - 2.0),
+                    );
+                    let handle_id = ui.scope_id().with(("yex_col_resize", self.id, col));
+                    let handle_resp = ui.interact(handle_rect, handle_id, Sense::click_and_drag());
+                    let handle_resp = handle_resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
+                    let line_color = if handle_resp.dragged() || handle_resp.hovered() {
+                        accent
+                    } else {
+                        sep_color.gamma_multiply(0.65)
+                    };
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(handle_x - 0.5, header_rect.top() + 5.0),
+                            egui::pos2(handle_x - 0.5, header_rect.bottom() - 5.0),
+                        ],
+                        Stroke::new(if handle_resp.dragged() { 2.0 } else { 1.0 }, line_color),
+                    );
+
+                    if handle_resp.double_clicked() {
+                        let autofit = autofit_column_width(
+                            ui,
+                            col,
+                            visible,
+                            entries,
+                            options.hide_known_extensions,
+                            options.lang,
                         );
+                        set_column_width(&mut next_widths, col, autofit);
+                        widths_changed = true;
+                    } else if handle_resp.dragged() {
+                        let delta_x = handle_resp.drag_delta().x;
+                        if delta_x.abs() > 0.01 {
+                            let base_w = if col == SortColumn::Name {
+                                col_w
+                            } else {
+                                get_column_width(next_widths, col)
+                            };
+                            set_column_width(&mut next_widths, col, base_w + delta_x);
+                            widths_changed = true;
+                        }
+                    }
+
+                    col_x += col_w;
+                }
+
+                // --- Filas virtualizadas con los mismos anchos exactos ---
+                let mut vscroll = egui::ScrollArea::vertical()
+                    .id_salt(("yex_table_vscroll", self.id, search_active))
+                    .auto_shrink([false, false]);
+                if scroll_to_top {
+                    vscroll = vscroll.vertical_scroll_offset(0.0);
+                } else if let Some(offset) = scroll_offset {
+                    vscroll = vscroll.vertical_scroll_offset(offset);
+                }
+
+                vscroll.show_rows(ui, row_height, visible.len(), |ui, row_range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for visible_position in row_range {
+                        let Some(entry) = visible
+                            .get(visible_position)
+                            .and_then(|&index| entries.get(index))
+                        else {
+                            continue;
+                        };
+                        let (row_rect, response) = ui.allocate_exact_size(
+                            Vec2::new(total_table_w, row_height),
+                            Sense::click_and_drag(),
+                        );
+                        let is_selected = selected.contains(&entry.path);
                         let fill = if is_selected {
                             Some(selection_fill)
-                        } else if ui.ctx().rect_contains_pointer(ui.layer_id(), row_rect) {
+                        } else if response.hovered() {
                             Some(hover_fill)
                         } else {
                             None
                         };
                         if let Some(fill) = fill {
-                            ui.ctx()
-                                .layer_painter(ui.layer_id())
-                                .with_clip_rect(table_clip)
-                                .rect_filled(row_rect, egui::CornerRadius::same(4), fill);
+                            ui.painter().rect_filled(
+                                row_rect.shrink2(Vec2::new(2.0, 1.0)),
+                                egui::CornerRadius::same(4),
+                                fill,
+                            );
                         }
 
-                        ui.horizontal(|ui| {
-                            let (icon_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                            paint_entry_visual(
-                                ui.ctx(),
-                                ui.painter(),
-                                icon_rect,
-                                entry,
-                                ui.visuals().dark_mode,
-                                thumbnails,
-                                false,
+                        let display_name = display_file_name(
+                            &entry.name,
+                            entry.is_dir,
+                            options.hide_known_extensions,
+                        );
+                        let text_color = if is_selected {
+                            ui.visuals().selection.stroke.color
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        let weak_color = if is_selected {
+                            ui.visuals().selection.stroke.color.gamma_multiply(0.85)
+                        } else {
+                            ui.visuals().weak_text_color()
+                        };
+
+                        let mut x = row_rect.left();
+                        for &(col, col_w) in &active_cols {
+                            let cell_rect = egui::Rect::from_min_size(
+                                egui::pos2(x, row_rect.top()),
+                                Vec2::new(col_w, row_height),
                             );
-                            if search_active && let Some(location) = &entry.relative_location {
-                                ui.vertical(|ui| {
-                                    let name_response = ui.add(
-                                        egui::Label::new(display_name.clone())
-                                            .truncate()
-                                            .selectable(false),
+                            let painter = ui.painter().with_clip_rect(cell_rect.shrink2(Vec2::new(6.0, 0.0)));
+                            match col {
+                                SortColumn::Name => {
+                                    let icon_rect = egui::Rect::from_center_size(
+                                        egui::pos2(cell_rect.left() + 16.0, cell_rect.center().y),
+                                        Vec2::splat(16.0),
                                     );
-                                    name_response.on_hover_text(entry.path.display().to_string());
-                                    ui.add(
-                                        egui::Label::new(RichText::new(location).size(10.5).weak())
-                                            .truncate()
-                                            .selectable(false),
-                                    )
-                                    .on_hover_text(entry.path.display().to_string());
-                                });
+                                    paint_entry_visual(
+                                        ui.ctx(),
+                                        &painter,
+                                        icon_rect,
+                                        entry,
+                                        ui.visuals().dark_mode,
+                                        thumbnails,
+                                        false,
+                                    );
+                                    let text_left = cell_rect.left() + 30.0;
+                                    let text_max_w = (cell_rect.right() - 8.0 - text_left).max(20.0);
+                                    let name_clip = egui::Rect::from_min_max(
+                                        egui::pos2(text_left, cell_rect.top()),
+                                        egui::pos2(text_left + text_max_w, cell_rect.bottom()),
+                                    );
+                                    let name_painter = ui.painter().with_clip_rect(name_clip);
+                                    if search_active
+                                        && let Some(location) = &entry.relative_location
+                                    {
+                                        name_painter.text(
+                                            egui::pos2(text_left, cell_rect.top() + 11.0),
+                                            Align2::LEFT_CENTER,
+                                            &display_name,
+                                            FontId::proportional(13.0),
+                                            text_color,
+                                        );
+                                        name_painter.text(
+                                            egui::pos2(text_left, cell_rect.top() + 26.0),
+                                            Align2::LEFT_CENTER,
+                                            location,
+                                            FontId::proportional(10.5),
+                                            weak_color,
+                                        );
+                                    } else {
+                                        name_painter.text(
+                                            egui::pos2(text_left, cell_rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            &display_name,
+                                            FontId::proportional(13.0),
+                                            text_color,
+                                        );
+                                    }
+                                }
+                                SortColumn::Size => {
+                                    let size_text = if entry.is_dir {
+                                        "—".to_owned()
+                                    } else {
+                                        format_size(entry.size)
+                                    };
+                                    painter.text(
+                                        egui::pos2(cell_rect.right() - 8.0, cell_rect.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        size_text,
+                                        FontId::monospace(12.0),
+                                        if entry.is_dir { weak_color } else { text_color },
+                                    );
+                                }
+                                SortColumn::Modified => {
+                                    painter.text(
+                                        egui::pos2(cell_rect.right() - 8.0, cell_rect.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        format_optional_datetime(entry.modified),
+                                        FontId::monospace(12.0),
+                                        if entry.modified.is_some() {
+                                            text_color
+                                        } else {
+                                            weak_color
+                                        },
+                                    );
+                                }
+                                SortColumn::Created => {
+                                    painter.text(
+                                        egui::pos2(cell_rect.right() - 8.0, cell_rect.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        format_optional_datetime(entry.created),
+                                        FontId::monospace(12.0),
+                                        if entry.created.is_some() {
+                                            text_color
+                                        } else {
+                                            weak_color
+                                        },
+                                    );
+                                }
+                                SortColumn::Kind => {
+                                    painter.text(
+                                        egui::pos2(cell_rect.left() + 8.0, cell_rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        entry_kind_label(entry, options.lang),
+                                        FontId::proportional(12.5),
+                                        text_color,
+                                    );
+                                }
+                            }
+                            x += col_w;
+                        }
+
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &entry.name)
+                        });
+                        response
+                            .clone()
+                            .on_hover_text(entry.path.display().to_string());
+
+                        if collect_marquee_rects {
+                            item_rects.push((entry.path.clone(), row_rect));
+                        }
+                        if response.double_clicked() {
+                            row_click = Some((visible_position, true, modifiers));
+                        } else if response.clicked() {
+                            row_click = Some((visible_position, false, modifiers));
+                        }
+
+                        let row_is_selected = selected.contains(&entry.path);
+                        if response.drag_started() {
+                            let paths = if row_is_selected {
+                                selected.iter().cloned().collect()
                             } else {
-                                let response = ui.add(
-                                    egui::Label::new(display_name.as_str())
-                                        .truncate()
-                                        .selectable(false),
+                                vec![entry.path.clone()]
+                            };
+                            response.dnd_set_drag_payload(DragPayload {
+                                source_tab_id: self.id,
+                                paths,
+                            });
+                        }
+                        if entry.is_dir {
+                            if external_files_active(&response.ctx)
+                                && external_pointer_over(&response.ctx, row_rect)
+                            {
+                                paint_drop_target(
+                                    &response.ctx.layer_painter(response.layer_id),
+                                    row_rect,
                                 );
-                                response.on_hover_ui(|ui| {
-                                    ui.label(entry.path.display().to_string());
+                            }
+                            if let Some(paths) = external_drop_on_rect(&response.ctx, row_rect) {
+                                let copy = drop_is_copy(&response.ctx, &paths, &entry.path);
+                                drop_action = Some(TabAction::ExternalDrop {
+                                    paths,
+                                    target_dir: entry.path.clone(),
+                                    copy,
                                 });
                             }
-                        });
-                    });
-
-                    if columns.size {
-                        row.col(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if entry.is_dir {
-                                    ui.weak("—");
-                                } else {
-                                    ui.monospace(format_size(entry.size));
-                                }
-                            });
-                        });
-                    }
-
-                    if columns.modified {
-                        row.col(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let text = RichText::new(format_optional_datetime(entry.modified))
-                                    .monospace();
-                                if entry.modified.is_some() {
-                                    ui.label(text);
-                                } else {
-                                    ui.label(text.weak());
-                                }
-                            });
-                        });
-                    }
-
-                    if columns.created {
-                        row.col(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let text = RichText::new(format_optional_datetime(entry.created))
-                                    .monospace();
-                                if entry.created.is_some() {
-                                    ui.label(text);
-                                } else {
-                                    ui.label(text.weak());
-                                }
-                            });
-                        });
-                    }
-
-                    if columns.kind {
-                        row.col(|ui| {
-                            ui.label(entry_kind_label(entry, options.lang));
-                        });
-                    }
-
-                    let response = row.response();
-                    if collect_marquee_rects {
-                        item_rects.push((entry.path.clone(), response.rect));
-                    }
-                    if response.double_clicked() {
-                        row_click = Some((visible_position, true, modifiers));
-                    } else if response.clicked() {
-                        row_click = Some((visible_position, false, modifiers));
-                    }
-
-                    let row_is_selected = selected.contains(&entry.path);
-                    if response.drag_started() {
-                        let paths = if row_is_selected {
-                            selected.iter().cloned().collect()
-                        } else {
-                            vec![entry.path.clone()]
-                        };
-                        response.dnd_set_drag_payload(DragPayload {
-                            source_tab_id: self.id,
-                            paths,
-                        });
-                    }
-                    if entry.is_dir {
-                        if external_files_active(&response.ctx)
-                            && external_pointer_over(&response.ctx, response.rect)
-                        {
-                            paint_drop_target(
-                                &response.ctx.layer_painter(response.layer_id),
-                                response.rect,
-                            );
+                            if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
+                                && payload.source_tab_id != self.id
+                            {
+                                paint_drop_target(
+                                    &response.ctx.layer_painter(response.layer_id),
+                                    row_rect,
+                                );
+                            }
+                            if let Some(payload) = response.dnd_release_payload::<DragPayload>()
+                                && payload.source_tab_id != self.id
+                            {
+                                let copy =
+                                    drop_is_copy(&response.ctx, &payload.paths, &entry.path);
+                                drop_action = Some(TabAction::Drop {
+                                    source_tab_id: payload.source_tab_id,
+                                    paths: payload.paths.clone(),
+                                    target_dir: entry.path.clone(),
+                                    copy,
+                                });
+                            }
                         }
-                        if let Some(paths) = external_drop_on_rect(&response.ctx, response.rect) {
-                            let copy = drop_is_copy(&response.ctx, &paths, &entry.path);
-                            drop_action = Some(TabAction::ExternalDrop {
-                                paths,
-                                target_dir: entry.path.clone(),
-                                copy,
-                            });
+                        if response.secondary_clicked() {
+                            context_click = Some((visible_position, row_is_selected));
                         }
-                        if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
-                            && payload.source_tab_id != self.id
-                        {
-                            paint_drop_target(
-                                &response.ctx.layer_painter(response.layer_id),
-                                response.rect,
-                            );
-                        }
-                        if let Some(payload) = response.dnd_release_payload::<DragPayload>()
-                            && payload.source_tab_id != self.id
-                        {
-                            let copy = drop_is_copy(&response.ctx, &payload.paths, &entry.path);
-                            drop_action = Some(TabAction::Drop {
-                                source_tab_id: payload.source_tab_id,
-                                paths: payload.paths.clone(),
-                                target_dir: entry.path.clone(),
-                                copy,
-                            });
-                        }
-                    }
-                    if response.secondary_clicked() {
-                        context_click = Some((visible_position, row_is_selected));
-                    }
 
-                    response.context_menu(|ui| {
-                        if let Some(action) = entry_context_menu(
-                            ui,
-                            entry,
-                            row_is_selected,
-                            entries,
-                            selected,
-                            &current_dir,
-                            options,
-                        ) {
-                            context_action = Some(action);
-                            ui.close();
-                        }
-                    });
+                        response.context_menu(|ui| {
+                            if let Some(action) = entry_context_menu(
+                                ui,
+                                entry,
+                                row_is_selected,
+                                entries,
+                                selected,
+                                &current_dir,
+                                options,
+                            ) {
+                                context_action = Some(action);
+                                ui.close();
+                            }
+                        });
+                    }
                 });
             });
 
@@ -2393,6 +2485,12 @@ impl Tab {
         if let Some(action) = context_action {
             return Some(TabAction::Context(action));
         }
+        if reset_widths {
+            return Some(TabAction::ResetColumnWidths);
+        }
+        if widths_changed {
+            return Some(TabAction::SetColumnWidths(next_widths.clamped()));
+        }
         if let Some(columns) = pending_columns {
             return Some(TabAction::SetColumns(columns));
         }
@@ -2400,12 +2498,18 @@ impl Tab {
         None
     }
 
+    /// Vista compacta multi-columna sin miniaturas con flujo vertical por columnas
+    /// (similar a la vista *Lista* de Windows Explorer).
     pub(crate) fn show_list(
         &mut self,
         ui: &mut egui::Ui,
         options: &TabUiOptions<'_>,
         thumbnails: &mut ThumbnailCache,
     ) -> Option<TabAction> {
+        const LIST_ROW_HEIGHT: f32 = 24.0;
+        const LIST_COL_WIDTH: f32 = 224.0;
+        const LIST_COL_GAP: f32 = 6.0;
+
         let search_active = self.search.active;
         let mut row_click: Option<(usize, bool, Modifiers)> = None;
         let mut context_click: Option<(usize, bool)> = None;
@@ -2421,190 +2525,192 @@ impl Tab {
         };
         let content_rect = ui.available_rect_before_wrap();
         let mut item_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
-        let scroll_offset = self.scroll_offset_for_row(ROW_HEIGHT);
+        let avail_h = (content_rect.height() - 16.0).max(LIST_ROW_HEIGHT);
+        let rows_per_col = ((avail_h / LIST_ROW_HEIGHT).floor() as usize).max(1);
+        let col_width = LIST_COL_WIDTH.min((content_rect.width() - 12.0).max(140.0));
+        let col_stride = col_width + LIST_COL_GAP;
+        let total_cols = self.visible.len().div_ceil(rows_per_col).max(1);
+        let total_width = (total_cols as f32 * col_stride).max(content_rect.width());
+        let total_height = rows_per_col as f32 * LIST_ROW_HEIGHT;
 
-        let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("yex_list", self.id, search_active))
+        let scroll_offset = if self.scroll_to_selected {
+            self.anchor.as_ref().and_then(|anchor| {
+                let position = self.visible.iter().position(|&index| {
+                    entries
+                        .get(index)
+                        .is_some_and(|entry| &entry.path == anchor)
+                })?;
+                Some((position / rows_per_col) as f32 * col_stride)
+            })
+        } else {
+            None
+        };
+
+        let mut scroll = egui::ScrollArea::horizontal()
+            .id_salt(("yex_list_multi", self.id, search_active))
             .auto_shrink([false, false]);
         if let Some(offset) = scroll_offset {
-            scroll = scroll.vertical_scroll_offset(offset);
+            scroll = scroll.horizontal_scroll_offset(offset);
         }
 
-        scroll.show_rows(ui, ROW_HEIGHT, self.visible.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for position in range {
-                let Some(entry) = self
-                    .visible
-                    .get(position)
-                    .and_then(|&index| entries.get(index))
-                else {
-                    continue;
-                };
-                let (rect, response) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), ROW_HEIGHT),
-                    Sense::click_and_drag(),
-                );
-                let is_selected = selected.contains(&entry.path);
-                let visuals = ui.visuals();
-                let painter = ui.painter().with_clip_rect(rect);
+        scroll.show_viewport(ui, |ui, viewport| {
+            let (area_rect, _) =
+                ui.allocate_exact_size(Vec2::new(total_width, total_height), Sense::hover());
+            let first_col = ((viewport.min.x / col_stride).floor().max(0.0) as usize)
+                .min(total_cols.saturating_sub(1));
+            let last_col = (((viewport.max.x / col_stride).ceil().max(0.0) as usize) + 1)
+                .min(total_cols);
+            let font_id = FontId::proportional(13.0);
 
-                if is_selected {
-                    painter.rect_filled(
-                        rect,
-                        egui::CornerRadius::same(4),
-                        visuals.selection.bg_fill,
-                    );
-                } else if response.hovered() {
-                    painter.rect_filled(
-                        rect,
-                        egui::CornerRadius::same(4),
-                        visuals.widgets.hovered.weak_bg_fill,
-                    );
-                } else if position % 2 == 1 {
-                    painter.rect_filled(rect, egui::CornerRadius::ZERO, visuals.faint_bg_color);
-                }
-
-                let color = if is_selected {
-                    visuals.selection.stroke.color
-                } else {
-                    visuals.text_color()
-                };
-                let icon_rect = egui::Rect::from_center_size(
-                    egui::pos2(rect.left() + 17.0, rect.center().y),
-                    Vec2::splat(16.0),
-                );
-                paint_entry_visual(
-                    ui.ctx(),
-                    &painter,
-                    icon_rect,
-                    entry,
-                    ui.visuals().dark_mode,
-                    thumbnails,
-                    false,
-                );
-
-                let display_name =
-                    display_file_name(&entry.name, entry.is_dir, options.hide_known_extensions);
-                let show_size = rect.width() > 430.0;
-                let show_modified = rect.width() > 700.0;
-                let right_limit = if show_modified {
-                    rect.right() - 335.0
-                } else if show_size {
-                    rect.right() - 175.0
-                } else {
-                    rect.right() - 10.0
-                };
-                let name_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 32.0, rect.top()),
-                    egui::pos2(right_limit.max(rect.left() + 40.0), rect.bottom()),
-                );
-                painter.with_clip_rect(name_rect).text(
-                    name_rect.left_center(),
-                    Align2::LEFT_CENTER,
-                    display_name,
-                    FontId::proportional(13.0),
-                    color,
-                );
-                if show_size {
-                    let x = if show_modified {
-                        rect.right() - 185.0
-                    } else {
-                        rect.right() - 10.0
+            for col in first_col..last_col {
+                for row in 0..rows_per_col {
+                    let position = col * rows_per_col + row;
+                    let Some(entry) = self
+                        .visible
+                        .get(position)
+                        .and_then(|&index| entries.get(index))
+                    else {
+                        break;
                     };
-                    let size_text = if entry.is_dir {
-                        "—".to_owned()
-                    } else {
-                        format_size(entry.size)
-                    };
-                    painter.text(
-                        egui::pos2(x, rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        size_text,
-                        FontId::monospace(12.0),
-                        visuals.weak_text_color(),
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            area_rect.left() + col as f32 * col_stride,
+                            area_rect.top() + row as f32 * LIST_ROW_HEIGHT,
+                        ),
+                        Vec2::new(col_width, LIST_ROW_HEIGHT),
                     );
-                }
-                if show_modified {
-                    painter.text(
-                        egui::pos2(rect.right() - 10.0, rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        format_optional_datetime(entry.modified),
-                        FontId::monospace(11.0),
-                        visuals.weak_text_color(),
-                    );
-                }
+                    let id = ui.scope_id().with(("yex_list_item", self.id, position));
+                    let response = ui.interact(rect, id, Sense::click_and_drag());
+                    let is_selected = selected.contains(&entry.path);
+                    let visuals = ui.visuals();
+                    let painter = ui.painter().with_clip_rect(rect);
 
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, true, &entry.name)
-                });
-                let row_is_selected = selected.contains(&entry.path);
-                response
-                    .clone()
-                    .on_hover_text(entry.path.display().to_string());
-                if response.double_clicked() {
-                    row_click = Some((position, true, modifiers));
-                } else if response.clicked() {
-                    row_click = Some((position, false, modifiers));
-                }
-                if response.drag_started() {
-                    let paths = if row_is_selected {
-                        selected.iter().cloned().collect()
+                    if is_selected {
+                        painter.rect_filled(
+                            rect,
+                            egui::CornerRadius::same(4),
+                            visuals.selection.bg_fill,
+                        );
+                    } else if response.hovered() {
+                        painter.rect_filled(
+                            rect,
+                            egui::CornerRadius::same(4),
+                            visuals.widgets.hovered.weak_bg_fill,
+                        );
+                    }
+
+                    let color = if is_selected {
+                        visuals.selection.stroke.color
                     } else {
-                        vec![entry.path.clone()]
+                        visuals.text_color()
                     };
-                    response.dnd_set_drag_payload(DragPayload {
-                        source_tab_id: self.id,
-                        paths,
-                    });
-                }
-                if entry.is_dir {
-                    if external_files_active(ui.ctx()) && external_pointer_over(ui.ctx(), rect) {
-                        paint_drop_target(ui.painter(), rect);
-                    }
-                    if let Some(paths) = external_drop_on_rect(ui.ctx(), rect) {
-                        let copy = drop_is_copy(ui.ctx(), &paths, &entry.path);
-                        drop_action = Some(TabAction::ExternalDrop {
-                            paths,
-                            target_dir: entry.path.clone(),
-                            copy,
-                        });
-                    }
-                    if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
-                        && payload.source_tab_id != self.id
-                    {
-                        paint_drop_target(ui.painter(), rect);
-                    }
-                    if let Some(payload) = response.dnd_release_payload::<DragPayload>()
-                        && payload.source_tab_id != self.id
-                    {
-                        let copy = drop_is_copy(ui.ctx(), &payload.paths, &entry.path);
-                        drop_action = Some(TabAction::Drop {
-                            source_tab_id: payload.source_tab_id,
-                            paths: payload.paths.clone(),
-                            target_dir: entry.path.clone(),
-                            copy,
-                        });
-                    }
-                }
-                if response.secondary_clicked() {
-                    context_click = Some((position, row_is_selected));
-                }
-                response.context_menu(|ui| {
-                    if let Some(action) = entry_context_menu(
-                        ui,
+                    let icon_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.left() + 14.0, rect.center().y),
+                        Vec2::splat(16.0),
+                    );
+                    paint_entry_visual(
+                        ui.ctx(),
+                        &painter,
+                        icon_rect,
                         entry,
-                        row_is_selected,
-                        entries,
-                        selected,
-                        &current_dir,
-                        options,
-                    ) {
-                        context_action = Some(action);
-                        ui.close();
-                    }
-                });
+                        ui.visuals().dark_mode,
+                        thumbnails,
+                        false,
+                    );
 
-                item_rects.push((entry.path.clone(), rect));
+                    let display_name =
+                        display_file_name(&entry.name, entry.is_dir, options.hide_known_extensions);
+                    let name_left = rect.left() + 28.0;
+                    let name_max_w = (rect.right() - 6.0 - name_left).max(20.0);
+                    let truncated = truncate_single_line(&display_name, name_max_w, |text| {
+                        ui.fonts_mut(|fonts| {
+                            fonts
+                                .layout_no_wrap(text.to_owned(), font_id.clone(), color)
+                                .size()
+                                .x
+                        })
+                    });
+                    painter.text(
+                        egui::pos2(name_left, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        truncated,
+                        font_id.clone(),
+                        color,
+                    );
+
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, &entry.name)
+                    });
+                    let row_is_selected = selected.contains(&entry.path);
+                    response
+                        .clone()
+                        .on_hover_text(entry.path.display().to_string());
+                    if response.double_clicked() {
+                        row_click = Some((position, true, modifiers));
+                    } else if response.clicked() {
+                        row_click = Some((position, false, modifiers));
+                    }
+                    if response.drag_started() {
+                        let paths = if row_is_selected {
+                            selected.iter().cloned().collect()
+                        } else {
+                            vec![entry.path.clone()]
+                        };
+                        response.dnd_set_drag_payload(DragPayload {
+                            source_tab_id: self.id,
+                            paths,
+                        });
+                    }
+                    if entry.is_dir {
+                        if external_files_active(ui.ctx()) && external_pointer_over(ui.ctx(), rect)
+                        {
+                            paint_drop_target(ui.painter(), rect);
+                        }
+                        if let Some(paths) = external_drop_on_rect(ui.ctx(), rect) {
+                            let copy = drop_is_copy(ui.ctx(), &paths, &entry.path);
+                            drop_action = Some(TabAction::ExternalDrop {
+                                paths,
+                                target_dir: entry.path.clone(),
+                                copy,
+                            });
+                        }
+                        if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
+                            && payload.source_tab_id != self.id
+                        {
+                            paint_drop_target(ui.painter(), rect);
+                        }
+                        if let Some(payload) = response.dnd_release_payload::<DragPayload>()
+                            && payload.source_tab_id != self.id
+                        {
+                            let copy = drop_is_copy(ui.ctx(), &payload.paths, &entry.path);
+                            drop_action = Some(TabAction::Drop {
+                                source_tab_id: payload.source_tab_id,
+                                paths: payload.paths.clone(),
+                                target_dir: entry.path.clone(),
+                                copy,
+                            });
+                        }
+                    }
+                    if response.secondary_clicked() {
+                        context_click = Some((position, row_is_selected));
+                    }
+                    response.context_menu(|ui| {
+                        if let Some(action) = entry_context_menu(
+                            ui,
+                            entry,
+                            row_is_selected,
+                            entries,
+                            selected,
+                            &current_dir,
+                            options,
+                        ) {
+                            context_action = Some(action);
+                            ui.close();
+                        }
+                    });
+
+                    item_rects.push((entry.path.clone(), rect));
+                }
             }
         });
 
@@ -2636,7 +2742,7 @@ impl Tab {
         ui: &mut egui::Ui,
         options: &TabUiOptions<'_>,
         thumbnails: &mut ThumbnailCache,
-        large: bool,
+        mode: ViewMode,
     ) -> Option<TabAction> {
         let search_active = self.search.active;
         let mut row_click: Option<(usize, bool, Modifiers)> = None;
@@ -2652,15 +2758,18 @@ impl Tab {
             &self.entries
         };
 
+        let metrics = icon_view_metrics(mode);
         let spacing = 8.0;
-        let cell_width = if large { 150.0 } else { 176.0 };
-        let cell_height = if large { 148.0 } else { 40.0 };
+        let cell_width = metrics.cell_width;
+        let cell_height = metrics.cell_height;
         let row_height = cell_height + spacing;
         let available = (ui.available_width() - 18.0).max(cell_width);
         let columns = (((available + spacing) / (cell_width + spacing)).floor() as usize).max(1);
         let total_rows = self.visible.len().div_ceil(columns);
         let content_rect = ui.available_rect_before_wrap();
         let mut item_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
+        let name_font = FontId::proportional(12.5);
+        let line_height = 15.5;
 
         let scroll_offset = if self.scroll_to_selected {
             self.anchor.as_ref().and_then(|anchor| {
@@ -2676,13 +2785,34 @@ impl Tab {
         };
 
         let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("yex_icons", self.id, search_active, large))
+            .id_salt(("yex_icons", self.id, search_active, mode as u8))
             .auto_shrink([false, false]);
         if let Some(offset) = scroll_offset {
             scroll = scroll.vertical_scroll_offset(offset);
         }
 
         scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
+            // Prefetch acotado al viewport + un pequeño margen de scroll (1 fila arriba, 2 abajo).
+            let prefetch_start = row_range.start.saturating_sub(1);
+            let prefetch_end = (row_range.end + 2).min(total_rows);
+            for pref_row in prefetch_start..prefetch_end {
+                if row_range.contains(&pref_row) {
+                    continue;
+                }
+                for col in 0..columns {
+                    let pos = pref_row * columns + col;
+                    if let Some(entry) = self
+                        .visible
+                        .get(pos)
+                        .and_then(|&index| entries.get(index))
+                        && !entry.is_dir
+                        && thumbnails::is_thumbnailable(&entry.name)
+                    {
+                        thumbnails.request(ui.ctx(), &entry.path, metrics.thumb_request_size);
+                    }
+                }
+            }
+
             for row in row_range {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
@@ -2731,100 +2861,77 @@ impl Tab {
                             options.hide_known_extensions,
                         );
 
-                        if large {
-                            let thumb_area = egui::Rect::from_center_size(
-                                egui::pos2(rect.center().x, rect.top() + 52.0),
-                                Vec2::splat(92.0),
-                            );
-                            let mut painted_thumbnail = false;
-                            if !entry.is_dir && thumbnails::is_thumbnailable(&entry.name) {
-                                thumbnails.request(ui.ctx(), &entry.path);
-                                if let Some(texture) = thumbnails.texture(&entry.path) {
-                                    let texture_size = texture.resolution_vec2();
-                                    let scale = (thumb_area.width() / texture_size.x)
-                                        .min(thumb_area.height() / texture_size.y)
-                                        .min(1.0);
-                                    let image_rect = egui::Rect::from_center_size(
-                                        thumb_area.center(),
-                                        texture_size * scale,
-                                    );
-                                    painter.image(
-                                        texture.id(),
-                                        image_rect,
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        ),
-                                        Color32::WHITE,
-                                    );
-                                    painted_thumbnail = true;
-                                }
-                            }
-                            if !painted_thumbnail {
-                                paint_entry_visual(
-                                    ui.ctx(),
-                                    &painter,
-                                    egui::Rect::from_center_size(
-                                        thumb_area.center(),
-                                        Vec2::splat(58.0),
-                                    ),
-                                    entry,
-                                    visuals.dark_mode,
-                                    thumbnails,
-                                    true,
+                        let thumb_area = egui::Rect::from_center_size(
+                            egui::pos2(
+                                rect.center().x,
+                                rect.top() + metrics.top_pad + metrics.thumb_box * 0.5,
+                            ),
+                            Vec2::splat(metrics.thumb_box),
+                        );
+                        let mut painted_thumbnail = false;
+                        let mut painted_rect = thumb_area;
+                        if !entry.is_dir && thumbnails::is_thumbnailable(&entry.name) {
+                            thumbnails.request(ui.ctx(), &entry.path, metrics.thumb_request_size);
+                            if let Some(texture) =
+                                thumbnails.texture(&entry.path, metrics.thumb_request_size)
+                            {
+                                let texture_size = texture.resolution_vec2();
+                                let scale = (thumb_area.width() / texture_size.x.max(1.0))
+                                    .min(thumb_area.height() / texture_size.y.max(1.0))
+                                    .min(1.0);
+                                let image_rect = egui::Rect::from_center_size(
+                                    thumb_area.center(),
+                                    texture_size * scale,
                                 );
+                                painter.image(
+                                    texture.id(),
+                                    image_rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    Color32::WHITE,
+                                );
+                                painted_thumbnail = true;
+                                painted_rect = image_rect;
                             }
-
-                            let name_area = egui::Rect::from_min_max(
-                                egui::pos2(rect.left() + 5.0, rect.top() + 103.0),
-                                egui::pos2(rect.right() - 5.0, rect.bottom() - 18.0),
-                            );
-                            let galley = painter.layout(
-                                display_name,
-                                FontId::proportional(12.5),
-                                color,
-                                name_area.width(),
-                            );
-                            painter.with_clip_rect(name_area).galley(
-                                name_area.left_top(),
-                                galley,
-                                color,
-                            );
-                            let size_text = if entry.is_dir {
-                                options.lang.strings().kind_folder.to_owned()
-                            } else {
-                                format_size(entry.size)
-                            };
-                            painter.text(
-                                egui::pos2(rect.center().x, rect.bottom() - 5.0),
-                                Align2::CENTER_BOTTOM,
-                                size_text,
-                                FontId::proportional(10.5),
-                                visuals.weak_text_color(),
-                            );
-                        } else {
-                            let icon_rect = egui::Rect::from_center_size(
-                                egui::pos2(rect.left() + 16.0, rect.center().y),
-                                Vec2::splat(20.0),
-                            );
+                        }
+                        if !painted_thumbnail {
                             paint_entry_visual(
                                 ui.ctx(),
                                 &painter,
-                                icon_rect,
+                                egui::Rect::from_center_size(
+                                    thumb_area.center(),
+                                    Vec2::splat(metrics.fallback_icon),
+                                ),
                                 entry,
                                 visuals.dark_mode,
                                 thumbnails,
-                                false,
+                                true,
                             );
-                            let name_area = egui::Rect::from_min_max(
-                                egui::pos2(rect.left() + 31.0, rect.top()),
-                                egui::pos2(rect.right() - 6.0, rect.bottom()),
-                            );
-                            painter.with_clip_rect(name_area).text(
-                                name_area.left_center(),
-                                Align2::LEFT_CENTER,
-                                display_name,
-                                FontId::proportional(12.5),
+                        }
+                        if !entry.is_dir && thumbnails::is_video_extension(&entry.name) {
+                            paint_video_badge(&painter, painted_rect);
+                        }
+
+                        // Altura fija para exactamente 2 líneas centradas con elipsis (`…`), sin texto de tamaño.
+                        let name_top = thumb_area.bottom() + 6.0;
+                        let name_max_w = (rect.width() - 10.0).max(24.0);
+                        let lines = wrap_two_lines_with_ellipsis(&display_name, name_max_w, |text| {
+                            ui.fonts_mut(|fonts| {
+                                fonts
+                                    .layout_no_wrap(text.to_owned(), name_font.clone(), color)
+                                    .size()
+                                    .x
+                            })
+                        });
+                        for (line_idx, line) in lines.iter().enumerate() {
+                            let y = name_top + (line_idx as f32 + 0.5) * line_height;
+                            painter.text(
+                                egui::pos2(rect.center().x, y),
+                                Align2::CENTER_CENTER,
+                                line,
+                                name_font.clone(),
                                 color,
                             );
                         }
@@ -2833,9 +2940,13 @@ impl Tab {
                             egui::WidgetInfo::labeled(egui::Role::Button, true, &entry.name)
                         });
                         let row_is_selected = selected.contains(&entry.path);
-                        response
-                            .clone()
-                            .on_hover_text(entry.path.display().to_string());
+                        let tooltip = if entry.is_dir {
+                            format!("{}\n{}", entry.name, options.lang.strings().kind_folder)
+                        } else {
+                            format!("{}\n{}", entry.name, format_size(entry.size))
+                        };
+                        response.clone().on_hover_text(tooltip);
+
                         if response.drag_started() {
                             let paths = if row_is_selected {
                                 selected.iter().cloned().collect()
@@ -2869,7 +2980,8 @@ impl Tab {
                             if let Some(payload) = response.dnd_release_payload::<DragPayload>()
                                 && payload.source_tab_id != self.id
                             {
-                                let copy = drop_is_copy(ui.ctx(), &payload.paths, &entry.path);
+                                let copy =
+                                    drop_is_copy(ui.ctx(), &payload.paths, &entry.path);
                                 drop_action = Some(TabAction::Drop {
                                     source_tab_id: payload.source_tab_id,
                                     paths: payload.paths.clone(),
@@ -3072,6 +3184,231 @@ fn is_known_extension(extension: &str) -> bool {
         .any(|known| extension.eq_ignore_ascii_case(known))
 }
 
+#[derive(Clone, Copy, Debug)]
+struct IconViewMetrics {
+    cell_width: f32,
+    cell_height: f32,
+    thumb_box: f32,
+    fallback_icon: f32,
+    top_pad: f32,
+    thumb_request_size: u32,
+}
+
+fn icon_view_metrics(mode: ViewMode) -> IconViewMetrics {
+    let thumb_request_size = mode.thumbnail_size().unwrap_or(96);
+    match mode {
+        ViewMode::SmallIcons => IconViewMetrics {
+            cell_width: 112.0,
+            cell_height: 122.0,
+            thumb_box: 72.0,
+            fallback_icon: 48.0,
+            top_pad: 8.0,
+            thumb_request_size,
+        },
+        ViewMode::LargeIcons => IconViewMetrics {
+            cell_width: 168.0,
+            cell_height: 188.0,
+            thumb_box: 136.0,
+            fallback_icon: 64.0,
+            top_pad: 10.0,
+            thumb_request_size,
+        },
+        ViewMode::GiantIcons => IconViewMetrics {
+            cell_width: 236.0,
+            cell_height: 260.0,
+            thumb_box: 208.0,
+            fallback_icon: 80.0,
+            top_pad: 10.0,
+            thumb_request_size,
+        },
+        ViewMode::Details | ViewMode::List => IconViewMetrics {
+            cell_width: 112.0,
+            cell_height: 122.0,
+            thumb_box: 72.0,
+            fallback_icon: 48.0,
+            top_pad: 8.0,
+            thumb_request_size,
+        },
+    }
+}
+
+/// Dibuja un distintivo discreto de vídeo (botón play) en la esquina inferior derecha.
+fn paint_video_badge(painter: &egui::Painter, rect: egui::Rect) {
+    let badge_size = (rect.width().min(rect.height()) * 0.24).clamp(16.0, 26.0);
+    let center = egui::pos2(
+        rect.right() - badge_size * 0.55 - 3.0,
+        rect.bottom() - badge_size * 0.55 - 3.0,
+    );
+    let radius = badge_size * 0.5;
+    painter.circle_filled(center, radius, Color32::from_rgba_unmultiplied(15, 18, 24, 200));
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
+    );
+    let tri_r = radius * 0.44;
+    let points = vec![
+        egui::pos2(center.x - tri_r * 0.55, center.y - tri_r * 0.85),
+        egui::pos2(center.x - tri_r * 0.55, center.y + tri_r * 0.85),
+        egui::pos2(center.x + tri_r * 0.95, center.y),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        points,
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+}
+
+fn truncate_single_line(text: &str, max_width: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(text) <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis = "…";
+    let mut best = String::new();
+    for (byte_idx, ch) in text.char_indices() {
+        let end = byte_idx + ch.len_utf8();
+        let candidate = format!("{}{ellipsis}", &text[..end]);
+        if measure(&candidate) <= max_width {
+            best = candidate;
+        } else {
+            break;
+        }
+    }
+    if best.is_empty() {
+        ellipsis.to_owned()
+    } else {
+        best
+    }
+}
+
+/// Divide un nombre en 1 o 2 líneas centradas que quepan en `max_width`; si excede
+/// 2 líneas, recorta la segunda línea limpiamente con puntos suspensivos (`…`).
+pub(crate) fn wrap_two_lines_with_ellipsis(
+    text: &str,
+    max_width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> Vec<String> {
+    if text.is_empty() || measure(text) <= max_width {
+        return vec![text.to_owned()];
+    }
+
+    // Línea 1: buscamos el mayor prefijo que quepa en `max_width`.
+    let mut split_byte = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        let end = byte_idx + ch.len_utf8();
+        if measure(&text[..end]) <= max_width {
+            split_byte = end;
+        } else {
+            break;
+        }
+    }
+    if split_byte == 0 {
+        // Incluso el primer carácter excede `max_width`: evitamos bucle vacío.
+        split_byte = text.chars().next().map_or(0, char::len_utf8);
+    }
+
+    // Si hay un separador natural en la segunda mitad de la línea 1, cortamos ahí para mejor lectura.
+    let prefix = &text[..split_byte];
+    let min_nice_break = split_byte / 2;
+    let nice_break = prefix
+        .char_indices()
+        .rev()
+        .find(|&(idx, ch)| idx >= min_nice_break && matches!(ch, ' ' | '-' | '_' | '.'))
+        .map(|(idx, ch)| {
+            if ch == ' ' {
+                idx
+            } else {
+                idx + ch.len_utf8()
+            }
+        });
+    let line1_end = nice_break.filter(|&end| end > 0).unwrap_or(split_byte);
+    let line1 = text[..line1_end].trim_end().to_owned();
+    let rest = text[line1_end..].trim_start();
+
+    if rest.is_empty() {
+        return vec![line1];
+    }
+    if measure(rest) <= max_width {
+        return vec![line1, rest.to_owned()];
+    }
+
+    let line2 = truncate_single_line(rest, max_width, &measure);
+    vec![line1, line2]
+}
+
+fn get_column_width(widths: ColumnWidths, col: SortColumn) -> f32 {
+    match col {
+        SortColumn::Name => widths.name,
+        SortColumn::Size => widths.size,
+        SortColumn::Modified => widths.modified,
+        SortColumn::Created => widths.created,
+        SortColumn::Kind => widths.kind,
+    }
+}
+
+fn set_column_width(widths: &mut ColumnWidths, col: SortColumn, value: f32) {
+    match col {
+        SortColumn::Name => widths.name = value.clamp(ColumnWidths::MIN_NAME, ColumnWidths::MAX_NAME),
+        SortColumn::Size => widths.size = value.clamp(ColumnWidths::MIN_SIZE, ColumnWidths::MAX_SIZE),
+        SortColumn::Modified => {
+            widths.modified = value.clamp(ColumnWidths::MIN_DATE, ColumnWidths::MAX_DATE);
+        }
+        SortColumn::Created => {
+            widths.created = value.clamp(ColumnWidths::MIN_DATE, ColumnWidths::MAX_DATE);
+        }
+        SortColumn::Kind => widths.kind = value.clamp(ColumnWidths::MIN_KIND, ColumnWidths::MAX_KIND),
+    }
+}
+
+fn autofit_column_width(
+    ui: &egui::Ui,
+    col: SortColumn,
+    visible: &[usize],
+    entries: &[EntryInfo],
+    hide_known_extensions: bool,
+    lang: Lang,
+) -> f32 {
+    match col {
+        SortColumn::Name => {
+            let font = FontId::proportional(13.0);
+            let mut max_w = 180.0_f32;
+            for &idx in visible.iter().take(120) {
+                if let Some(entry) = entries.get(idx) {
+                    let name = display_file_name(&entry.name, entry.is_dir, hide_known_extensions);
+                    let w = ui.fonts_mut(|fonts| {
+                        fonts
+                            .layout_no_wrap(name, font.clone(), Color32::WHITE)
+                            .size()
+                            .x
+                    });
+                    max_w = max_w.max(w + 48.0);
+                }
+            }
+            max_w.clamp(ColumnWidths::MIN_NAME, ColumnWidths::MAX_NAME)
+        }
+        SortColumn::Size => ColumnWidths::default().size,
+        SortColumn::Modified => ColumnWidths::default().modified,
+        SortColumn::Created => ColumnWidths::default().created,
+        SortColumn::Kind => {
+            let font = FontId::proportional(12.5);
+            let mut max_w = 100.0_f32;
+            for &idx in visible.iter().take(120) {
+                if let Some(entry) = entries.get(idx) {
+                    let kind = entry_kind_label(entry, lang);
+                    let w = ui.fonts_mut(|fonts| {
+                        fonts
+                            .layout_no_wrap(kind, font.clone(), Color32::WHITE)
+                            .size()
+                            .x
+                    });
+                    max_w = max_w.max(w + 24.0);
+                }
+            }
+            max_w.clamp(ColumnWidths::MIN_KIND, ColumnWidths::MAX_KIND)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sort_header(
     ui: &mut egui::Ui,
@@ -3081,6 +3418,7 @@ fn sort_header(
     columns: ColumnSettings,
     lang: Lang,
     pending_columns: &mut Option<ColumnSettings>,
+    reset_widths: &mut bool,
 ) -> bool {
     let s = lang.strings();
     let response = if right_aligned {
@@ -3134,6 +3472,11 @@ fn sort_header(
         ui.separator();
         if ui.button(s.col_reset_columns).clicked() {
             *pending_columns = Some(ColumnSettings::default());
+            *reset_widths = true;
+            ui.close();
+        }
+        if ui.button(s.col_reset_widths).clicked() {
+            *reset_widths = true;
             ui.close();
         }
     });
@@ -3932,7 +4275,8 @@ mod tests {
             let columns = crate::config::ColumnSettings::default();
             let pinned = HashSet::new();
             let options = TabUiOptions {
-                lang, integrations: &integrations, columns: &columns, pinned: &pinned,
+                lang, integrations: &integrations, columns: &columns,
+                column_widths: ColumnWidths::default(), pinned: &pinned,
                 has_clipboard: true, hide_known_extensions: false,
                 view_mode: crate::config::ViewMode::Details, trash_busy: false, archive_busy: false,
             };
@@ -4002,6 +4346,7 @@ mod tests {
             lang: Lang::Es,
             integrations: &integrations,
             columns: &columns,
+            column_widths: ColumnWidths::default(),
             pinned: &pinned,
             has_clipboard: false,
             hide_known_extensions: false,
@@ -4041,5 +4386,48 @@ mod tests {
         let local_labels = render_labels(&local_folder);
         assert!(!local_labels.iter().any(|l| l == "Google Drive"));
         assert!(local_labels.iter().any(|l| l == "Abrir con IA"));
+    }
+
+    #[test]
+    fn wrap_two_lines_fits_short_wraps_medium_and_ellipsizes_long_names() {
+        let mono_measure = |text: &str| text.chars().count() as f32 * 8.0;
+
+        // Cabe en una sola línea (10 chars * 8 = 80 <= 100).
+        let short = wrap_two_lines_with_ellipsis("notas.txt", 100.0, mono_measure);
+        assert_eq!(short, vec!["notas.txt"]);
+
+        // Cabe en 2 líneas sin elipsis.
+        let medium = wrap_two_lines_with_ellipsis("proyecto anual 2026", 96.0, mono_measure);
+        assert_eq!(medium.len(), 2);
+        assert!(!medium[1].ends_with('…'));
+        assert!(mono_measure(&medium[0]) <= 96.0);
+        assert!(mono_measure(&medium[1]) <= 96.0);
+
+        // Excede 2 líneas: se trunca limpiamente con `…` dentro de max_width.
+        let long = wrap_two_lines_with_ellipsis(
+            "documento_financiero_trimestral_con_nombre_muy_largo_final.pdf",
+            96.0,
+            mono_measure,
+        );
+        assert_eq!(long.len(), 2);
+        assert!(long[1].ends_with('…'), "esperaba elipsis en {:?}", long);
+        assert!(mono_measure(&long[0]) <= 96.0);
+        assert!(mono_measure(&long[1]) <= 96.0);
+    }
+
+    #[test]
+    fn icon_view_metrics_scale_across_small_large_and_giant() {
+        let small = icon_view_metrics(ViewMode::SmallIcons);
+        let large = icon_view_metrics(ViewMode::LargeIcons);
+        let giant = icon_view_metrics(ViewMode::GiantIcons);
+
+        assert!(small.thumb_box >= 64.0 && small.thumb_box <= 76.0);
+        assert!(large.thumb_box >= 128.0 && large.thumb_box <= 144.0);
+        assert!(giant.thumb_box >= 192.0 && giant.thumb_box <= 224.0);
+        assert!(small.cell_width < large.cell_width && large.cell_width < giant.cell_width);
+        assert!(
+            small.thumb_request_size < large.thumb_request_size
+                && large.thumb_request_size < giant.thumb_request_size
+        );
     }
 }

@@ -808,3 +808,155 @@ fn capture_v130_screenshots() {
     let _ = fs::remove_dir_all(&sandbox_root);
     println!("v1.3.0 screenshots captured and Settings verified cleanly.");
 }
+
+#[test]
+#[ignore = "v1.4.0 hidden-desktop visual QA: narrow resize, large icons, details, quick access, idle CPU"]
+fn v140_visual_qa() {
+    let sandbox = Sandbox::create();
+    let files_dir = sandbox.0.join("files");
+    fs::write(
+        files_dir.join("documento_financiero_trimestral_con_nombre_muy_largo_final.txt"),
+        "texto largo para probar truncado a 2 lineas con elipsis",
+    )
+    .unwrap();
+
+    let exe = std::env::var_os("YEX_QA_EXE").map_or_else(release_exe_path, PathBuf::from);
+    let mut desktop = HiddenDesktop::create("yex_qa_hidden");
+    let process = LaunchedProcess::spawn_with_args(
+        &exe,
+        &[
+            OsStr::new("--qa-hidden"),
+            sandbox.0.as_os_str(),
+            files_dir.as_os_str(),
+        ],
+        &mut desktop,
+    );
+    let desktop_thread = DesktopThread::attach(desktop.handle);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let window = loop {
+        if let Some(window) = desktop.visible_window(process.pid) {
+            break window;
+        }
+        assert!(Instant::now() < deadline, "hidden yex failed to start");
+        thread::sleep(Duration::from_millis(30));
+    };
+
+    let mut ui = UiDriver {
+        window,
+        root: &sandbox.0,
+        revision: 0,
+    };
+    ui.until("initial folder loaded", |f| {
+        label(f, "notas.txt") && label(f, "ACCESOS RÁPIDOS")
+    });
+
+    let report = std::env::temp_dir()
+        .join("yex_qa_reports")
+        .join("v140");
+    let _ = fs::remove_dir_all(&report);
+    fs::create_dir_all(&report).unwrap();
+
+    // 1. Medir CPU en reposo (debe ser ~0.000%).
+    thread::sleep(Duration::from_millis(800));
+    let cpu_before = process.cpu_time_100ns();
+    thread::sleep(Duration::from_secs(2));
+    let cpu_after = process.cpu_time_100ns();
+    let idle_cpu_pct = ((cpu_after.saturating_sub(cpu_before) as f64 / 10_000_000.0) / 2.0) * 100.0;
+    println!("v1.4.0 idle CPU: {idle_cpu_pct:.3}%");
+    assert!(idle_cpu_pct < 0.5, "idle CPU too high: {idle_cpu_pct:.3}%");
+
+    // 2. Vista Detalles con columnas redimensionables.
+    ui.frame();
+    ui.capture(&report.join("01-details.png"));
+
+    // 3. Redimensionar a ventana estrecha (~520x400 px lógicos escalados al DPI actual).
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(window) }.max(96);
+    let scale = f64::from(dpi) / 96.0;
+    let narrow_px_w = (520.0 * scale).round() as i32;
+    let narrow_px_h = (400.0 * scale).round() as i32;
+    assert_ne!(
+        unsafe {
+            SetWindowPos(
+                window,
+                ptr::null_mut(),
+                0,
+                0,
+                narrow_px_w,
+                narrow_px_h,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        },
+        0
+    );
+    thread::sleep(Duration::from_millis(250));
+    let narrow_bounds = window_rect(window);
+    let narrow_w = narrow_bounds.right - narrow_bounds.left;
+    let narrow_h = narrow_bounds.bottom - narrow_bounds.top;
+    println!("narrow window rect (dpi={dpi}): {narrow_w}x{narrow_h}");
+    assert!(narrow_w <= narrow_px_w + 40, "narrow width not honored: {narrow_w}");
+    assert!(narrow_h <= narrow_px_h + 40, "narrow height not honored: {narrow_h}");
+    ui.frame();
+    ui.capture(&report.join("02-narrow-520x400.png"));
+
+    // Restaurar a tamaño amplio (1160x720 px lógicos) para vistas de iconos y ajustes.
+    let wide_px_w = (1160.0 * scale).round() as i32;
+    let wide_px_h = (720.0 * scale).round() as i32;
+    assert_ne!(
+        unsafe {
+            SetWindowPos(
+                window,
+                ptr::null_mut(),
+                0,
+                0,
+                wide_px_w,
+                wide_px_h,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        },
+        0
+    );
+    thread::sleep(Duration::from_millis(250));
+    ui.frame();
+
+    // 4. Cambiar a Iconos grandes via Ctrl+K.
+    ui.key(75, true);
+    ui.until("palette open", |f| f["palette"]["focus"] == true);
+    ui.text("Vista: Iconos grandes");
+    ui.until("large icons match", |f| {
+        f["palette"]["count"].as_u64().unwrap() > 0
+    });
+    ui.key(13, false);
+    thread::sleep(Duration::from_millis(800));
+    ui.frame();
+    ui.capture(&report.join("03-large-icons.png"));
+
+    // 5. Abrir Ajustes -> Accesos rápidos via Ctrl+K y verificar los 8 elementos.
+    ui.key(75, true);
+    ui.until("palette open 2", |f| f["palette"]["focus"] == true);
+    ui.text("Ajustes: Accesos rapidos");
+    ui.until("quick access settings match", |f| {
+        f["palette"]["count"].as_u64().unwrap() > 0
+    });
+    ui.key(13, false);
+    let qa_frame = ui.until("quick access section open", |f| {
+        label(f, "ACCESOS RÁPIDOS POR DEFECTO")
+            && label(f, "Inicio")
+            && label(f, "Escritorio")
+            && label(f, "Descargas")
+            && label(f, "Documentos")
+            && label(f, "Imágenes")
+            && label(f, "Música")
+            && label(f, "Vídeos")
+            && label(f, "Papelera")
+    });
+    assert!(label(&qa_frame, "Papelera"));
+    ui.capture(&report.join("04-settings-quick-access.png"));
+
+    assert_ne!(unsafe { PostMessageW(window, WM_CLOSE, 0, 0) }, 0);
+    assert_eq!(unsafe { WaitForSingleObject(process.handle, 5000) }, 0);
+    drop(process);
+    drop(desktop_thread);
+    drop(desktop);
+    drop(sandbox);
+    println!("v1.4.0 visual QA passed. Screenshots in {}", report.display());
+}

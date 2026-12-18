@@ -3,7 +3,7 @@
 ;   iscc.exe installer\yex.iss
 
 #define MyAppName "yex"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.4.0"
 #define MyAppPublisher "yex"
 #define MyAppExeName "yex.exe"
 #define MyAppId "{{6E2E0F5A-7B2C-4A91-9D3B-2F6A1C8E4B77}"
@@ -28,8 +28,8 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 CloseApplications=yes
 RestartApplications=yes
-VersionInfoVersion=1.3.0.0
-VersionInfoProductVersion=1.3.0.0
+VersionInfoVersion=1.4.0.0
+VersionInfoProductVersion=1.4.0.0
 VersionInfoDescription=yex Setup
 VersionInfoCompany=yex
 
@@ -79,6 +79,7 @@ Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInYex\comma
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,yex}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall; Check: ShouldRelaunchAfterInstall
 
 [Code]
 const
@@ -169,6 +170,43 @@ begin
     RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', NewValue);
 end;
 
+procedure RemoveDefaultExplorerEntries;
+var
+  CurrentDefault: String;
+begin
+  if RegKeyExists(HKCU, 'Software\Classes\Directory\shell\yex_default') then
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Directory\shell\yex_default');
+  if RegQueryStringValue(HKCU, 'Software\Classes\Directory\shell', '', CurrentDefault) and
+     (CompareText(CurrentDefault, 'yex_default') = 0) then
+    RegDeleteValue(HKCU, 'Software\Classes\Directory\shell', '');
+
+  if RegKeyExists(HKCU, 'Software\Classes\Drive\shell\yex_default') then
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Drive\shell\yex_default');
+  if RegQueryStringValue(HKCU, 'Software\Classes\Drive\shell', '', CurrentDefault) and
+     (CompareText(CurrentDefault, 'yex_default') = 0) then
+    RegDeleteValue(HKCU, 'Software\Classes\Drive\shell', '');
+end;
+
+function HasCommandLineSwitch(const SwitchName: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), SwitchName) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function ShouldRelaunchAfterInstall: Boolean;
+begin
+  Result := WizardSilent and HasCommandLineSwitch('/RELAUNCH');
+end;
+
 procedure RemoveLegacyEntries;
 begin
   if RegKeyExists(HKCU, 'Software\Classes\Directory\shell\OpenInHexplorer') then
@@ -212,5 +250,6 @@ begin
   begin
     RemoveFromUserPath;
     RemoveLegacyEntries;
+    RemoveDefaultExplorerEntries;
   end;
 end;

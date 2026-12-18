@@ -192,6 +192,8 @@ pub enum FsMessage {
     },
     RecentLoaded(crate::recent::RecentHistory),
     ConfigReloaded(crate::config::Config),
+    DefaultExplorerState(bool),
+    DefaultExplorerUpdated(Result<bool, String>),
     MultiPropertiesUpdated {
         request_id: u64,
         data: MultiPropertiesData,

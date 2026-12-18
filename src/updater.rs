@@ -502,13 +502,20 @@ fn apply_portable_update(bytes: &[u8]) -> Result<(), String> {
     std::process::exit(0);
 }
 
+pub(crate) const INNO_UPDATE_ARGS: [&str; 4] = [
+    "/SILENT",
+    "/CLOSEAPPLICATIONS",
+    "/RESTARTAPPLICATIONS",
+    "/RELAUNCH",
+];
+
 fn launch_inno_setup_update(info: &UpdateInfo, bytes: &[u8]) -> Result<(), String> {
     let setup_path = std::env::temp_dir().join(format!("yex-update-{}-setup.exe", info.version));
     fs::write(&setup_path, bytes)
         .map_err(|err| format!("No se pudo guardar el instalador: {err}"))?;
 
     let mut command = Command::new(&setup_path);
-    command.args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"]);
+    command.args(INNO_UPDATE_ARGS);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -700,6 +707,13 @@ mod tests {
             Some("yex-setup.exe")
         );
         assert_eq!(update_asset_name(InstallKind::Msix), None);
+    }
+
+    #[test]
+    fn inno_updater_passes_relaunch_switch_for_silent_restart() {
+        assert!(INNO_UPDATE_ARGS.contains(&"/SILENT"));
+        assert!(INNO_UPDATE_ARGS.contains(&"/CLOSEAPPLICATIONS"));
+        assert!(INNO_UPDATE_ARGS.contains(&"/RELAUNCH"));
     }
 
     #[test]

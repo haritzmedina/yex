@@ -138,8 +138,13 @@ impl YexApp {
                 let new_tab_reserve = NEW_TAB_BTN_SIZE + 12.0;
                 let max_tabs_width = (center_rect.width() - new_tab_reserve).max(0.0);
                 let total_gaps = TAB_GAP * tab_count.saturating_sub(1) as f32;
+                let tab_min = if center_rect.width() < 260.0 {
+                    60.0
+                } else {
+                    TAB_MIN_WIDTH
+                };
                 let tab_width = ((max_tabs_width - total_gaps) / tab_count as f32)
-                    .clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH);
+                    .clamp(tab_min.min(max_tabs_width.max(1.0)), TAB_MAX_WIDTH);
                 let total_tabs_content_width = tab_width * tab_count as f32 + total_gaps;
                 let tabs_viewport_width = total_tabs_content_width.min(max_tabs_width);
 
@@ -418,9 +423,21 @@ impl YexApp {
                                     toolbar_action = Some(ToolbarAction::Reload);
                                 }
 
-                                // 4 botones a la derecha (28 px c/u) + espacios + caja de filtro
-                                let right_reserved = FILTER_WIDTH + 4.0 * 28.0 + 5.0 * 6.0;
-                                let path_width = (ui.available_width() - right_reserved).max(140.0);
+                                // 4 botones a la derecha (28 px c/u) + espacios + caja de filtro adaptable
+                                let avail_after_nav = ui.available_width();
+                                let right_buttons_w = 4.0 * 28.0 + 5.0 * 6.0;
+                                let show_filter = avail_after_nav >= right_buttons_w + 150.0;
+                                let filter_width = if !show_filter {
+                                    0.0
+                                } else if avail_after_nav < 380.0 {
+                                    (avail_after_nav * 0.28).clamp(72.0, 110.0)
+                                } else if avail_after_nav < 540.0 {
+                                    (avail_after_nav * 0.30).clamp(100.0, 170.0)
+                                } else {
+                                    FILTER_WIDTH
+                                };
+                                let right_reserved = filter_width + right_buttons_w;
+                                let path_width = (avail_after_nav - right_reserved).max(48.0);
 
                                 if tab.path_edit_mode {
                                     let path_response = toolbar_text_field(
@@ -683,43 +700,45 @@ impl YexApp {
                                         toolbar_action = Some(ToolbarAction::ToggleSearch);
                                     }
 
-                                    let filter_response = toolbar_text_field(
-                                        ui,
-                                        FILTER_WIDTH,
-                                        dark_mode,
-                                        border,
-                                        |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut tab.filter)
-                                                    .id_salt(("yex_filter", tab.id))
-                                                    .frame(egui::Frame::NONE)
-                                                    .font(egui::FontId::proportional(13.0))
-                                                    .align(egui::Align2::LEFT_CENTER)
-                                                    .margin(Margin::ZERO)
-                                                    .hint_text(if search_active {
-                                                        s.toolbar_search_hint
-                                                    } else {
-                                                        s.toolbar_filter_hint
-                                                    })
-                                                    .desired_width(f32::INFINITY),
-                                            )
-                                        },
-                                    );
-                                    if tab.filter_focus_input {
-                                        filter_response.request_focus();
-                                        tab.filter_focus_input = false;
-                                        if tab.filter_select_all {
-                                            select_all_text(ui, &filter_response, &tab.filter);
-                                            tab.filter_select_all = false;
+                                    if show_filter {
+                                        let filter_response = toolbar_text_field(
+                                            ui,
+                                            filter_width,
+                                            dark_mode,
+                                            border,
+                                            |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut tab.filter)
+                                                        .id_salt(("yex_filter", tab.id))
+                                                        .frame(egui::Frame::NONE)
+                                                        .font(egui::FontId::proportional(13.0))
+                                                        .align(egui::Align2::LEFT_CENTER)
+                                                        .margin(Margin::ZERO)
+                                                        .hint_text(if search_active {
+                                                            s.toolbar_search_hint
+                                                        } else {
+                                                            s.toolbar_filter_hint
+                                                        })
+                                                        .desired_width(f32::INFINITY),
+                                                )
+                                            },
+                                        );
+                                        if tab.filter_focus_input {
+                                            filter_response.request_focus();
+                                            tab.filter_focus_input = false;
+                                            if tab.filter_select_all {
+                                                select_all_text(ui, &filter_response, &tab.filter);
+                                                tab.filter_select_all = false;
+                                            }
                                         }
-                                    }
-                                    if filter_response.changed() {
-                                        tab.apply_filter();
-                                    }
-                                    let escape_pressed =
-                                        ui.input(|input| input.key_pressed(Key::Escape));
-                                    if filter_response.has_focus() && escape_pressed {
-                                        filter_response.surrender_focus();
+                                        if filter_response.changed() {
+                                            tab.apply_filter();
+                                        }
+                                        let escape_pressed =
+                                            ui.input(|input| input.key_pressed(Key::Escape));
+                                        if filter_response.has_focus() && escape_pressed {
+                                            filter_response.surrender_focus();
+                                        }
                                     }
                                 });
                             },
@@ -834,6 +853,7 @@ impl YexApp {
         }
         if view_mode != self.config.view_mode {
             self.config.view_mode = view_mode;
+            self.thumbnails.cancel_pending();
             self.config.save_async();
         }
         if let Some(action) = toolbar_action {

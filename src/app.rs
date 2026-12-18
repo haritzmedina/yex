@@ -85,6 +85,8 @@ pub struct YexApp {
     pub(crate) lang: Lang,
     pub(crate) settings_open: bool,
     pub(crate) settings_section: SettingsSection,
+    pub(crate) default_explorer_enabled: bool,
+    pub(crate) default_explorer_busy: bool,
     pub(crate) importing_pins: bool,
     pub(crate) file_clipboard: Option<FileClipboard>,
     pub(crate) active_operation: Option<OperationState>,
@@ -175,6 +177,11 @@ impl YexApp {
         startup: Startup,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
+        // Desactiva el zoom global de interfaz de egui (Ctrl+ / Ctrl-) para usarlo
+        // en el cambio de escala de los 5 modos de vista de archivos.
+        ctx.options_mut(|options| {
+            options.zoom_with_keyboard = false;
+        });
         crate::ui::fonts::install(&ctx, system_fonts);
         let file_watcher = FileWatcher::new(&ctx).ok();
         let Startup { config, quick_links, home_dir, system_dark, system_lang } = startup;
@@ -236,6 +243,8 @@ impl YexApp {
             lang,
             settings_open: false,
             settings_section: SettingsSection::default(),
+            default_explorer_enabled: false,
+            default_explorer_busy: false,
             importing_pins: false,
             file_clipboard: None,
             active_operation: None,
@@ -453,6 +462,9 @@ impl YexApp {
     ) {
         if tab_index >= self.tabs.len() {
             return;
+        }
+        if tab_index == self.active_tab {
+            self.thumbnails.cancel_pending();
         }
 
         let request_id = self.next_request_id;
@@ -1313,6 +1325,26 @@ impl YexApp {
                     }
                     self.refresh_available_integrations();
                     self.set_notice(self.lang.strings().notice_config_reloaded, false);
+                }
+                FsMessage::DefaultExplorerState(enabled) => {
+                    self.default_explorer_enabled = enabled;
+                }
+                FsMessage::DefaultExplorerUpdated(result) => {
+                    self.default_explorer_busy = false;
+                    match result {
+                        Ok(enabled) => {
+                            self.default_explorer_enabled = enabled;
+                            let notice = if enabled {
+                                self.lang.strings().notice_default_explorer_enabled
+                            } else {
+                                self.lang.strings().notice_default_explorer_disabled
+                            };
+                            self.set_notice(notice, false);
+                        }
+                        Err(err) => {
+                            self.set_notice(err, true);
+                        }
+                    }
                 }
                 FsMessage::Notice { text, is_error } => {
                     self.notice = Some(Notice {
@@ -2655,6 +2687,18 @@ impl YexApp {
                     self.config.save_async();
                 }
             }
+            TabAction::SetColumnWidths(widths) => {
+                let clamped = widths.clamped();
+                if self.config.column_widths != clamped {
+                    self.config.column_widths = clamped;
+                    self.config.save_async();
+                }
+            }
+            TabAction::ResetColumnWidths => {
+                self.config.column_widths.reset();
+                self.config.save_async();
+                self.set_notice(self.lang.strings().notice_column_widths_reset, false);
+            }
             TabAction::Drop {
                 source_tab_id,
                 paths,
@@ -2739,6 +2783,26 @@ impl YexApp {
         let new_window = ctx.input(|input| !input.modifiers.shift && !input.modifiers.alt)
             && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::N));
         let close_tab = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::W));
+
+        // Zoom de vistas con Ctrl + + / Ctrl + - (incluyendo teclado numérico).
+        let can_zoom_view = !self.active().is_recycle_bin() && !self.active().is_archive();
+        if can_zoom_view && !self.ctx.egui_wants_keyboard_input() {
+            let zoom_in = ctx.input_mut(|input| {
+                input.consume_key(Modifiers::CTRL, Key::Plus)
+                    || input.consume_key(Modifiers::CTRL, Key::Equals)
+                    || input.consume_key(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::Plus)
+                    || input.consume_key(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::Equals)
+            });
+            let zoom_out = ctx.input_mut(|input| {
+                input.consume_key(Modifiers::CTRL, Key::Minus)
+                    || input.consume_key(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::Minus)
+            });
+            if zoom_in {
+                self.step_view_mode(true);
+            } else if zoom_out {
+                self.step_view_mode(false);
+            }
+        }
 
         if previous_tab {
             self.cycle_tab(false);
@@ -3051,8 +3115,81 @@ impl YexApp {
         }
     }
 
+    pub(crate) fn step_view_mode(&mut self, zoom_in: bool) {
+        let next = if zoom_in {
+            self.config.view_mode.zoom_in()
+        } else {
+            self.config.view_mode.zoom_out()
+        };
+        if next != self.config.view_mode {
+            self.config.view_mode = next;
+            self.thumbnails.cancel_pending();
+            self.config.save_async();
+        }
+    }
+
     pub(crate) fn open_settings(&mut self) {
         self.settings_open = true;
+        if !updater::is_packaged_msix() {
+            let ctx = self.ctx.clone();
+            let tx = self.fs_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("yex-default-explorer-check".to_owned())
+                .spawn(move || {
+                    let enabled = shell::is_default_folder_explorer();
+                    let _ = tx.send(FsMessage::DefaultExplorerState(enabled));
+                    ctx.request_repaint();
+                });
+        }
+    }
+
+    pub(crate) fn request_set_default_explorer(&mut self, enabled: bool) {
+        if self.default_explorer_busy || updater::is_packaged_msix() {
+            return;
+        }
+        self.default_explorer_busy = true;
+        let ctx = self.ctx.clone();
+        let tx = self.fs_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("yex-default-explorer-set".to_owned())
+            .spawn(move || {
+                let result = shell::set_default_folder_explorer(enabled).map(|()| enabled);
+                let _ = tx.send(FsMessage::DefaultExplorerUpdated(result));
+                ctx.request_repaint();
+            });
+    }
+
+    pub(crate) fn spawn_reload_config(&self) {
+        let ctx = self.ctx.clone();
+        let tx = self.fs_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("yex-reload-config".to_owned())
+            .spawn(move || {
+                let loaded = Config::load();
+                let _ = tx.send(FsMessage::ConfigReloaded(loaded));
+                ctx.request_repaint();
+            });
+    }
+
+    pub(crate) fn spawn_open_config_toml(&self) {
+        let cfg_snapshot = self.config.clone();
+        let ctx = self.ctx.clone();
+        let tx = self.fs_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("yex-open-config".to_owned())
+            .spawn(move || {
+                let path = crate::config::config_path();
+                if !path.exists() {
+                    cfg_snapshot.save_blocking();
+                }
+                if let Err(text) = shell::open_path_native(&path) {
+                    let _ = tx.send(FsMessage::Notice {
+                        text,
+                        is_error: true,
+                    });
+                    ctx.request_repaint();
+                }
+            });
     }
 
     pub(crate) fn open_network_dialog(&mut self) {
@@ -4228,50 +4365,8 @@ impl YexApp {
             }
         }
 
-        // 5. Opciones y comandos de la aplicación (con palabras clave para búsqueda directa)
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_theme_dark,
-            s.settings_tab_appearance,
-            "tema oscuro dark theme mode apariencia color",
-            "",
-            PaletteCategory::Option,
-            PaletteAction::SetThemeDark(true),
-        ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_theme_light,
-            s.settings_tab_appearance,
-            "tema claro light theme mode apariencia color",
-            "",
-            PaletteCategory::Option,
-            PaletteAction::SetThemeDark(false),
-        ));
-        for (mode, keywords) in [
-            (ViewMode::Details, "vista detalles tabla details view table"),
-            (ViewMode::List, "vista lista list view"),
-            (ViewMode::SmallIcons, "vista iconos pequeños small icons"),
-            (ViewMode::LargeIcons, "vista iconos cuadricula miniaturas grid large icons thumbnails"),
-        ] {
-            entries.push(PaletteEntry::with_keywords(
-                lang.view_mode_label(mode), s.toolbar_view_mode, keywords,
-                "", PaletteCategory::Option, PaletteAction::SetViewMode(mode),
-            ));
-        }
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_toggle_hidden,
-            s.settings_tab_files,
-            "ocultos hidden archivos files vista mostrar ocultar",
-            "",
-            PaletteCategory::Option,
-            PaletteAction::ToggleHidden,
-        ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_toggle_extensions,
-            s.settings_tab_files,
-            "extensiones extensions archivos files vista mostrar ocultar",
-            "",
-            PaletteCategory::Option,
-            PaletteAction::ToggleExtensions,
-        ));
+        // 5. Opciones explícitas y comandos de la aplicación (sin toggles ambiguos)
+        build_app_option_palette_entries(&mut entries, &self.config, lang);
         entries.push(PaletteEntry::with_keywords(
             s.palette_act_toggle_preview,
             s.toolbar_preview,
@@ -4385,14 +4480,6 @@ impl YexApp {
                 ));
             }
         }
-        for (label, section) in [
-            (s.settings_tab_files, SettingsSection::Files),
-            (s.settings_tab_integrations, SettingsSection::Integrations),
-            (s.settings_tab_quick_access, SettingsSection::QuickAccess),
-        ] {
-            entries.push(PaletteEntry::new(label, s.toolbar_settings, "", PaletteCategory::Option,
-                PaletteAction::OpenSettings(Some(section))));
-        }
         entries.push(PaletteEntry::with_keywords(
             s.palette_act_settings,
             "",
@@ -4402,36 +4489,12 @@ impl YexApp {
             PaletteAction::OpenSettings(None),
         ));
         entries.push(PaletteEntry::with_keywords(
-            s.palette_act_settings_appearance,
-            s.toolbar_settings,
-            "ajustes apariencia tema vista settings appearance theme",
-            "",
-            PaletteCategory::Option,
-            PaletteAction::OpenSettings(Some(SettingsSection::Appearance)),
-        ));
-        entries.push(PaletteEntry::with_keywords(
             s.palette_act_settings_language,
             s.toolbar_settings,
             "ajustes idioma lenguaje settings language",
             "",
             PaletteCategory::Option,
             PaletteAction::OpenSettings(Some(SettingsSection::Appearance)),
-        ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_settings_updates,
-            s.toolbar_settings,
-            "ajustes actualizaciones version settings updates",
-            "",
-            PaletteCategory::Option,
-            PaletteAction::OpenSettings(Some(SettingsSection::Updates)),
-        ));
-        entries.push(PaletteEntry::with_keywords(
-            s.palette_act_check_updates,
-            s.settings_tab_updates,
-            "comprobar buscar actualizaciones updates version",
-            "",
-            PaletteCategory::Action,
-            PaletteAction::CheckUpdates,
         ));
         entries.push(PaletteEntry::with_keywords(
             s.palette_act_empty_trash,
@@ -4458,33 +4521,80 @@ impl YexApp {
                 let index = self.active_tab;
                 self.load_tab_location(index, TabLocation::RecycleBin, true);
             }
-            PaletteAction::SetThemeDark(dark) => {
-                self.config.theme = if dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                };
-                self.dark_mode = effective_dark(self.config.theme, self.system_dark);
-                apply_theme(&self.ctx, self.dark_mode);
-                crate::win_frame::apply_dark_mode(self.window_hwnd, self.dark_mode);
-                self.config.save_async();
+            PaletteAction::SetTheme(theme) => {
+                if self.config.theme != theme {
+                    self.config.theme = theme;
+                    if theme == ThemeMode::System {
+                        let ctx = self.ctx.clone();
+                        let tx = self.fs_tx.clone();
+                        std::thread::spawn(move || {
+                            let dark = detect_system_dark();
+                            let _ = tx.send(FsMessage::SystemThemeRead { dark });
+                            ctx.request_repaint();
+                        });
+                    }
+                    self.dark_mode = effective_dark(self.config.theme, self.system_dark);
+                    apply_theme(&self.ctx, self.dark_mode);
+                    crate::win_frame::apply_dark_mode(self.window_hwnd, self.dark_mode);
+                    self.config.save_async();
+                }
             }
             PaletteAction::SetViewMode(mode) => {
                 if self.config.view_mode != mode {
                     self.config.view_mode = mode;
+                    self.thumbnails.cancel_pending();
                     self.config.save_async();
                 }
             }
-            PaletteAction::ToggleHidden => {
-                self.config.show_hidden = !self.config.show_hidden;
-                self.config.save_async();
-                for i in 0..self.tabs.len() {
-                    self.reload_tab(i);
+            PaletteAction::SetShowHidden(show) => {
+                if self.config.show_hidden != show {
+                    self.config.show_hidden = show;
+                    self.config.save_async();
+                    for i in 0..self.tabs.len() {
+                        self.reload_tab(i);
+                    }
                 }
             }
-            PaletteAction::ToggleExtensions => {
-                self.config.hide_known_extensions = !self.config.hide_known_extensions;
-                self.config.save_async();
+            PaletteAction::SetShowExtensions(show) => {
+                let hide_known = !show;
+                if self.config.hide_known_extensions != hide_known {
+                    self.config.hide_known_extensions = hide_known;
+                    self.config.save_async();
+                }
+            }
+            PaletteAction::SetPersistRecent(enabled) => {
+                if self.config.persist_recent != enabled {
+                    self.config.persist_recent = enabled;
+                    if enabled {
+                        recent::save_recent_async(
+                            self.recent_history.clone(),
+                            self.config.recent_retention,
+                        );
+                    }
+                    self.config.save_async();
+                }
+            }
+            PaletteAction::SetPersistRecentNetwork(include) => {
+                if self.config.persist_recent_network != include {
+                    self.config.persist_recent_network = include;
+                    if !include {
+                        self.recent_history.retain_local_only(&self.remote_drives);
+                    }
+                    if self.config.persist_recent {
+                        recent::save_recent_async(
+                            self.recent_history.clone(),
+                            self.config.recent_retention,
+                        );
+                    }
+                    self.config.save_async();
+                }
+            }
+            PaletteAction::SetUseWindowsTerminal(enabled) => {
+                if self.config.integrations.use_windows_terminal != enabled {
+                    self.config.integrations.use_windows_terminal = enabled;
+                    self.refresh_available_integrations();
+                    self.config.save_async();
+                }
             }
             PaletteAction::TogglePreview => self.toggle_preview(),
             PaletteAction::NewTab => self.new_tab(),
@@ -4565,6 +4675,14 @@ impl YexApp {
             PaletteAction::RunIntegration(action) => self.run_integration_action(action),
             PaletteAction::ConnectNetwork => self.open_network_dialog(),
             PaletteAction::Reload => self.reload_active(),
+            PaletteAction::ReloadConfig => self.spawn_reload_config(),
+            PaletteAction::OpenConfigToml => self.spawn_open_config_toml(),
+            PaletteAction::ClearRecent => self.clear_recent_history(),
+            PaletteAction::ResetColumnWidths => {
+                self.config.column_widths.reset();
+                self.config.save_async();
+                self.set_notice(self.lang.strings().notice_column_widths_reset, false);
+            }
             PaletteAction::NewTextFile => {
                 if let Some(parent) = self.active().current_dir().map(Path::to_path_buf) {
                     self.open_new_notepad_file_dialog(parent);
@@ -5035,6 +5153,263 @@ fn status_transfer_indicator(
         .on_hover_text(tooltip)
 }
 
+pub(crate) fn build_app_option_palette_entries(
+    entries: &mut Vec<PaletteEntry>,
+    config: &Config,
+    lang: Lang,
+) {
+    let s = lang.strings();
+    let sub = |base: &str, active: bool| -> String {
+        if active {
+            format!("{base} ({})", s.palette_current)
+        } else {
+            base.to_owned()
+        }
+    };
+
+    // Tema: Claro / Oscuro / Sistema
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_theme_light,
+        sub(s.settings_tab_appearance, config.theme == ThemeMode::Light),
+        "tema claro light theme mode apariencia color",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetTheme(ThemeMode::Light),
+    ));
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_theme_dark,
+        sub(s.settings_tab_appearance, config.theme == ThemeMode::Dark),
+        "tema oscuro dark theme mode apariencia color",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetTheme(ThemeMode::Dark),
+    ));
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_theme_system,
+        sub(s.settings_tab_appearance, config.theme == ThemeMode::System),
+        "tema sistema system theme mode auto apariencia color",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetTheme(ThemeMode::System),
+    ));
+
+    // Vistas: Detalles / Lista / Iconos pequeños / Iconos grandes / Iconos gigantes
+    for (mode, title, keywords) in [
+        (
+            ViewMode::Details,
+            s.palette_act_view_details,
+            "vista detalles tabla details view table",
+        ),
+        (
+            ViewMode::List,
+            s.palette_act_view_list,
+            "vista lista list view columnas",
+        ),
+        (
+            ViewMode::SmallIcons,
+            s.palette_act_view_small_icons,
+            "vista iconos pequeños small icons cuadricula",
+        ),
+        (
+            ViewMode::LargeIcons,
+            s.palette_act_view_large_icons,
+            "vista iconos grandes cuadricula miniaturas grid large icons thumbnails",
+        ),
+        (
+            ViewMode::GiantIcons,
+            s.palette_act_view_giant_icons,
+            "vista iconos gigantes extra grandes miniaturas giant extra large icons thumbnails",
+        ),
+    ] {
+        entries.push(PaletteEntry::with_keywords(
+            title,
+            sub(s.toolbar_view_mode, config.view_mode == mode),
+            keywords,
+            "",
+            PaletteCategory::Option,
+            PaletteAction::SetViewMode(mode),
+        ));
+    }
+
+    // Mostrar / Ocultar archivos ocultos
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_show_hidden,
+        sub(s.settings_tab_files, config.show_hidden),
+        "mostrar archivos ocultos show hidden files",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetShowHidden(true),
+    ));
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_hide_hidden,
+        sub(s.settings_tab_files, !config.show_hidden),
+        "ocultar archivos ocultos hide hidden files",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetShowHidden(false),
+    ));
+
+    // Mostrar / Ocultar extensiones de archivo
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_show_extensions,
+        sub(s.settings_tab_files, !config.hide_known_extensions),
+        "mostrar extensiones archivo show file extensions",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetShowExtensions(true),
+    ));
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_hide_extensions,
+        sub(s.settings_tab_files, config.hide_known_extensions),
+        "ocultar extensiones archivo hide file extensions",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetShowExtensions(false),
+    ));
+
+    // Historial reciente: Activar / Desactivar
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_recent_enable,
+        sub(s.settings_tab_files, config.persist_recent),
+        "historial reciente activar enable recent history",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetPersistRecent(true),
+    ));
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_recent_disable,
+        sub(s.settings_tab_files, !config.persist_recent),
+        "historial reciente desactivar disable recent history",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetPersistRecent(false),
+    ));
+
+    // Rutas de red en recientes: Incluir / Excluir
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_recent_network_include,
+        sub(s.settings_tab_files, config.persist_recent_network),
+        "rutas red recientes incluir include network unc recent",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetPersistRecentNetwork(true),
+    ));
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_recent_network_exclude,
+        sub(s.settings_tab_files, !config.persist_recent_network),
+        "rutas red recientes excluir exclude network unc recent",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetPersistRecentNetwork(false),
+    ));
+
+    // Windows Terminal (wt.exe): Activar / Desactivar
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_wt_enable,
+        sub(
+            s.settings_tab_integrations,
+            config.integrations.use_windows_terminal,
+        ),
+        "windows terminal wt.exe activar enable consola",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetUseWindowsTerminal(true),
+    ));
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_wt_disable,
+        sub(
+            s.settings_tab_integrations,
+            !config.integrations.use_windows_terminal,
+        ),
+        "windows terminal wt.exe desactivar disable consola",
+        "",
+        PaletteCategory::Option,
+        PaletteAction::SetUseWindowsTerminal(false),
+    ));
+
+    // Accesos directos a las 5 secciones de Ajustes
+    for (title, keywords, section) in [
+        (
+            s.palette_act_settings_appearance,
+            "ajustes apariencia tema vista idioma settings appearance theme",
+            SettingsSection::Appearance,
+        ),
+        (
+            s.palette_act_settings_files,
+            "ajustes archivos vistas columnas ocultos settings files views",
+            SettingsSection::Files,
+        ),
+        (
+            s.palette_act_settings_integrations,
+            "ajustes integraciones programas explorador predeterminado settings integrations",
+            SettingsSection::Integrations,
+        ),
+        (
+            s.palette_act_settings_quick_access,
+            "ajustes accesos rapidos fijados barra lateral settings quick access",
+            SettingsSection::QuickAccess,
+        ),
+        (
+            s.palette_act_settings_updates,
+            "ajustes actualizaciones version settings updates",
+            SettingsSection::Updates,
+        ),
+    ] {
+        entries.push(PaletteEntry::with_keywords(
+            title,
+            s.toolbar_settings,
+            keywords,
+            "",
+            PaletteCategory::Option,
+            PaletteAction::OpenSettings(Some(section)),
+        ));
+    }
+
+    // Nuevas acciones rápidas
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_reload_config,
+        "config.toml",
+        "recargar configuracion config.toml reload config",
+        "",
+        PaletteCategory::Action,
+        PaletteAction::ReloadConfig,
+    ));
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_open_config,
+        "config.toml",
+        "abrir configuracion config.toml open edit config",
+        "",
+        PaletteCategory::Action,
+        PaletteAction::OpenConfigToml,
+    ));
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_clear_recent,
+        s.settings_tab_files,
+        "limpiar borrar historial recientes clear recent history",
+        "",
+        PaletteCategory::Action,
+        PaletteAction::ClearRecent,
+    ));
+    if config.view_mode == ViewMode::Details {
+        entries.push(PaletteEntry::with_keywords(
+            s.palette_act_reset_column_widths,
+            s.view_details,
+            "restablecer anchos columnas detalles reset column widths",
+            "",
+            PaletteCategory::Action,
+            PaletteAction::ResetColumnWidths,
+        ));
+    }
+    entries.push(PaletteEntry::with_keywords(
+        s.palette_act_check_updates,
+        s.settings_tab_updates,
+        "comprobar buscar actualizaciones ahora check updates now version",
+        "",
+        PaletteCategory::Action,
+        PaletteAction::CheckUpdates,
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5303,5 +5678,75 @@ mod tests {
         tab.clear_selection();
         assert!(tab.selected_paths().is_empty());
         assert!(tab.anchor.is_none());
+    }
+
+    #[test]
+    fn palette_contains_explicit_state_commands_and_new_actions() {
+        let mut cfg = Config {
+            view_mode: ViewMode::Details,
+            show_hidden: true,
+            theme: ThemeMode::Dark,
+            ..Default::default()
+        };
+        let mut entries = Vec::new();
+        build_app_option_palette_entries(&mut entries, &cfg, Lang::Es);
+
+        let has = |target: PaletteAction| entries.iter().any(|e| e.action == target);
+        assert!(has(PaletteAction::SetShowHidden(true)));
+        assert!(has(PaletteAction::SetShowHidden(false)));
+        assert!(has(PaletteAction::SetShowExtensions(true)));
+        assert!(has(PaletteAction::SetShowExtensions(false)));
+        assert!(has(PaletteAction::SetTheme(ThemeMode::Light)));
+        assert!(has(PaletteAction::SetTheme(ThemeMode::Dark)));
+        assert!(has(PaletteAction::SetTheme(ThemeMode::System)));
+        for mode in ViewMode::ALL {
+            assert!(has(PaletteAction::SetViewMode(mode)));
+        }
+        assert!(has(PaletteAction::SetPersistRecent(true)));
+        assert!(has(PaletteAction::SetPersistRecent(false)));
+        assert!(has(PaletteAction::SetPersistRecentNetwork(true)));
+        assert!(has(PaletteAction::SetPersistRecentNetwork(false)));
+        assert!(has(PaletteAction::SetUseWindowsTerminal(true)));
+        assert!(has(PaletteAction::SetUseWindowsTerminal(false)));
+
+        // Accesos directos a las 5 secciones de Ajustes.
+        for section in [
+            SettingsSection::Appearance,
+            SettingsSection::Files,
+            SettingsSection::Integrations,
+            SettingsSection::QuickAccess,
+            SettingsSection::Updates,
+        ] {
+            assert!(has(PaletteAction::OpenSettings(Some(section))));
+        }
+
+        // Nuevas acciones rápidas.
+        assert!(has(PaletteAction::ReloadConfig));
+        assert!(has(PaletteAction::OpenConfigToml));
+        assert!(has(PaletteAction::ClearRecent));
+        assert!(has(PaletteAction::ResetColumnWidths));
+        assert!(has(PaletteAction::CheckUpdates));
+
+        // La opción activa incluye la marca `(actual)` en el subtítulo.
+        let active_theme = entries
+            .iter()
+            .find(|e| e.action == PaletteAction::SetTheme(ThemeMode::Dark))
+            .expect("tema oscuro");
+        assert!(active_theme.subtitle.contains("(actual)"));
+        let inactive_theme = entries
+            .iter()
+            .find(|e| e.action == PaletteAction::SetTheme(ThemeMode::Light))
+            .expect("tema claro");
+        assert!(!inactive_theme.subtitle.contains("(actual)"));
+
+        // Restablecer anchos de columnas solo aparece en vista Detalles.
+        cfg.view_mode = ViewMode::LargeIcons;
+        let mut icon_entries = Vec::new();
+        build_app_option_palette_entries(&mut icon_entries, &cfg, Lang::Es);
+        assert!(
+            !icon_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::ResetColumnWidths)
+        );
     }
 }

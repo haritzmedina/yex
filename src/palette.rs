@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::config::ViewMode;
+use crate::config::{ThemeMode, ViewMode};
 use crate::integrations::{IntegrationAction, TerminalShell};
 use crate::state::tab::SortColumn;
 use crate::ui::modals::SettingsSection;
@@ -24,16 +24,23 @@ pub(crate) enum PaletteAction {
     Navigate(PathBuf),
     OpenFile(PathBuf),
     OpenRecycleBin,
-    SetThemeDark(bool),
+    SetTheme(ThemeMode),
     SetViewMode(ViewMode),
-    ToggleHidden,
-    ToggleExtensions,
+    SetShowHidden(bool),
+    SetShowExtensions(bool),
+    SetPersistRecent(bool),
+    SetPersistRecentNetwork(bool),
+    SetUseWindowsTerminal(bool),
     TogglePreview,
     NewTab,
     NewWindow,
     OpenTerminal(TerminalShell),
     ConnectNetwork,
     Reload,
+    ReloadConfig,
+    OpenConfigToml,
+    ClearRecent,
+    ResetColumnWidths,
     NewTextFile,
     NewFolder,
     SortBy(SortColumn),
@@ -290,7 +297,7 @@ mod tests {
                 "theme dark mode oscuro apariencia",
                 "",
                 PaletteCategory::Option,
-                PaletteAction::SetThemeDark(true),
+                PaletteAction::SetTheme(ThemeMode::Dark),
             ),
             PaletteEntry::with_keywords(
                 "Vista de iconos / cuadrícula",

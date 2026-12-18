@@ -75,6 +75,7 @@ fn main() -> eframe::Result {
 }
 
 fn run_gui(initial_path: Option<PathBuf>, initial_select: Option<PathBuf>) -> eframe::Result {
+    win_frame::enable_per_monitor_dpi_awareness();
     let system_fonts = fonts::load_system_fonts();
     let startup = app::Startup::load();
     let native_options = eframe::NativeOptions {
@@ -83,7 +84,10 @@ fn run_gui(initial_path: Option<PathBuf>, initial_select: Option<PathBuf>) -> ef
             .with_app_id("yex")
             .with_icon(window_icon())
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([1000.0, 560.0]),
+            .with_min_inner_size([
+                win_frame::MIN_WINDOW_WIDTH_LOGICAL,
+                win_frame::MIN_WINDOW_HEIGHT_LOGICAL,
+            ]),
         ..Default::default()
     };
 

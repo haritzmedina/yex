@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Align, Align2, FontId, Layout, Margin, RichText, Sense, Vec2};
 
 use crate::app::YexApp;
-use crate::config::Config;
+use crate::config::{Config, QuickAccessItem};
 use crate::i18n::Lang;
 use crate::network;
 use crate::state::tab::{ContextAction, TabLocation};
@@ -225,6 +225,20 @@ fn sidebar_drive_row(
     response
 }
 
+pub(crate) fn quick_access_item_for_icon(icon: LinkIcon) -> Option<QuickAccessItem> {
+    match icon {
+        LinkIcon::Home => Some(QuickAccessItem::Home),
+        LinkIcon::Desktop => Some(QuickAccessItem::Desktop),
+        LinkIcon::Downloads => Some(QuickAccessItem::Downloads),
+        LinkIcon::Documents => Some(QuickAccessItem::Documents),
+        LinkIcon::Pictures => Some(QuickAccessItem::Pictures),
+        LinkIcon::Music => Some(QuickAccessItem::Music),
+        LinkIcon::Videos => Some(QuickAccessItem::Videos),
+        LinkIcon::Trash => Some(QuickAccessItem::RecycleBin),
+        _ => None,
+    }
+}
+
 pub(crate) fn quick_link_label(link: &QuickLink, lang: Lang) -> &str {
     let s = lang.strings();
     match link.icon {
@@ -259,11 +273,20 @@ impl YexApp {
         let has_clipboard = self.has_file_clipboard();
         let dark_mode = self.dark_mode;
         let base = surface_base(dark_mode);
+        let window_width = ui.available_width();
+        // En ventanas muy estrechas (< 540 px lógicos) ocultamos temporalmente la barra
+        // lateral para que la lista de archivos mantenga espacio usable sin empujar egui.
+        if window_width < 540.0 {
+            return;
+        }
+        let sidebar_min = if window_width < 760.0 { 130.0 } else { 170.0 };
+        let sidebar_max = (window_width * 0.35).clamp(sidebar_min, 360.0);
+        let sidebar_default = SIDEBAR_WIDTH.clamp(sidebar_min, sidebar_max);
 
         egui::Panel::left("yex_sidebar")
-            .default_size(SIDEBAR_WIDTH)
-            .min_size(170.0)
-            .max_size(360.0)
+            .default_size(sidebar_default)
+            .min_size(sidebar_min)
+            .max_size(sidebar_max)
             .resizable(true)
             .frame(
                 egui::Frame::NONE
@@ -280,64 +303,88 @@ impl YexApp {
                     .id_salt("yex_sidebar_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label(RichText::new(s.sidebar_quick_access).size(11.0).weak());
-                        ui.add_space(4.0);
+                        let visible_quick_links: Vec<&QuickLink> = self
+                            .quick_links
+                            .iter()
+                            .filter(|link| {
+                                quick_access_item_for_icon(link.icon)
+                                    .is_none_or(|item| self.config.is_quick_access_visible(item))
+                            })
+                            .collect();
+                        let show_trash =
+                            self.config.is_quick_access_visible(QuickAccessItem::RecycleBin);
+                        let show_quick_access_section =
+                            !self.config.all_quick_access_hidden()
+                                && (!visible_quick_links.is_empty() || show_trash);
 
-                        for link in &self.quick_links {
-                            let label = quick_link_label(link, lang);
-                            let response = sidebar_row(
-                                ui,
-                                link.icon,
-                                label,
-                                current_dir.is_some_and(|dir| same_path(&link.path, dir)),
-                            );
-                            if response.clicked() {
-                                navigate_to = Some(link.path.clone());
-                            }
-                            response.context_menu(|ui| {
-                                let menu_options = FolderMenuOptions {
-                                    has_clipboard,
-                                    pinned: pinned_keys.contains(&pinned_key(&link.path)),
-                                    integrations: &integrations,
-                                    lang,
-                                    show_open: true,
-                                    show_pin: true,
-                                    show_refresh: false,
-                                };
-                                if let Some(action) =
-                                    folder_context_menu(ui, &link.path, &menu_options)
-                                {
-                                    sidebar_action = Some(action);
-                                    ui.close();
+                        if show_quick_access_section {
+                            ui.label(RichText::new(s.sidebar_quick_access).size(11.0).weak());
+                            ui.add_space(4.0);
+
+                            for link in visible_quick_links {
+                                let label = quick_link_label(link, lang);
+                                let response = sidebar_row(
+                                    ui,
+                                    link.icon,
+                                    label,
+                                    current_dir.is_some_and(|dir| same_path(&link.path, dir)),
+                                );
+                                if response.clicked() {
+                                    navigate_to = Some(link.path.clone());
                                 }
-                            });
-                        }
+                                response.context_menu(|ui| {
+                                    let menu_options = FolderMenuOptions {
+                                        has_clipboard,
+                                        pinned: pinned_keys.contains(&pinned_key(&link.path)),
+                                        integrations: &integrations,
+                                        lang,
+                                        show_open: true,
+                                        show_pin: true,
+                                        show_refresh: false,
+                                    };
+                                    if let Some(action) =
+                                        folder_context_menu(ui, &link.path, &menu_options)
+                                    {
+                                        sidebar_action = Some(action);
+                                        ui.close();
+                                    }
+                                });
+                            }
 
-                        ui.add_space(2.0);
-                        let trash_response =
-                            sidebar_row(ui, LinkIcon::Trash, s.sidebar_trash, is_trash_active);
-                        if trash_response.clicked() {
-                            open_trash = true;
-                        }
-                        if trash_response.middle_clicked() {
-                            open_trash_new_tab = true;
-                        }
-                        trash_response.context_menu(|ui| {
-                            if ui.button(s.open).clicked() {
-                                open_trash = true;
-                                ui.close();
+                            if show_trash {
+                                ui.add_space(2.0);
+                                let trash_response = sidebar_row(
+                                    ui,
+                                    LinkIcon::Trash,
+                                    s.sidebar_trash,
+                                    is_trash_active,
+                                );
+                                if trash_response.clicked() {
+                                    open_trash = true;
+                                }
+                                if trash_response.middle_clicked() {
+                                    open_trash_new_tab = true;
+                                }
+                                trash_response.context_menu(|ui| {
+                                    if ui.button(s.open).clicked() {
+                                        open_trash = true;
+                                        ui.close();
+                                    }
+                                    if ui.button(s.open_new_tab).clicked() {
+                                        open_trash_new_tab = true;
+                                        ui.close();
+                                    }
+                                });
+                                trash_response.on_hover_text(s.sidebar_trash_tooltip);
                             }
-                            if ui.button(s.open_new_tab).clicked() {
-                                open_trash_new_tab = true;
-                                ui.close();
-                            }
-                        });
-                        trash_response.on_hover_text(s.sidebar_trash_tooltip);
+                        }
 
                         if !self.favorites.is_empty() {
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(4.0);
+                            if show_quick_access_section {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                            }
                             ui.label(RichText::new(s.sidebar_pinned).size(11.5).weak());
                             ui.add_space(3.0);
                             for link in &self.favorites {

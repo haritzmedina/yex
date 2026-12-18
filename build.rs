@@ -21,12 +21,24 @@ fn main() {
         resource.set("CompanyName", "yex");
         resource.set("LegalCopyright", "Copyright © 2026 yex");
         resource.set("OriginalFilename", "yex.exe");
-        resource.set("FileVersion", "1.3.0.0");
-        resource.set("ProductVersion", "1.3.0.0");
-        // 1.3.0.0: versión mayor 1, menor 3, revisión 0 y build 0.
-        let version = 0x0001_0003_0000_0000;
+        resource.set("FileVersion", "1.4.0.0");
+        resource.set("ProductVersion", "1.4.0.0");
+        // 1.4.0.0: versión mayor 1, menor 4, revisión 0 y build 0.
+        let version = 0x0001_0004_0000_0000;
         resource.set_version_info(winresource::VersionInfo::FILEVERSION, version);
         resource.set_version_info(winresource::VersionInfo::PRODUCTVERSION, version);
+        resource.set_manifest(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+"#,
+        );
 
         resource.compile().unwrap_or_else(|err| {
             panic!("no se pudieron incrustar los recursos de Windows: {err}")

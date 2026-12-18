@@ -12,7 +12,7 @@ use globset::GlobMatcher;
 use trash::TrashItem;
 
 use crate::archive::{self, ArchiveEntry, ArchiveIndex};
-use crate::config::{ColumnSettings, ViewMode};
+use crate::config::{ColumnSettings, ColumnWidths, ViewMode};
 use crate::fs_ops::EntryInfo;
 use crate::i18n::Lang;
 use crate::integrations::{AvailableIntegrations, IntegrationAction};
@@ -117,6 +117,8 @@ pub(crate) enum TabAction {
     Trash(TrashAction),
     Archive(ArchiveAction),
     SetColumns(ColumnSettings),
+    SetColumnWidths(ColumnWidths),
+    ResetColumnWidths,
     Drop {
         source_tab_id: u64,
         paths: Vec<PathBuf>,
@@ -172,6 +174,7 @@ pub(crate) struct TabUiOptions<'a> {
     pub(crate) hide_known_extensions: bool,
     pub(crate) view_mode: ViewMode,
     pub(crate) columns: &'a ColumnSettings,
+    pub(crate) column_widths: ColumnWidths,
     pub(crate) pinned: &'a HashSet<String>,
     pub(crate) integrations: &'a AvailableIntegrations,
     pub(crate) lang: Lang,
@@ -202,7 +205,7 @@ pub(crate) struct Marquee {
     pub(crate) base: Option<HashSet<PathBuf>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SortColumn {
     Name,
     Size,
