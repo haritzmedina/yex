@@ -2,7 +2,7 @@
 
 `yex` stores all user settings and history locally in plain text under `%APPDATA%\yex\`:
 
-- `%APPDATA%\yex\config.toml` — Application preferences, columns, built-in integrations, and declarative `[[custom_integrations]]`.
+- `%APPDATA%\yex\config.toml` — Application preferences, columns, column widths, built-in integrations, and declarative `[[custom_integrations]]`.
 - `%APPDATA%\yex\recent.json` — Persistent recent folders and files history.
 
 Writes are atomic (written to a `.tmp` file, synced, and renamed) on a dedicated background writer thread.
@@ -24,7 +24,8 @@ All keys are optional; omitted keys fall back to their defaults.
 | `show_system` | bool | `false` | Show protected operating system files |
 | `hide_known_extensions` | bool | `false` | Hide common file extensions in file views |
 | `folders_first` | bool | `true` | Sort folders before files |
-| `view_mode` | string | `"details"` | `"details"`, `"list"`, `"small_icons"`, `"large_icons"` |
+| `view_mode` | string | `"details"` | `"details"` (*Detalles*), `"list"` (*Lista*), `"small_icons"` (*Iconos pequeños*), `"large_icons"` (*Iconos grandes*), `"giant_icons"` (*Iconos gigantes*). The legacy alias `"extra_large_icons"` is accepted for `"giant_icons"` |
+| `hidden_quick_access` | `string[]` | `[]` | Quick Access sidebar items to hide. Allowed values: `"home"`, `"desktop"`, `"downloads"`, `"documents"`, `"pictures"`, `"music"`, `"videos"`, `"recycle_bin"` |
 | `network_links` | `string[]` | `[]` | Saved UNC/SMB paths shown in the sidebar |
 | `transfer_details` | bool | `false` | Show speed, ETA, and throughput graph in the transfer panel |
 | `auto_check_updates` | bool | `true` | Check GitHub releases on startup (disabled automatically on MSIX) |
@@ -44,6 +45,20 @@ All keys are optional; omitted keys fall back to their defaults.
 | `modified` | bool | `true` |
 | `created` | bool | `false` |
 | `kind` | bool | `false` |
+
+---
+
+## Details Column Widths (`[column_widths]`)
+
+Widths are stored as floating-point numbers in logical pixels. Dragging a column separator saves the clamped width automatically; double-clicking a separator auto-fits that column (Name and Kind measure visible entries; Size, Modified, and Created reset to their defaults). Reset all widths from **Settings → Files & views**, from the column header menu, or from `Ctrl+K` → **Reset column widths**.
+
+| Key | Type | Default | Clamp range |
+|---|---|---|---|
+| `name` | number (float) | `340.0` | `120.0`–`960.0` |
+| `size` | number (float) | `110.0` | `70.0`–`260.0` |
+| `modified` | number (float) | `190.0` | `110.0`–`340.0` |
+| `created` | number (float) | `190.0` | `110.0`–`340.0` |
+| `kind` | number (float) | `130.0` | `80.0`–`320.0` |
 
 ---
 
@@ -81,6 +96,7 @@ show_system = false
 hide_known_extensions = false
 folders_first = true
 view_mode = "details"
+hidden_quick_access = ["music"]
 network_links = []
 transfer_details = true
 auto_check_updates = true
@@ -95,6 +111,13 @@ size = true
 modified = true
 created = false
 kind = false
+
+[column_widths]
+name = 340.0
+size = 110.0
+modified = 190.0
+created = 190.0
+kind = 130.0
 
 [integrations]
 terminal = true

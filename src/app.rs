@@ -1200,7 +1200,7 @@ impl YexApp {
                                 self.file_clipboard = None;
                             }
                             if operation.clear_native_file_list_on_success {
-                                native_clipboard::spawn_clear_file_list();
+                                native_clipboard::spawn_notify_optimized_move_succeeded();
                                 self.file_clipboard = None;
                             }
                         }
@@ -1234,7 +1234,7 @@ impl YexApp {
                             self.file_clipboard = None;
                         }
                         if operation.clear_native_file_list_on_success {
-                            native_clipboard::spawn_clear_file_list();
+                            native_clipboard::spawn_notify_optimized_move_succeeded();
                             self.file_clipboard = None;
                         }
                         if !operation.prune_clipboard_paths.is_empty()

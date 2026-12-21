@@ -54,9 +54,9 @@ yex ls [path] [--json] [--hidden] [--sort name|size|date]
 | Flag | Default | Description |
 |---|---|---|
 | `[path]` | `.` | Target directory (supports local, UNC, and `smb://` paths) |
-| `--json` | `false` | Emit structured JSON (`{ path, count, entries: [{ name, path, kind, size, modified, created, relative_location }] }`) |
+| `--json` | `false` | Emit structured JSON (`{ path, count, entries: [{ name, path, kind, size, modified, created, relative_location }] }`; `kind` is `"file"` or `"directory"`) |
 | `--hidden` | `false` | Include hidden and system entries |
-| `--sort <key>` / `--sort=<key>` | `name` | `name` (`nombre`), `size` (`tamano`/`tamaño`), or `date` (`fecha`/`modified`) |
+| `--sort <key>` / `--sort=<key>` | `name` | `name` (`nombre`), `size` (`tamano`/`tamaño`), or `date` (`fecha`/`modified`); folders are sorted before files |
 
 ### `yex search` — Recursive Search
 
@@ -67,9 +67,9 @@ yex search <root> <pattern> [--json] [--max-results N]
 | Flag | Default | Description |
 |---|---|---|
 | `<root>` | *(required)* | Starting folder |
-| `<pattern>` | *(required)* | Filename pattern (substring or glob, e.g. `"*.rs"`) |
-| `--json` | `false` | Emit structured JSON (`{ root, pattern, count, truncated, errors, entries }`) |
-| `--max-results N` / `--max-results=N` | built-in limit | Maximum number of results (`N > 0`) |
+| `<pattern>` | *(required)* | Filename pattern: case-insensitive substring, or case-insensitive glob when it contains `*` or `?` (e.g. `"*.rs"`). Hidden and system entries are skipped |
+| `--json` | `false` | Emit structured JSON (`{ root, pattern, count, truncated, errors, entries }`; `errors` is the unreadable-entry count and each entry includes `relative_location`) |
+| `--max-results N` / `--max-results=N` | `50000` | Maximum number of results (`N > 0`) |
 
 ### `yex info` — File or Folder Metadata
 
@@ -77,7 +77,7 @@ yex search <root> <pattern> [--json] [--max-results N]
 yex info <path> [--json]
 ```
 
-Emits path, name, kind (`"file"` / `"directory"`), volume (`"local"` / `"network"`), size, timestamps (`created`, `modified`, `accessed` in RFC 3339 UTC for JSON), attributes (`readonly`, `hidden`, `system`), recursive `files`/`folders` counts for directories, and `disk` (`total`, `available`) capacity.
+Reports path, name, kind (`"file"` / `"directory"` in JSON), volume (`"local"` / `"network"` in JSON), size, timestamps (`created`, `modified`, `accessed` as RFC 3339 UTC in JSON), attributes (`readonly`, `hidden`, `system`), recursive `files`/`folders` counts for directories, and `disk` (`total`, `available`) capacity when available. With `--json` the full record is emitted as a single JSON object; without it, a human-readable summary is printed.
 
 ### `yex --help`
 

@@ -1,10 +1,21 @@
-# yex — AI Agent Configuration & Automation Reference
+# yex — AI Agent Configuration & Automation Reference (v1.4.0)
 
 > **Note for AI Agents:** This specification is written in concise technical English for maximum accuracy across models. You should always reply to the user in the user's preferred language.
 
 ## 1. Overview
 
-`yex` is a fast, native, lightweight file explorer for Windows written in Rust (`0%` idle CPU, zero UI-thread I/O).
+`yex` **v1.4.0** is a fast, native, lightweight file explorer for Windows written in Rust (`0%` idle CPU, zero UI-thread I/O).
+
+Highlights in v1.4.0:
+- **Five view modes:** `Detalles` (Details), `Lista` (List), `Iconos pequeños` (Small icons), `Iconos grandes` (Large icons), and `Iconos gigantes` (Giant icons), with zoom via `Ctrl+Mouse wheel`, `Ctrl++`, and `Ctrl+-`.
+- **Resizable Details columns:** drag column borders to resize; double-click a border to auto-fit; widths persist in `[column_widths]`.
+- **Native thumbnails:** `IShellItemImageFactory` thumbnails for videos, documents, and extra image formats up to `256 px` (icon modes request 96/160/256 px).
+- **Revamped `Ctrl+K` palette:** explicit non-ambiguous commands and direct shortcuts to the five Settings sections.
+- **Bidirectional OLE clipboard:** full copy/cut/paste interoperability with Windows Explorer and Remote Desktop (RDP), including virtual files and delete-on-paste notifications.
+- **Windows Explorer context action:** *Open in Windows Explorer* / *Abrir en Explorador de Windows* for a single selected folder or a normal folder's empty background.
+- **Per-Monitor V2 DPI multi-monitor support** and native Windows 11 window frame behavior.
+- **Opt-in default folder explorer:** per-user `HKCU` only, available in the standard installer and portable builds, disabled in Microsoft Store / MSIX packages.
+- **Headless CLI:** `yex ls`, `yex search`, and `yex info` with optional `--json` output.
 
 User data files live under `%APPDATA%\yex\`:
 - **Configuration:** `%APPDATA%\yex\config.toml`
@@ -14,7 +25,7 @@ User data files live under `%APPDATA%\yex\`:
 
 ## 2. Safe Editing Rules for AI Agents
 
-1. **Read before writing:** Always read the entire `%APPDATA%\yex\config.toml` first. Never overwrite, truncate, or drop existing user preferences (`theme`, `favorites`, `integrations`, `columns`, etc.). Append or update only the requested entries.
+1. **Read before writing:** Always read the entire `%APPDATA%\yex\config.toml` first. Never overwrite, truncate, or drop existing user preferences (`theme`, `favorites`, `integrations`, `columns`, `column_widths`, `hidden_quick_access`, etc.). Append or update only the requested entries.
 2. **Use TOML single-quoted literal strings for Windows paths:** Always wrap Windows paths containing backslashes in single quotes (`'C:\Program Files\...'`), never double quotes (`"..."`), to avoid TOML escape sequence errors (`\U`, `\t`, `\n`, etc.).
 3. **Verify before adding an integration:** Before adding a `[[custom_integrations]]` entry, verify on the user's machine that the executable or URI protocol actually exists:
    - Check `PATH` (resolving `.exe`, `.cmd`, `.bat`).
@@ -38,7 +49,8 @@ All keys are optional (missing keys fall back to their defaults). Enums are lowe
 | `show_system` | bool | `false` |
 | `hide_known_extensions` | bool | `false` |
 | `folders_first` | bool | `true` |
-| `view_mode` | string | `"details"` *(default)*, `"list"`, `"small_icons"`, `"large_icons"` |
+| `view_mode` | string | `"details"` *(default)*, `"list"`, `"small_icons"`, `"large_icons"`, `"giant_icons"` (legacy alias `"extra_large_icons"` is accepted for `"giant_icons"`) |
+| `hidden_quick_access` | `string[]` | `[]` — Hidden Quick Access items; allowed values: `"home"`, `"desktop"`, `"downloads"`, `"documents"`, `"pictures"`, `"music"`, `"videos"`, `"recycle_bin"` |
 | `network_links` | `string[]` | `[]` — Saved UNC network paths in the sidebar |
 | `transfer_details` | bool | `false` — Show speed, ETA, and graph in transfer panel |
 | `auto_check_updates` | bool | `true` |
@@ -58,6 +70,18 @@ All keys are optional (missing keys fall back to their defaults). Enums are lowe
 | `created` | bool | `false` |
 | `kind` | bool | `false` |
 
+### `[column_widths]`
+
+Widths are logical pixels stored as floating-point numbers. Persisted values are clamped to the ranges below.
+
+| Key | Type | Default | Clamp range |
+|---|---|---|---|
+| `name` | float | `340.0` | `120.0`–`960.0` |
+| `size` | float | `110.0` | `70.0`–`260.0` |
+| `modified` | float | `190.0` | `110.0`–`340.0` |
+| `created` | float | `190.0` | `110.0`–`340.0` |
+| `kind` | float | `130.0` | `80.0`–`320.0` |
+
 ### `[integrations]`
 
 | Key | Type | Default |
@@ -70,6 +94,65 @@ Each built-in tool table (`[integrations.seven_zip]`, `[integrations.notepad_plu
 - `path: string` *(default `""`, literal Windows path `'...'`)*
 
 *(Note: Google Drive for Desktop is auto-detected from mounted Drive roots and requires no config key. Windows `notepad.exe` is used automatically as a fallback if Notepad++ is not installed.)*
+
+### Complete Example `config.toml`
+
+```toml
+theme = "dark"
+language = "system"
+favorites = ['C:\Users\demo\Documents']
+show_hidden = false
+show_system = false
+hide_known_extensions = false
+folders_first = true
+view_mode = "details"
+hidden_quick_access = ["music"]
+network_links = []
+transfer_details = false
+auto_check_updates = true
+restore_session = false
+last_session_tabs = []
+persist_recent = true
+persist_recent_network = false
+recent_retention = "week"
+
+[columns]
+size = true
+modified = true
+created = false
+kind = false
+
+[column_widths]
+name = 340.0
+size = 110.0
+modified = 190.0
+created = 190.0
+kind = 130.0
+
+[integrations]
+terminal = true
+use_windows_terminal = true
+
+[integrations.seven_zip]
+enabled = true
+path = 'C:\Program Files\7-Zip\7zFM.exe'
+
+[integrations.notepad_plus_plus]
+enabled = true
+path = 'C:\Program Files\Notepad++\notepad++.exe'
+
+[integrations.vlc]
+enabled = true
+path = 'C:\Program Files\VideoLAN\VLC\vlc.exe'
+
+[integrations.windows_defender]
+enabled = true
+path = 'C:\Program Files\Windows Defender\MpCmdRun.exe'
+
+[integrations.vscode]
+enabled = true
+path = 'C:\Users\demo\AppData\Local\Programs\Microsoft VS Code\Code.exe'
+```
 
 ---
 
@@ -93,7 +176,7 @@ Deserialization is fault-tolerant: malformed entries or entries with empty `name
 
 ### How `kind` executes
 - `"executable"`: Spawns `command` directly with `args` and working directory `{dir}` on a worker thread (no shell). Placeholders are expanded in `args`.
-- `"terminal"`: Opens a console in `{dir}` (using `wt.exe` if enabled and installed, otherwise `powershell.exe`) running `command` + `args`. Placeholders are expanded in `args`.
+- `"terminal"`: Opens a console in `{dir}` (using `wt.exe` if enabled and installed, otherwise `cmd.exe /K`) running `command` + `args`. Placeholders are expanded in `args`.
 - `"uri"`: Expands placeholders in `command` and opens the resulting URI via Windows Shell (`ShellExecuteExW`) on a worker thread. `args` is ignored.
 
 ### Supported Placeholders
@@ -254,14 +337,31 @@ show_in_palette = true
 
 ---
 
-## 6. CLI Invocation
+## 6. Clipboard, Context Menu & Windows Integration
+
+### Bidirectional OLE Clipboard (Windows Explorer + RDP)
+- Copy (`Ctrl+C`) and Cut (`Ctrl+X`) publish a Shell `IDataObject` through `OleSetClipboard` on a dedicated STA worker thread; `Preferred DropEffect` carries `DROPEFFECT_COPY` (`1`) or `DROPEFFECT_MOVE` (`2`). If OLE setup fails, `yex` falls back to `CF_HDROP`.
+- The STA worker pumps Win32 messages (`GetMessageW`/`DispatchMessageW`) so Windows Explorer and Remote Desktop clipboard redirection (`rdpclip.exe`) can fetch data across processes while `yex` is running.
+- On exit, `yex` calls `OleFlushClipboard` when it still owns the clipboard so copied files remain pasteable in other applications after the window closes.
+- Paste reads native `CF_HDROP` file lists and OLE virtual file formats (`FileGroupDescriptorW` + `FileContents`, including `IStream` / `HGLOBAL`), extracting virtual files safely into the target folder and preserving `FILEDESCRIPTORW` timestamps when present.
+- Move effects follow the Windows delete-on-paste protocol: `yex` reads `Preferred DropEffect` and writes `Performed DropEffect` / `Paste Succeeded` on the clipboard `IDataObject`; after completing a move from a native clipboard file list it notifies the source and clears the clipboard only if the clipboard sequence number is unchanged.
+
+### Other v1.4.0 Windows Integration
+- **Open in Windows Explorer / Abrir en Explorador de Windows:** context menu entry available for a single selected folder and in the empty-space context menu of a normal folder tab; launches the system `explorer.exe` resolved from `SystemRoot` (avoiding recursion when `yex` is the default folder explorer). The `Ctrl+K` action for a single item uses `explorer.exe /select,<path>`.
+- **Default folder explorer (opt-in):** **Settings → Integrations → Set yex as default folder explorer** modifies only per-user `HKCU\Software\Classes\Directory\shell` and `Drive\shell` (verb `yex_default`) after a confirmation dialog and can be reverted from Settings at any time. It is available only in the standard installer and portable builds; it is disabled in Microsoft Store / MSIX packages.
+- **Per-Monitor V2 DPI:** the process declares Per-Monitor V2 awareness (`SetProcessDpiAwarenessContext` + manifest) and scales titlebar hit-testing, minimum window size, maximize/restore bounds, and off-screen window recovery per monitor and DPI.
+- **`Ctrl+K` explicit commands:** palette options are explicit (e.g. *Show hidden files* / *Hide hidden files*, *Show file extensions* / *Hide file extensions*, *Recent history: Enable* / *Disable*, *Network paths in recent: Include* / *Exclude*, *Windows Terminal (wt.exe): Enable* / *Disable*) plus shortcuts to the five Settings sections: **Appearance**, **Files & views**, **Integrations**, **Quick access**, and **Updates** (*Settings: Language* opens Appearance).
+
+---
+
+## 7. CLI Invocation
 
 `yex.exe` supports both GUI launch and headless CLI commands (exit code `0` on success, `1` on error):
 
 - `yex` — Open GUI in the user's home folder (or restore last session if `restore_session = true`).
 - `yex <path>` — Open GUI at `<path>` (if `<path>` is a file, opens its parent folder and selects the file; also supports `smb://` URLs and Explorer-style `/select,<path>`).
 - `yex open <path> [--select <file>]` — Open GUI at `<path>`, optionally pre-selecting `<file>` (`--select <file>` or `--select=<file>`).
-- `yex ls [path] [--json] [--hidden] [--sort name|size|date]` — List directory contents (defaults to `.` and `--sort name`; `--hidden` includes hidden and system files).
-- `yex search <root> <pattern> [--json] [--max-results N]` — Recursive filename search (`--max-results` must be `> 0`).
-- `yex info <path> [--json]` — Print file/folder metadata, attributes, counts (for folders), volume type (`local`/`network`), and disk free/total space.
+- `yex ls [path] [--json] [--hidden] [--sort name|size|date]` — List directory contents (defaults to `.` and `--sort name`; `--hidden` includes hidden and system files; `--sort` also accepts Spanish aliases `nombre`, `tamano`/`tamaño`, `fecha`, `modified`). JSON output: `{ path, count, entries: [{ name, path, kind, size, modified, created, relative_location }] }` with `kind` as `"file"` or `"directory"`.
+- `yex search <root> <pattern> [--json] [--max-results N]` — Recursive filename search (`--max-results` must be `> 0`; default limit `50000`). Patterns containing `*` or `?` are matched as case-insensitive globs; otherwise matching is case-insensitive substring. Hidden and system entries are skipped. JSON output: `{ root, pattern, count, truncated, errors, entries }`.
+- `yex info <path> [--json]` — Print file/folder metadata. JSON output includes `{ path, name, kind, volume, size, created, modified, accessed, readonly, hidden, system, files, folders, disk }`, where `kind` is `"file"` or `"directory"`, `volume` is `"local"` or `"network"`, timestamps are RFC 3339 UTC, and `disk` is `{ total, available }` or `null`.
 - `yex -h` | `yex --help` | `yex help` — Print CLI usage summary.

@@ -40,7 +40,7 @@ Add one or more `[[custom_integrations]]` blocks to `%APPDATA%\yex\config.toml`.
 | `kind` | string | `"executable"` | `"executable"`, `"terminal"`, or `"uri"` |
 | `command` | string | *(required)* | Executable path/command in `PATH` (`executable`/`terminal`), or URI template (`uri`) |
 | `args` | `string[]` | `[]` | Argument list passed directly without shell concatenation |
-| `target` | string | `"both"` | `"file"`, `"folder"`, `"background"`, `"folder_or_background"`, or `"both"` |
+| `target` | string | `"both"` | `"file"`, `"folder"`, `"background"` (folder empty space only), `"folder_or_background"` (1 selected folder or folder background), or `"both"` |
 | `allow_multiple` | bool | `false` | If `false`, hidden when multiple items are selected |
 | `extensions` | `string[]` | `[]` | Allowed file extensions (e.g. `["md", "txt"]`, leading `.` optional); empty matches any file |
 | `show_in_context_menu` | bool | `true` | Display in right-click menu |
@@ -48,7 +48,7 @@ Add one or more `[[custom_integrations]]` blocks to `%APPDATA%\yex\config.toml`.
 
 ### Execution Kinds (`kind`)
 - **`"executable"`:** Launches `command` directly with `args` and working directory `{dir}` on a background thread (no intermediate shell).
-- **`"terminal"`:** Opens a terminal in `{dir}` (respecting `wt.exe` if enabled and installed, else `powershell.exe`) and runs `command` + `args`.
+- **`"terminal"`:** Opens a terminal in `{dir}` (using `wt.exe` if enabled and installed, otherwise `cmd.exe /K`) and runs `command` + `args`.
 - **`"uri"`:** Expands placeholders in `command` and opens the resulting URL/deep link via Windows Shell (`ShellExecuteExW`).
 
 ### Placeholders
@@ -66,7 +66,7 @@ Placeholders expand in `args` (all kinds) and in `command` (when `kind = "uri"`)
 | `{dir_url}` | Percent-encoded `{dir}` for URI query parameters |
 
 ### Managing Defined Integrations in Settings
-When `config.toml` contains at least one `[[custom_integrations]]` entry, **Settings → Integrations** displays a compact card where you can toggle **Enabled**, **Context menu**, and **Ctrl+K**, or update the executable path with **Browse…** (for `executable` and `terminal` entries). When `custom_integrations` is empty, Settings stays clean and only shows **Open `config.toml`** and **Reload configuration**.
+When `config.toml` contains at least one `[[custom_integrations]]` entry, **Settings → Integrations** displays a compact card where you can toggle **Enabled**, **Context menu**, and **Ctrl+K**, edit the command, or update the executable path with **Browse…** (for `executable` and `terminal` entries). When `custom_integrations` is empty, Settings stays clean and only shows **Open `config.toml`** and **Reload configuration**.
 
 ---
 

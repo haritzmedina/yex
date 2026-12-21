@@ -46,6 +46,9 @@ use windows_sys::Win32::System::DataExchange::{
 use crate::fs_ops::FsMessage;
 
 const PREFERRED_DROP_EFFECT: &str = "Preferred DropEffect";
+const PERFORMED_DROP_EFFECT: &str = "Performed DropEffect";
+const PASTE_SUCCEEDED: &str = "Paste Succeeded";
+const DROPEFFECT_NONE: u32 = 0;
 const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
 
@@ -65,6 +68,8 @@ const FILEDESCRIPTOR_NAME_CHARS: usize = 260;
 static FILE_GROUP_DESCRIPTOR_FORMAT: OnceLock<u16> = OnceLock::new();
 static FILE_CONTENTS_FORMAT: OnceLock<u16> = OnceLock::new();
 static PREFERRED_DROP_EFFECT_FORMAT: OnceLock<u16> = OnceLock::new();
+static PERFORMED_DROP_EFFECT_FORMAT: OnceLock<u16> = OnceLock::new();
+static PASTE_SUCCEEDED_FORMAT: OnceLock<u16> = OnceLock::new();
 static CLIPBOARD_WORKER: OnceLock<ClipboardWorker> = OnceLock::new();
 
 /// Indica si el portapapeles nativo contiene una lista de archivos.
@@ -97,6 +102,14 @@ fn preferred_drop_effect_format() -> u16 {
     *PREFERRED_DROP_EFFECT_FORMAT.get_or_init(|| register_clipboard_format(PREFERRED_DROP_EFFECT))
 }
 
+fn performed_drop_effect_format() -> u16 {
+    *PERFORMED_DROP_EFFECT_FORMAT.get_or_init(|| register_clipboard_format(PERFORMED_DROP_EFFECT))
+}
+
+fn paste_succeeded_format() -> u16 {
+    *PASTE_SUCCEEDED_FORMAT.get_or_init(|| register_clipboard_format(PASTE_SUCCEEDED))
+}
+
 fn is_clipboard_format_available(format_id: u16) -> bool {
     if format_id == 0 {
         return false;
@@ -110,8 +123,9 @@ fn clipboard_sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-/// Vacía la lista en segundo plano si el usuario no ha cambiado el portapapeles.
-pub fn spawn_clear_file_list() {
+/// Notifica al propietario del portapapeles que el movimiento optimizado se completó
+/// y limpia la lista de archivos en segundo plano si el usuario no cambió el portapapeles.
+pub fn spawn_notify_optimized_move_succeeded() {
     let sequence = clipboard_sequence();
     thread::spawn(move || {
         let _ = dispatch_command(WorkerCommand::ClearIfSequence { sequence });
@@ -549,7 +563,7 @@ fn process_commands(
                 let _ = reply.send(result);
             }
             WorkerCommand::ClearIfSequence { sequence } => {
-                clear_if_sequence(state, sequence);
+                clear_if_sequence(state, ole_ready, sequence);
             }
             WorkerCommand::FlushAndExit { reply } => {
                 flush_if_owner(state);
@@ -613,9 +627,16 @@ fn flush_if_owner(state: &mut WorkerState) {
     }
 }
 
-fn clear_if_sequence(state: &mut WorkerState, expected_sequence: u32) {
+fn clear_if_sequence(state: &mut WorkerState, ole_ready: bool, expected_sequence: u32) {
     if clipboard_sequence() != expected_sequence || !is_file_list_available() {
         return;
+    }
+    if ole_ready {
+        // SAFETY: OLE está inicializado en este hilo STA dedicado; `OleGetClipboard` devuelve un
+        // `IDataObject` con referencia propia que se libera al salir del ámbito.
+        if let Ok(data_object) = unsafe { OleGetClipboard() } {
+            notify_optimized_move_data_object(&data_object);
+        }
     }
     let had_ole_owner = state.owned.take().is_some();
     if had_ole_owner {
@@ -716,6 +737,75 @@ fn stgmedium_from_bytes(data: &[u8]) -> Result<STGMEDIUM, String> {
         u: STGMEDIUM_0 { hGlobal: hglobal },
         pUnkForRelease: ManuallyDrop::new(None),
     })
+}
+
+fn set_drop_effect_on_data_object(
+    data_object: &IDataObject,
+    format_id: u16,
+    effect: u32,
+) -> Result<(), String> {
+    if format_id == 0 {
+        return Err("No se pudo registrar el formato de efecto de arrastre.".to_owned());
+    }
+    let formatetc = FORMATETC {
+        cfFormat: format_id,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    let mut medium = OwnedStgMedium::new(stgmedium_from_bytes(&effect.to_le_bytes())?);
+    // SAFETY: `data_object` es COM válido; `formatetc` y `medium` viven durante la llamada; con
+    // `fRelease=true` el objeto toma la propiedad del STGMEDIUM si la llamada tiene éxito.
+    let result = unsafe { data_object.SetData(&formatetc, medium.as_ref(), true) };
+    match result {
+        Ok(()) => {
+            medium.disarm();
+            Ok(())
+        }
+        Err(err) => Err(format!(
+            "No se pudo escribir el efecto de arrastre en el IDataObject: {err}"
+        )),
+    }
+}
+
+fn read_preferred_drop_effect(data_object: &IDataObject) -> u32 {
+    let format_id = preferred_drop_effect_format();
+    if format_id == 0 {
+        return DROPEFFECT_COPY;
+    }
+    let formatetc = FORMATETC {
+        cfFormat: format_id,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    // SAFETY: `data_object` es COM válido y `formatetc` vive durante toda la llamada.
+    let Ok(medium) = (unsafe { data_object.GetData(&formatetc) }) else {
+        return DROPEFFECT_COPY;
+    };
+    let medium = OwnedStgMedium::new(medium);
+    let Some(bytes) = medium_bytes(&medium, 16)
+        .ok()
+        .and_then(|bytes| bytes.get(..4).and_then(|slice| <[u8; 4]>::try_from(slice).ok()))
+    else {
+        return DROPEFFECT_COPY;
+    };
+    u32::from_le_bytes(bytes)
+}
+
+pub(crate) fn notify_optimized_move_data_object(data_object: &IDataObject) {
+    let _ = set_drop_effect_on_data_object(
+        data_object,
+        performed_drop_effect_format(),
+        DROPEFFECT_NONE,
+    );
+    let _ = set_drop_effect_on_data_object(
+        data_object,
+        paste_succeeded_format(),
+        DROPEFFECT_MOVE,
+    );
 }
 
 fn extract_virtual_clipboard(target_dir: &Path) -> Result<usize, String> {
@@ -1103,6 +1193,8 @@ fn extract_virtual_files_from_data_object(
         )
     })?;
 
+    let preferred_effect = read_preferred_drop_effect(data_object);
+
     let descriptor_medium = get_file_group_descriptor_medium(data_object)?;
     let descriptor_bytes = medium_bytes(&descriptor_medium, MAX_DESCRIPTOR_BYTES)?;
     let entries = parse_file_group_descriptor(&descriptor_bytes)?;
@@ -1164,6 +1256,25 @@ fn extract_virtual_files_from_data_object(
         }
         drop(file);
         extracted += 1;
+    }
+
+    if (preferred_effect & DROPEFFECT_MOVE) != 0 {
+        let _ = set_drop_effect_on_data_object(
+            data_object,
+            performed_drop_effect_format(),
+            DROPEFFECT_MOVE,
+        );
+        let _ = set_drop_effect_on_data_object(
+            data_object,
+            paste_succeeded_format(),
+            DROPEFFECT_MOVE,
+        );
+    } else {
+        let _ = set_drop_effect_on_data_object(
+            data_object,
+            performed_drop_effect_format(),
+            DROPEFFECT_COPY,
+        );
     }
 
     Ok(extracted)
@@ -1239,6 +1350,10 @@ mod tests {
         contents_format: u16,
         fgdw: Vec<u8>,
         contents: Vec<Option<Vec<u8>>>,
+        preferred_effect: Option<u32>,
+        fail_on_stream: bool,
+        set_data_error: Option<windows::core::HRESULT>,
+        set_data_calls: SetDataCalls,
     }
 
     impl windows::core::ComObjectInner for MockDataObject {
@@ -1347,7 +1462,16 @@ mod tests {
             if format.cfFormat == self.fgdw_format {
                 return stgmedium_from_bytes(&self.fgdw).map_err(|_| E_FAIL.into());
             }
+            if format.cfFormat == preferred_drop_effect_format() {
+                if let Some(effect) = self.preferred_effect {
+                    return stgmedium_from_bytes(&effect.to_le_bytes()).map_err(|_| E_FAIL.into());
+                }
+                return Err(E_NOTIMPL.into());
+            }
             if format.cfFormat == self.contents_format {
+                if self.fail_on_stream {
+                    return Err(E_FAIL.into());
+                }
                 let index = usize::try_from(format.lindex).map_err(|_| E_INVALIDARG)?;
                 let Some(Some(data)) = self.contents.get(index) else {
                     return Err(E_INVALIDARG.into());
@@ -1379,11 +1503,58 @@ mod tests {
 
         fn SetData(
             &self,
-            _pformatetc: *const FORMATETC,
-            _pmedium: *const STGMEDIUM,
-            _frelease: windows::core::BOOL,
+            pformatetc: *const FORMATETC,
+            pmedium: *const STGMEDIUM,
+            frelease: windows::core::BOOL,
         ) -> windows::core::Result<()> {
-            Err(windows::Win32::Foundation::E_NOTIMPL.into())
+            use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+            if let Some(error) = self.set_data_error {
+                return Err(error.into());
+            }
+            if pformatetc.is_null() || pmedium.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
+            // SAFETY: El contrato COM entrega punteros válidos a FORMATETC y STGMEDIUM durante la
+            // llamada.
+            let (format, medium) = unsafe { (*pformatetc, &*pmedium) };
+            if medium.tymed != TYMED_HGLOBAL.0 as u32 {
+                return Err(E_INVALIDARG.into());
+            }
+            // SAFETY: El contrato COM garantiza que la unión contiene `hGlobal` para
+            // TYMED_HGLOBAL.
+            let hglobal = unsafe { medium.u.hGlobal };
+            if hglobal.0.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
+            // SAFETY: `hglobal` es un bloque HGLOBAL válido.
+            let size = unsafe { GlobalSize(hglobal) };
+            if size < 4 {
+                return Err(E_FAIL.into());
+            }
+            let guard =
+                GlobalLockGuard::lock(hglobal).map_err(|_| windows::core::Error::from(E_FAIL))?;
+            // SAFETY: `guard` mantiene bloqueado el bloque y `size` bytes son legibles.
+            let bytes = unsafe { std::slice::from_raw_parts(guard.as_ptr().cast::<u8>(), size) };
+            let Ok(effect_bytes) = <[u8; 4]>::try_from(&bytes[..4]) else {
+                return Err(E_FAIL.into());
+            };
+            let effect = u32::from_le_bytes(effect_bytes);
+            drop(guard);
+            {
+                let mut calls = self
+                    .set_data_calls
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                calls.push((format.cfFormat, effect));
+            }
+            if frelease.0 != 0 {
+                // SAFETY: El llamador transfirió la propiedad del STGMEDIUM; el HGLOBAL recibido
+                // fue asignado con `GlobalAlloc`.
+                unsafe {
+                    let _ = windows_sys::Win32::Foundation::GlobalFree(hglobal.0);
+                }
+            }
+            Ok(())
         }
 
         fn EnumFormatEtc(
@@ -1413,15 +1584,42 @@ mod tests {
         }
     }
 
+    type SetDataCalls = Arc<Mutex<Vec<(u16, u32)>>>;
+
+    #[derive(Default)]
+    struct MockConfig {
+        preferred_effect: Option<u32>,
+        fail_on_stream: bool,
+        set_data_error: Option<windows::core::HRESULT>,
+    }
+
     fn mock_data_object(
         fgdw_format: u16,
         contents_format: u16,
         fgdw: Vec<u8>,
         contents: Vec<Option<Vec<u8>>>,
     ) -> windows::Win32::System::Com::IDataObject {
+        mock_data_object_configured(
+            fgdw_format,
+            contents_format,
+            fgdw,
+            contents,
+            MockConfig::default(),
+        )
+        .0
+    }
+
+    fn mock_data_object_configured(
+        fgdw_format: u16,
+        contents_format: u16,
+        fgdw: Vec<u8>,
+        contents: Vec<Option<Vec<u8>>>,
+        config: MockConfig,
+    ) -> (windows::Win32::System::Com::IDataObject, SetDataCalls) {
         use windows::core::Interface;
         static VTABLE: windows::Win32::System::Com::IDataObject_Vtbl =
             windows::Win32::System::Com::IDataObject_Vtbl::new::<MockDataObject, 0>();
+        let set_data_calls = Arc::new(Mutex::new(Vec::new()));
         let object = Box::new(MockDataObject {
             vtable: &raw const VTABLE,
             refs: std::sync::atomic::AtomicU32::new(1),
@@ -1429,10 +1627,28 @@ mod tests {
             contents_format,
             fgdw,
             contents,
+            preferred_effect: config.preferred_effect,
+            fail_on_stream: config.fail_on_stream,
+            set_data_error: config.set_data_error,
+            set_data_calls: Arc::clone(&set_data_calls),
         });
         let raw = Box::into_raw(object).cast::<std::ffi::c_void>();
         // SAFETY: `raw` apunta a una estructura COM válida con vtable y una referencia inicial.
-        unsafe { windows::Win32::System::Com::IDataObject::from_raw(raw) }
+        let data_object = unsafe { windows::Win32::System::Com::IDataObject::from_raw(raw) };
+        (data_object, set_data_calls)
+    }
+
+    fn single_file_mock(
+        config: MockConfig,
+    ) -> (windows::Win32::System::Com::IDataObject, SetDataCalls) {
+        let fgdw = build_file_group_descriptor(&[("archivo.txt", 0, 0, 0)]);
+        mock_data_object_configured(
+            file_group_descriptor_format(),
+            file_contents_format(),
+            fgdw,
+            vec![Some(b"contenido".to_vec())],
+            config,
+        )
     }
 
     fn stream_medium_from_bytes(data: &[u8]) -> windows::core::Result<STGMEDIUM> {
@@ -1536,6 +1752,103 @@ mod tests {
         assert_eq!(modified, last_write_seconds);
 
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn virtual_move_records_performed_and_paste_succeeded_after_success() {
+        let root = temp_dir("virtual_move");
+        let (data_object, set_data_calls) = single_file_mock(MockConfig {
+            preferred_effect: Some(DROPEFFECT_MOVE),
+            ..MockConfig::default()
+        });
+
+        let extracted = extract_virtual_files_from_data_object(&data_object, &root)
+            .expect("extraer archivos virtuales en movimiento");
+        assert_eq!(extracted, 1);
+        assert_eq!(
+            fs::read(root.join("archivo.txt")).expect("leer archivo extraído"),
+            b"contenido"
+        );
+        let calls = set_data_calls
+            .lock()
+            .expect("candado de llamadas SetData")
+            .clone();
+        assert_eq!(
+            calls,
+            vec![
+                (performed_drop_effect_format(), DROPEFFECT_MOVE),
+                (paste_succeeded_format(), DROPEFFECT_MOVE),
+            ]
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn virtual_move_stream_failure_does_not_notify_drop_effect() {
+        let root = temp_dir("virtual_move_fail");
+        let (data_object, set_data_calls) = single_file_mock(MockConfig {
+            preferred_effect: Some(DROPEFFECT_MOVE),
+            fail_on_stream: true,
+            ..MockConfig::default()
+        });
+
+        let result = extract_virtual_files_from_data_object(&data_object, &root);
+        assert!(result.is_err());
+        let calls = set_data_calls
+            .lock()
+            .expect("candado de llamadas SetData")
+            .clone();
+        assert!(calls.is_empty());
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn virtual_move_ignores_set_data_not_implemented() {
+        use windows::Win32::Foundation::E_NOTIMPL;
+
+        let root = temp_dir("virtual_move_notimpl");
+        let (data_object, set_data_calls) = single_file_mock(MockConfig {
+            preferred_effect: Some(DROPEFFECT_MOVE),
+            set_data_error: Some(E_NOTIMPL),
+            ..MockConfig::default()
+        });
+
+        let extracted = extract_virtual_files_from_data_object(&data_object, &root)
+            .expect("la extracción debe ignorar E_NOTIMPL en SetData");
+        assert_eq!(extracted, 1);
+        let calls = set_data_calls
+            .lock()
+            .expect("candado de llamadas SetData")
+            .clone();
+        assert!(calls.is_empty());
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn optimized_move_notifies_performed_none_and_paste_succeeded_move() {
+        let (data_object, set_data_calls) = mock_data_object_configured(
+            file_group_descriptor_format(),
+            file_contents_format(),
+            Vec::new(),
+            Vec::new(),
+            MockConfig::default(),
+        );
+
+        notify_optimized_move_data_object(&data_object);
+        let calls = set_data_calls
+            .lock()
+            .expect("candado de llamadas SetData")
+            .clone();
+        assert_eq!(
+            calls,
+            vec![
+                (performed_drop_effect_format(), DROPEFFECT_NONE),
+                (paste_succeeded_format(), DROPEFFECT_MOVE),
+            ]
+        );
     }
 
     fn query_and_get_medium(

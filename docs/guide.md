@@ -1,6 +1,6 @@
 # yex User Guide
 
-A practical guide to navigating, searching, and working faster in **yex**.
+A practical guide to navigating, searching, and working faster in **yex v1.4.0**.
 
 - [Configuration Reference (`config.toml` & `recent.json`)](configuration.md)
 - [Custom Integrations & AI Setup](custom-integrations.md)
@@ -17,6 +17,39 @@ A practical guide to navigating, searching, and working faster in **yex**.
 
 ---
 
+## Views, Zoom & Columns
+
+### Five View Modes
+
+Switch views from the toolbar, **Settings → Appearance → Default view mode**, or `Ctrl+K`:
+
+| Mode | Spanish label | Thumbnail size |
+|---|---|---|
+| Details | **Detalles** | Icons only (full row metadata) |
+| List | **Lista** | Icons only (compact multi-column list) |
+| Small icons | **Iconos pequeños** | `96 px` |
+| Large icons | **Iconos grandes** | `160 px` |
+| Giant icons | **Iconos gigantes** | `256 px` |
+
+- **View zoom:** Move through the ordered scale (`Detalles` → `Lista` → `Iconos pequeños` → `Iconos grandes` → `Iconos gigantes`) with `Ctrl` + mouse wheel over the file list, or with `Ctrl++` / `Ctrl+-`. Zoom applies to normal folder tabs (not to Recycle Bin or virtual `.zip` tabs), is blocked while a modal or palette overlay is open, and keyboard zoom is ignored while a text input is focused.
+- The selected mode is saved immediately to `view_mode` in `config.toml`.
+
+### Resizable Columns in Details View (`Detalles`)
+
+- Drag the separator on the right edge of any column header to resize it. Widths are clamped to safe ranges and persisted in `[column_widths]` (`name`, `size`, `modified`, `created`, `kind`).
+- **Double-click a column separator to auto-fit:** Name and Kind are measured against the visible entries (up to the first 120 rows); Size, Modified, and Created reset to their default widths.
+- **Reset widths:** Use the column header menu (**Reset column widths**), **Settings → Files & views → Reset column widths**, or `Ctrl+K` → **Reset column widths** (available while `view_mode = "details"`).
+- Show/hide the optional Size, Modified, Created, and Kind columns from the column header menu or **Settings → Files & views → Columns in Details mode** (`[columns]`).
+
+### Native Video & Document Thumbnails
+
+- Icon modes load thumbnails asynchronously on two dedicated COM STA worker threads and keep a bounded GPU LRU cache (up to `220` thumbnails).
+- Standard images (`png`, `jpg`, `jpeg`, `webp`) are decoded directly in memory. Videos, documents, and additional image formats use Windows Shell's native thumbnail provider via **`IShellItemImageFactory::GetImage`**, up to **`256 px`** (requested at `96`, `160`, or `256 px` depending on the view mode), reusing the Windows thumbnail cache.
+- Supported Shell thumbnail extensions include video (`mp4`, `mkv`, `avi`, `mov`, `webm`, `wmv`, `m4v`, `flv`, `mpg`, `mpeg`, `ts`, `m2ts`, `3gp`, `ogv`), documents (`pdf`, `docx`, `xlsx`, `pptx`, `odt`), and extra images (`bmp`, `gif`, `tif`, `tiff`, `heic`, `avif`, `svg`, `psd`). Network thumbnails use cached Shell images only.
+- Pending thumbnail jobs are canceled immediately when changing folder or view mode.
+
+---
+
 ## Filtering & Recursive Search
 
 - **Instant folder filter (`Ctrl+F` or `F3`):** Filters visible entries in the current folder in real time with zero disk I/O.
@@ -28,9 +61,30 @@ A practical guide to navigating, searching, and working faster in **yex**.
 
 Press `Ctrl+K` from anywhere to open the Spotlight-style command palette (100% in-memory, accent-insensitive fuzzy matching).
 
+### Explicit Commands (No Ambiguous Toggles)
+Settings and options are exposed as explicit commands, so the action you pick is always unambiguous:
+- **Theme:** *Theme: Light*, *Theme: Dark*, *Theme: System*
+- **View:** *View: Details*, *View: List*, *View: Small icons*, *View: Large icons*, *View: Giant icons*
+- **Hidden files:** *Show hidden files* / *Hide hidden files*
+- **Extensions:** *Show file extensions* / *Hide file extensions*
+- **Recent history:** *Recent history: Enable* / *Recent history: Disable*
+- **Network recent paths:** *Network paths in recent: Include* / *Network paths in recent: Exclude*
+- **Windows Terminal:** *Windows Terminal (wt.exe): Enable* / *Windows Terminal (wt.exe): Disable*
+
+### Settings Section Shortcuts
+Direct shortcuts open the requested section of Settings:
+- **Settings: Appearance** (*Ajustes: Apariencia*)
+- **Settings: Files & views** (*Ajustes: Archivos y vistas*)
+- **Settings: Integrations** (*Ajustes: Integraciones*)
+- **Settings: Quick access** (*Ajustes: Accesos rápidos*)
+- **Settings: Updates** (*Ajustes: Actualizaciones*)
+- **Settings: Language** (*Ajustes: Idioma*) opens the Appearance section where the language selector lives.
+
+Other palette actions include *Open Settings*, *Toggle preview panel*, *New tab*, *New window*, *Connect network drive*, *Refresh folder*, *New text file*, *New folder*, *Sort by Name / Size / Date modified / Creation date / Type*, *Reload configuration (config.toml)*, *Open config.toml*, *Clear recent history*, *Reset column widths*, *Check for updates now*, and *Empty Recycle Bin*.
+
 ### Contextual Target Detection
 The palette automatically inspects your current selection and displays the target in the subtitle (`On: file.rs`, `On: 3 items`, or `On: current folder`):
-- **Quick actions:** Open in new tab / new window, Pin / Unpin folder, Copy path (`Ctrl+Shift+C`), Copy name only, Copy Unix/WSL path (`/`), Properties (`Alt+Enter`), Open in Windows Explorer (`explorer.exe /select,<path>`).
+- **Quick actions:** Open in new tab / new window, Pin / Unpin folder, Copy path (`Ctrl+Shift+C`), Copy name only, Copy Unix/WSL path (`/`), Properties (`Alt+Enter`), Open in Windows Explorer (single selected item uses `explorer.exe /select,<path>`; current folder opens normally).
 - **On-demand SHA-256:** Available when **exactly 1 file** is selected; opens yex Properties and starts the streaming SHA-256 calculation immediately.
 - **Applicable integrations:** Automatically surfaces matching built-in tools (7-Zip, VS Code, Notepad++/Notepad, VLC, Defender, Google Drive) and your `[[custom_integrations]]`.
 
@@ -50,29 +104,60 @@ Search ranking in `Ctrl+K` prioritizes:
 
 ---
 
-## Built-in Views & Tools
+## Context Menus
 
-### Virtual `.zip` Browser
+### Open in Windows Explorer (*Abrir en Explorador de Windows*)
+- In a normal folder tab, the context menu includes **Open in Windows Explorer** / **Abrir en Explorador de Windows** when **exactly one folder is selected** and in the **empty-space (background) context menu** of the folder.
+- It launches the system `explorer.exe` resolved from `SystemRoot` (avoiding loops when `yex` is set as the default folder explorer).
+- The entry is not shown for file selections or multi-selection context menus; use `Ctrl+K` on a single item to reveal it in Explorer with `/select,<path>`.
+
+### Built-in Views & Tools
+
+#### Virtual `.zip` Browser
 Double-click or press `Enter` on a `.zip` file to browse its contents inside a read-only tab without extracting first. You can preview files, copy entries, or extract selected/all files to a chosen destination.
 
-### Built-in Recycle Bin
+#### Built-in Recycle Bin
 Open the Recycle Bin from the sidebar or `Ctrl+K` to sort, filter, **Restore**, **Copy original location**, **Delete permanently**, or **Empty Recycle Bin**.
 
-### Bulk Rename (`F2` on 2+ items)
+#### Bulk Rename (`F2` on 2+ items)
 Select 2 or more items and press `F2` to open the live-preview bulk rename dialog:
 - **Find & Replace** mode (with collision detection)
 - **Rename all** mode with sequential numbering formats and padding
 - Single-step **Undo (`Ctrl+Z`)** restores the entire renamed batch atomically.
 
-### yex Properties & Streaming SHA-256 (`Alt+Enter`)
+#### yex Properties & Streaming SHA-256 (`Alt+Enter`)
 Press `Alt+Enter` (or choose *Properties* in the context menu) on a single file, folder, or multi-selection to open the built-in Properties dialog:
 - Aggregates total size, file/folder counts, attributes, timestamps, and disk capacity asynchronously.
 - For **1 single file**, click **Compute SHA-256** to stream-hash the file on a background thread (constant RAM usage, cancelable by closing the dialog) with a one-click **Copy** button.
 
 ---
 
-## Background Sync, Pins & Recent History
+## Settings & Default Folder Explorer
 
+Settings is organized into five sections: **Appearance**, **Files & views**, **Integrations**, **Quick access**, and **Updates**.
+
+### Default Folder Explorer (Opt-in, Installer & Portable Only)
+- **Settings → Integrations → Set yex as default folder explorer** lets you make `yex` open folders and drives for your Windows user account.
+- Enabling asks for confirmation first and writes **only per-user `HKCU` registry keys** (`HKCU\Software\Classes\Directory\shell` and `HKCU\Software\Classes\Drive\shell`, verb `yex_default`). No administrator rights are required.
+- You can revert to Windows Explorer at any time with the same toggle in Settings; the installer's uninstaller also removes the per-user default-explorer entries if they belong to `yex`.
+- **Availability:** available in the standard per-user installer and portable builds. **Disabled in Microsoft Store / MSIX packages**, where the toggle is shown only as an informational note.
+
+---
+
+## Windows Clipboard, DPI & Background Sync
+
+### Bidirectional OLE Clipboard (Windows Explorer + RDP)
+- **Copy / Cut / Paste** interoperates with Windows Explorer, Remote Desktop clipboard redirection (`rdpclip.exe`), and other Shell-aware applications.
+- Copy and Cut write the file list as a native Shell OLE `IDataObject` through `OleSetClipboard` (with `Preferred DropEffect` set to copy or move) on a dedicated STA worker thread; if OLE is unavailable, `yex` falls back to `CF_HDROP`. The worker pumps Win32 messages so cross-process consumers can read the data while `yex` is open, and `OleFlushClipboard` is called on exit so copied files remain pasteable after closing `yex`.
+- Paste supports both native `CF_HDROP` file lists and virtual files exposed via `FileGroupDescriptorW` + `FileContents` (for example from Remote Desktop or email clients). Virtual files are validated and extracted into the target folder, preserving timestamps when the descriptor provides them.
+- **Delete-on-paste / cut semantics:** `yex` honors `Preferred DropEffect` (`DROPEFFECT_MOVE`) and writes the Windows Shell clipboard notifications `Performed DropEffect` and `Paste Succeeded`. After completing an optimized move from a native clipboard file list, it notifies the source and clears the clipboard only if the clipboard sequence number has not changed.
+
+### Multi-Monitor & Per-Monitor V2 DPI
+- `yex` declares **Per-Monitor V2 DPI awareness** (`SetProcessDpiAwarenessContext` plus the application manifest).
+- Titlebar hit-testing, top-edge/corner resize zones, minimum window size, maximize/restore bounds, and off-screen window recovery are scaled per monitor DPI, including mixed-DPI and offset secondary monitors.
+- The native Windows 11 frame keeps rounded corners, shadow, Aero Snap, resizable borders, and dark-mode border synchronization.
+
+### Background Sync, Pins & Recent History
 - **Event-driven auto-refresh:** Local folders refresh automatically via OS filesystem events (`0%` idle CPU). Network/SMB folders use lightweight polling only while the window is focused and visible.
 - **Bidirectional Quick Access pin sync:** Pinning or unpinning folders in `yex` syncs with Windows Explorer Quick Access (and you can import existing Windows pins from *Settings → Quick Access*).
 - **Persistent recent history (`recent.json`):** Remembers opened folders and interacted files (up to `500` entries, case-insensitive deduplication) with configurable retention (**1 day / 1 week / 1 month**, default **1 week**) and an optional toggle to include or exclude network/UNC paths (excluded by default). See [Configuration Reference](configuration.md#recent-history-recentjson).
@@ -93,6 +178,8 @@ All shortcuts below are verified against `src/app.rs`:
 | `Ctrl+L` / `Alt+D` / `F4` | Focus and edit address bar |
 | `Ctrl+F` / `F3` | Focus instant folder filter |
 | `Ctrl+Shift+F` | Toggle recursive search and focus search input |
+| `Ctrl++` / `Ctrl+-` | Zoom view mode across the 5 views (normal folder tabs) |
+| `Ctrl` + `Mouse wheel` | Zoom view mode over the file list (normal folder tabs) |
 | `Alt+P` | Toggle preview pane |
 | `Alt+Left` / `Mouse Back` | Navigate back |
 | `Alt+Right` / `Mouse Forward` | Navigate forward |
@@ -102,7 +189,7 @@ All shortcuts below are verified against `src/app.rs`:
 | `Alt+Enter` | Open yex Properties for selection (or current folder) |
 | `F2` | Rename (1 item) or Bulk Rename (2+ items) |
 | `Ctrl+Shift+N` | Create new folder |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste (native Windows clipboard) |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste (native Windows OLE clipboard) |
 | `Ctrl+Shift+C` | Copy selected path(s) (or current folder path) as text |
 | `Ctrl+A` | Select all visible items |
 | `Esc` | Close active modal/popup/input, or clear selection |
