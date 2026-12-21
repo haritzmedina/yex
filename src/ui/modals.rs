@@ -1779,125 +1779,119 @@ impl YexApp {
                                                             .weak(),
                                                     );
                                                 } else {
-                                                    egui::ScrollArea::vertical()
-                                                        .id_salt("yex_settings_pins")
-                                                        .max_height(240.0)
-                                                        .auto_shrink([false, true])
-                                                        .show(ui, |ui| {
-                                                            let total = pinned_before.len();
-                                                            for (index, path) in
-                                                                pinned_before.iter().enumerate()
-                                                            {
-                                                                let label = path
-                                                                    .file_name()
-                                                                    .map(|name| {
-                                                                        name.to_string_lossy()
-                                                                            .into_owned()
-                                                                    })
-                                                                    .filter(|name| !name.is_empty())
-                                                                    .unwrap_or_else(|| {
-                                                                        path.display().to_string()
-                                                                    });
-                                                                let full_path =
-                                                                    path.display().to_string();
+                                                    let total = pinned_before.len();
+                                                    for (index, path) in
+                                                        pinned_before.iter().enumerate()
+                                                    {
+                                                        let label = path
+                                                            .file_name()
+                                                            .map(|name| {
+                                                                name.to_string_lossy()
+                                                                    .into_owned()
+                                                            })
+                                                            .filter(|name| !name.is_empty())
+                                                            .unwrap_or_else(|| {
+                                                                path.display().to_string()
+                                                            });
+                                                        let full_path =
+                                                            path.display().to_string();
 
-                                                                ui.allocate_ui_with_layout(
-                                                                    Vec2::new(
-                                                                        ui.available_width(),
-                                                                        40.0,
-                                                                    ),
-                                                                    Layout::left_to_right(
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(
+                                                                ui.available_width(),
+                                                                40.0,
+                                                            ),
+                                                            Layout::left_to_right(
+                                                                Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                let (icon_rect, _) = ui
+                                                                    .allocate_exact_size(
+                                                                        Vec2::splat(22.0),
+                                                                        egui::Sense::hover(
+                                                                        ),
+                                                                    );
+                                                                paint_entry_icon(
+                                                                    ui.painter(),
+                                                                    icon_rect,
+                                                                    true,
+                                                                    &label,
+                                                                    dark_mode,
+                                                                );
+
+                                                                let text_width =
+                                                                    (ui.available_width()
+                                                                        - 78.0)
+                                                                        .max(120.0);
+                                                                ui.vertical(|ui| {
+                                                                    ui.set_max_width(
+                                                                        text_width,
+                                                                    );
+                                                                    ui.spacing_mut()
+                                                                        .item_spacing
+                                                                        .y = 1.0;
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(
+                                                                                &label,
+                                                                            )
+                                                                            .size(13.5)
+                                                                            .strong(),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(
+                                                                                &full_path,
+                                                                            )
+                                                                            .size(11.5)
+                                                                            .weak(),
+                                                                        )
+                                                                        .truncate(),
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        &full_path,
+                                                                    );
+                                                                });
+
+                                                                ui.with_layout(
+                                                                    Layout::right_to_left(
                                                                         Align::Center,
                                                                     ),
                                                                     |ui| {
-                                                                        let (icon_rect, _) = ui
-                                                                            .allocate_exact_size(
-                                                                                Vec2::splat(22.0),
-                                                                                egui::Sense::hover(
+                                                                        if ui
+                                                                            .add(
+                                                                                egui::Button::new(
+                                                                                    RichText::new(s.remove)
+                                                                                        .size(12.5),
+                                                                                )
+                                                                                .min_size(
+                                                                                    Vec2::new(
+                                                                                        60.0,
+                                                                                        24.0,
+                                                                                    ),
                                                                                 ),
-                                                                            );
-                                                                        paint_entry_icon(
-                                                                            ui.painter(),
-                                                                            icon_rect,
-                                                                            true,
-                                                                            &label,
-                                                                            dark_mode,
-                                                                        );
-
-                                                                        let text_width =
-                                                                            (ui.available_width()
-                                                                                - 78.0)
-                                                                                .max(120.0);
-                                                                        ui.vertical(|ui| {
-                                                                            ui.set_max_width(
-                                                                                text_width,
-                                                                            );
-                                                                            ui.spacing_mut()
-                                                                                .item_spacing
-                                                                                .y = 1.0;
-                                                                            ui.add(
-                                                                                egui::Label::new(
-                                                                                    RichText::new(
-                                                                                        &label,
-                                                                                    )
-                                                                                    .size(13.5)
-                                                                                    .strong(),
-                                                                                )
-                                                                                .truncate(),
-                                                                            );
-                                                                            ui.add(
-                                                                                egui::Label::new(
-                                                                                    RichText::new(
-                                                                                        &full_path,
-                                                                                    )
-                                                                                    .size(11.5)
-                                                                                    .weak(),
-                                                                                )
-                                                                                .truncate(),
                                                                             )
-                                                                            .on_hover_text(
-                                                                                &full_path,
-                                                                            );
-                                                                        });
-
-                                                                        ui.with_layout(
-                                                                            Layout::right_to_left(
-                                                                                Align::Center,
-                                                                            ),
-                                                                            |ui| {
-                                                                                if ui
-                                                                                    .add(
-                                                                                        egui::Button::new(
-                                                                                            RichText::new(s.remove)
-                                                                                                .size(12.5),
-                                                                                        )
-                                                                                        .min_size(
-                                                                                            Vec2::new(
-                                                                                                60.0,
-                                                                                                24.0,
-                                                                                            ),
-                                                                                        ),
-                                                                                    )
-                                                                                    .clicked()
-                                                                                {
-                                                                                    remove_pin =
-                                                                                        Some(
-                                                                                            path
-                                                                                                .clone(),
-                                                                                        );
-                                                                                }
-                                                                            },
-                                                                        );
+                                                                            .clicked()
+                                                                        {
+                                                                            remove_pin =
+                                                                                Some(
+                                                                                    path
+                                                                                        .clone(),
+                                                                                );
+                                                                        }
                                                                     },
                                                                 );
+                                                            },
+                                                        );
 
-                                                                if index + 1 < total {
-                                                                    ui.add_space(2.0);
-                                                                    ui.separator();
-                                                                    ui.add_space(2.0);
-                                                                }
-                                                            }
-                                                        });
+                                                        if index + 1 < total {
+                                                            ui.add_space(2.0);
+                                                            ui.separator();
+                                                            ui.add_space(2.0);
+                                                        }
+                                                    }
                                                 }
                                             });
                                         }

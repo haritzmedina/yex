@@ -510,6 +510,7 @@ impl YexApp {
             tab.error = None;
             tab.scroll_to_selected = false;
             tab.scroll_to_top = true;
+            tab.last_scroll_offset = Vec2::ZERO;
             tab.marquee = None;
             tab.cancel_search();
             tab.search = SearchState::default();
@@ -1305,6 +1306,16 @@ impl YexApp {
                 }
                 FsMessage::ClipboardRead { target_dir, native } => {
                     self.complete_paste(target_dir, native);
+                }
+                FsMessage::VirtualFilesPasted { target_dir, result } => {
+                    self.refresh_tabs_for_dirs(&[target_dir]);
+                    match result {
+                        Ok(count) => {
+                            let notice = self.lang.count_elements(count);
+                            self.set_notice(notice, false);
+                        }
+                        Err(error) => self.set_error(error),
+                    }
                 }
                 FsMessage::ConfigReloaded(reloaded) => {
                     self.config = reloaded;
@@ -2562,6 +2573,7 @@ impl YexApp {
                 }
             }
             ContextAction::CopyPath(paths) => self.copy_paths_text(paths),
+            ContextAction::OpenInExplorer(path) => self.spawn_open_in_explorer(path, false),
             ContextAction::Integration(action) => self.run_integration_action(action),
             ContextAction::Delete { paths, permanent } => self.delete_paths(paths, permanent),
             ContextAction::NewFolder { parent } => self.open_new_folder_dialog(parent),
@@ -2574,6 +2586,22 @@ impl YexApp {
             ContextAction::Properties(paths) => self.open_properties(paths),
             ContextAction::Refresh => self.reload_tab(tab_index),
         }
+    }
+
+    fn spawn_open_in_explorer(&self, path: PathBuf, select: bool) {
+        let ctx = self.ctx.clone();
+        let tx = self.fs_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("yex-explorer".to_owned())
+            .spawn(move || {
+                if let Err(text) = shell::open_in_windows_explorer(&path, select) {
+                    let _ = tx.send(FsMessage::Notice {
+                        text,
+                        is_error: true,
+                    });
+                    ctx.request_repaint();
+                }
+            });
     }
 
     pub(crate) fn open_entry_in_tab(&mut self, tab_index: usize, path: PathBuf, is_dir: bool) {
@@ -4654,19 +4682,7 @@ impl YexApp {
             }
             PaletteAction::OpenProperties(paths) => self.open_properties(paths),
             PaletteAction::OpenInExplorer { path, select } => {
-                let ctx = self.ctx.clone();
-                let tx = self.fs_tx.clone();
-                let _ = std::thread::Builder::new()
-                    .name("yex-explorer".to_owned())
-                    .spawn(move || {
-                        if let Err(text) = shell::open_in_windows_explorer(&path, select) {
-                            let _ = tx.send(FsMessage::Notice {
-                                text,
-                                is_error: true,
-                            });
-                            ctx.request_repaint();
-                        }
-                    });
+                self.spawn_open_in_explorer(path, select);
             }
             PaletteAction::ComputeSha256(path) => {
                 self.open_properties(vec![path]);
@@ -4972,6 +4988,7 @@ impl eframe::App for YexApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist_session();
+        native_clipboard::flush_on_exit();
     }
 }
 

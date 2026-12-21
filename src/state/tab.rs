@@ -147,6 +147,7 @@ pub(crate) enum ContextAction {
         path: PathBuf,
     },
     CopyPath(Vec<PathBuf>),
+    OpenInExplorer(PathBuf),
     Integration(IntegrationAction),
     Delete {
         paths: Vec<PathBuf>,
@@ -260,6 +261,7 @@ pub(crate) struct Tab {
     pub(crate) pending_preserve_state: bool,
     pub(crate) scroll_to_selected: bool,
     pub(crate) scroll_to_top: bool,
+    pub(crate) last_scroll_offset: egui::Vec2,
     pub(crate) focus_path_input: bool,
     pub(crate) path_edit_mode: bool,
     pub(crate) path_select_all: bool,
@@ -309,6 +311,7 @@ impl Tab {
             pending_preserve_state: false,
             scroll_to_selected: false,
             scroll_to_top: false,
+            last_scroll_offset: egui::Vec2::ZERO,
             focus_path_input: false,
             path_edit_mode: false,
             path_select_all: false,

@@ -98,6 +98,8 @@ pub fn feed(ctx: &egui::Context, input: &mut RawInput, snapshot: &mut Option<isi
                     8 => Key::Backspace,
                     13 => Key::Enter,
                     27 => Key::Escape,
+                    38 => Key::ArrowUp,
+                    40 => Key::ArrowDown,
                     65 => Key::A,
                     75 => Key::K,
                     90 => Key::Z,

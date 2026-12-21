@@ -88,6 +88,7 @@ fn run_gui(initial_path: Option<PathBuf>, initial_select: Option<PathBuf>) -> ef
                 win_frame::MIN_WINDOW_WIDTH_LOGICAL,
                 win_frame::MIN_WINDOW_HEIGHT_LOGICAL,
             ]),
+        persist_window: false,
         ..Default::default()
     };
 

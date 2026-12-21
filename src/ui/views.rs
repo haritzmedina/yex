@@ -30,6 +30,31 @@ use crate::util::{format_optional_datetime, format_size, path_key, same_volume};
 const ROW_HEIGHT: f32 = 27.0;
 const HEADER_HEIGHT: f32 = 30.0;
 
+/// Devuelve el desplazamiento mínimo en un eje para que `[item_start, item_end]`
+/// quede completamente visible dentro del viewport, sin mover el scroll si ya
+/// lo está y con clamp estricto al rango válido del contenido.
+pub(crate) fn ensure_visible_offset(
+    current_offset: f32,
+    viewport_extent: f32,
+    total_content_extent: f32,
+    item_start: f32,
+    item_end: f32,
+) -> f32 {
+    let max_offset = (total_content_extent - viewport_extent).max(0.0);
+    let current = current_offset.clamp(0.0, max_offset);
+    if viewport_extent <= 0.0 || max_offset <= 0.0 {
+        return 0.0;
+    }
+    if item_start >= current && item_end <= current + viewport_extent {
+        return current;
+    }
+    if item_start < current {
+        item_start.clamp(0.0, max_offset)
+    } else {
+        (item_end - viewport_extent).clamp(0.0, max_offset)
+    }
+}
+
 pub(crate) struct DragPayload {
     pub(crate) source_tab_id: u64,
     pub(crate) paths: Vec<PathBuf>,
@@ -170,6 +195,7 @@ pub(crate) enum EntryMenuItem {
     Open,
     OpenNewTab,
     OpenNewWindow,
+    OpenInExplorer,
     TogglePin,
     CopyPath,
     SevenZip,
@@ -186,6 +212,7 @@ pub(crate) enum FolderMenuItem {
     Open,
     OpenNewTab,
     OpenNewWindow,
+    OpenInExplorer,
     NewFolder,
     NewNotepadFile,
     Refresh,
@@ -215,6 +242,7 @@ fn entry_menu_spec(
         if entry.is_dir {
             primary.push(EntryMenuItem::OpenNewTab);
             primary.push(EntryMenuItem::OpenNewWindow);
+            primary.push(EntryMenuItem::OpenInExplorer);
             primary.push(EntryMenuItem::TogglePin);
         }
     }
@@ -264,6 +292,7 @@ pub(crate) fn folder_menu_spec(options: &FolderMenuOptions<'_>) -> MenuGroups<Fo
         primary.push(FolderMenuItem::OpenNewTab);
         primary.push(FolderMenuItem::OpenNewWindow);
     }
+    primary.push(FolderMenuItem::OpenInExplorer);
     primary.push(FolderMenuItem::NewFolder);
     primary.push(FolderMenuItem::NewNotepadFile);
     if options.show_refresh {
@@ -618,6 +647,19 @@ pub(crate) fn folder_context_menu(
                     action = Some(ContextAction::OpenNewWindow {
                         path: dir.to_path_buf(),
                     });
+                }
+            }
+            FolderMenuItem::OpenInExplorer => {
+                if context_menu_row(
+                    ui,
+                    ContextMenuIcon::OpenNewTab,
+                    s.ctx_open_in_explorer,
+                    None,
+                    false,
+                )
+                .clicked()
+                {
+                    action = Some(ContextAction::OpenInExplorer(dir.to_path_buf()));
                 }
             }
             FolderMenuItem::NewFolder => {
@@ -2040,14 +2082,28 @@ impl Tab {
         let sep_color = border_color(ui.visuals().dark_mode);
         let accent = ui.visuals().hyperlink_color;
 
+        let row_height = if search_active { 36.0 } else { ROW_HEIGHT };
+        let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
+        if scroll_to_top {
+            self.last_scroll_offset = Vec2::ZERO;
+        }
+        let current_scroll_y = self.last_scroll_offset.y;
         let entries = if search_active {
             &self.search.results
         } else {
             &self.entries
         };
-        let row_height = if search_active { 36.0 } else { ROW_HEIGHT };
-        let scroll_offset = self.scroll_offset_for_row(row_height);
-        let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
+        let selected_position = if self.scroll_to_selected {
+            self.anchor.as_ref().and_then(|anchor| {
+                self.visible.iter().position(|&index| {
+                    entries
+                        .get(index)
+                        .is_some_and(|entry| &entry.path == anchor)
+                })
+            })
+        } else {
+            None
+        };
         let collect_marquee_rects = self.marquee.is_some()
             || ui.input(|input| input.pointer.primary_pressed() || input.pointer.primary_down());
 
@@ -2082,7 +2138,7 @@ impl Tab {
         let current_dir = self.current_dir().map(Path::to_path_buf)?;
         let s = options.lang.strings();
 
-        egui::ScrollArea::horizontal()
+        let table_scroll = egui::ScrollArea::horizontal()
             .id_salt(("yex_table_hscroll", self.id, search_active))
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -2203,16 +2259,28 @@ impl Tab {
                 }
 
                 // --- Filas virtualizadas con los mismos anchos exactos ---
+                let viewport_h = ui.available_height();
+                let total_content_h = visible.len() as f32 * row_height;
                 let mut vscroll = egui::ScrollArea::vertical()
                     .id_salt(("yex_table_vscroll", self.id, search_active))
                     .auto_shrink([false, false]);
                 if scroll_to_top {
                     vscroll = vscroll.vertical_scroll_offset(0.0);
-                } else if let Some(offset) = scroll_offset {
-                    vscroll = vscroll.vertical_scroll_offset(offset);
+                } else if let Some(position) = selected_position {
+                    let item_top = position as f32 * row_height;
+                    let item_bottom = item_top + row_height;
+                    let next = ensure_visible_offset(
+                        current_scroll_y,
+                        viewport_h,
+                        total_content_h,
+                        item_top,
+                        item_bottom,
+                    );
+                    vscroll = vscroll.vertical_scroll_offset(next);
                 }
 
-                vscroll.show_rows(ui, row_height, visible.len(), |ui, row_range| {
+                let vscroll_output =
+                    vscroll.show_rows(ui, row_height, visible.len(), |ui, row_range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for visible_position in row_range {
                         let Some(entry) = visible
@@ -2452,8 +2520,10 @@ impl Tab {
                         });
                     }
                 });
+                vscroll_output.state.clamped_offset().y
             });
 
+        self.last_scroll_offset.y = table_scroll.inner;
         self.scroll_to_selected = false;
         self.handle_marquee(
             ui,
@@ -2511,6 +2581,11 @@ impl Tab {
         const LIST_COL_GAP: f32 = 6.0;
 
         let search_active = self.search.active;
+        let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
+        if scroll_to_top {
+            self.last_scroll_offset = Vec2::ZERO;
+        }
+        let current_scroll_x = self.last_scroll_offset.x;
         let mut row_click: Option<(usize, bool, Modifiers)> = None;
         let mut context_click: Option<(usize, bool)> = None;
         let mut context_action: Option<ContextAction> = None;
@@ -2530,17 +2605,18 @@ impl Tab {
         let col_width = LIST_COL_WIDTH.min((content_rect.width() - 12.0).max(140.0));
         let col_stride = col_width + LIST_COL_GAP;
         let total_cols = self.visible.len().div_ceil(rows_per_col).max(1);
-        let total_width = (total_cols as f32 * col_stride).max(content_rect.width());
+        let total_content_w = (total_cols as f32 * col_stride - LIST_COL_GAP).max(0.0);
+        let total_width = total_content_w.max(content_rect.width());
         let total_height = rows_per_col as f32 * LIST_ROW_HEIGHT;
 
-        let scroll_offset = if self.scroll_to_selected {
+        let selected_col = if self.scroll_to_selected {
             self.anchor.as_ref().and_then(|anchor| {
                 let position = self.visible.iter().position(|&index| {
                     entries
                         .get(index)
                         .is_some_and(|entry| &entry.path == anchor)
                 })?;
-                Some((position / rows_per_col) as f32 * col_stride)
+                Some(position / rows_per_col)
             })
         } else {
             None
@@ -2549,11 +2625,22 @@ impl Tab {
         let mut scroll = egui::ScrollArea::horizontal()
             .id_salt(("yex_list_multi", self.id, search_active))
             .auto_shrink([false, false]);
-        if let Some(offset) = scroll_offset {
-            scroll = scroll.horizontal_scroll_offset(offset);
+        if scroll_to_top {
+            scroll = scroll.horizontal_scroll_offset(0.0);
+        } else if let Some(col) = selected_col {
+            let col_left = col as f32 * col_stride;
+            let col_right = col_left + col_width;
+            let next = ensure_visible_offset(
+                current_scroll_x,
+                content_rect.width(),
+                total_content_w,
+                col_left,
+                col_right,
+            );
+            scroll = scroll.horizontal_scroll_offset(next);
         }
 
-        scroll.show_viewport(ui, |ui, viewport| {
+        let scroll_output = scroll.show_viewport(ui, |ui, viewport| {
             let (area_rect, _) =
                 ui.allocate_exact_size(Vec2::new(total_width, total_height), Sense::hover());
             let first_col = ((viewport.min.x / col_stride).floor().max(0.0) as usize)
@@ -2714,6 +2801,7 @@ impl Tab {
             }
         });
 
+        self.last_scroll_offset.x = scroll_output.state.clamped_offset().x;
         self.scroll_to_selected = false;
         self.handle_marquee(ui, content_rect, &item_rects, content_rect.top());
 
@@ -2745,6 +2833,11 @@ impl Tab {
         mode: ViewMode,
     ) -> Option<TabAction> {
         let search_active = self.search.active;
+        let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
+        if scroll_to_top {
+            self.last_scroll_offset = Vec2::ZERO;
+        }
+        let current_scroll_y = self.last_scroll_offset.y;
         let mut row_click: Option<(usize, bool, Modifiers)> = None;
         let mut context_click: Option<(usize, bool)> = None;
         let mut context_action: Option<ContextAction> = None;
@@ -2771,14 +2864,14 @@ impl Tab {
         let name_font = FontId::proportional(12.5);
         let line_height = 15.5;
 
-        let scroll_offset = if self.scroll_to_selected {
+        let selected_row = if self.scroll_to_selected {
             self.anchor.as_ref().and_then(|anchor| {
                 let position = self.visible.iter().position(|&index| {
                     entries
                         .get(index)
                         .is_some_and(|entry| &entry.path == anchor)
                 })?;
-                Some((position / columns) as f32 * row_height)
+                Some(position / columns)
             })
         } else {
             None
@@ -2787,11 +2880,23 @@ impl Tab {
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("yex_icons", self.id, search_active, mode as u8))
             .auto_shrink([false, false]);
-        if let Some(offset) = scroll_offset {
-            scroll = scroll.vertical_scroll_offset(offset);
+        if scroll_to_top {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        } else if let Some(row) = selected_row {
+            let row_top = row as f32 * row_height;
+            let row_bottom = row_top + cell_height;
+            let total_content_h = total_rows as f32 * row_height;
+            let next = ensure_visible_offset(
+                current_scroll_y,
+                content_rect.height(),
+                total_content_h,
+                row_top,
+                row_bottom,
+            );
+            scroll = scroll.vertical_scroll_offset(next);
         }
 
-        scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
+        let scroll_output = scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
             // Prefetch acotado al viewport + un pequeño margen de scroll (1 fila arriba, 2 abajo).
             let prefetch_start = row_range.start.saturating_sub(1);
             let prefetch_end = (row_range.end + 2).min(total_rows);
@@ -2877,8 +2982,7 @@ impl Tab {
                             {
                                 let texture_size = texture.resolution_vec2();
                                 let scale = (thumb_area.width() / texture_size.x.max(1.0))
-                                    .min(thumb_area.height() / texture_size.y.max(1.0))
-                                    .min(1.0);
+                                    .min(thumb_area.height() / texture_size.y.max(1.0));
                                 let image_rect = egui::Rect::from_center_size(
                                     thumb_area.center(),
                                     texture_size * scale,
@@ -3019,6 +3123,7 @@ impl Tab {
             }
         });
 
+        self.last_scroll_offset.y = scroll_output.state.clamped_offset().y;
         self.scroll_to_selected = false;
         self.handle_marquee(ui, content_rect, &item_rects, content_rect.top());
 
@@ -3040,20 +3145,6 @@ impl Tab {
             return Some(TabAction::Context(action));
         }
         None
-    }
-
-    pub(crate) fn scroll_offset_for_row(&self, row_height: f32) -> Option<f32> {
-        if !self.scroll_to_selected {
-            return None;
-        }
-        let anchor = self.anchor.as_ref()?;
-        let entries = self.active_entries();
-        let position = self.visible.iter().position(|&index| {
-            entries
-                .get(index)
-                .is_some_and(|entry| &entry.path == anchor)
-        })?;
-        Some(position as f32 * row_height)
     }
 
     pub(crate) fn handle_marquee(
@@ -3780,6 +3871,18 @@ fn entry_context_menu(
                     path: entry.path.clone(),
                 });
             }
+            EntryMenuItem::OpenInExplorer
+                if context_menu_row(
+                    ui,
+                    ContextMenuIcon::OpenNewTab,
+                    s.ctx_open_in_explorer,
+                    None,
+                    false,
+                )
+                .clicked() =>
+            {
+                action = Some(ContextAction::OpenInExplorer(entry.path.clone()));
+            }
             EntryMenuItem::TogglePin => {
                 let is_pinned = options.pinned.contains(&pinned_key(&entry.path));
                 let (icon, label) = if is_pinned {
@@ -4193,6 +4296,7 @@ mod tests {
                 EntryMenuItem::Open,
                 EntryMenuItem::OpenNewTab,
                 EntryMenuItem::OpenNewWindow,
+                EntryMenuItem::OpenInExplorer,
                 EntryMenuItem::TogglePin,
                 EntryMenuItem::CopyPath,
             ]
@@ -4234,6 +4338,7 @@ mod tests {
         assert_eq!(
             spec.primary,
             vec![
+                FolderMenuItem::OpenInExplorer,
                 FolderMenuItem::NewFolder,
                 FolderMenuItem::NewNotepadFile,
                 FolderMenuItem::Refresh,
@@ -4429,5 +4534,120 @@ mod tests {
             small.thumb_request_size < large.thumb_request_size
                 && large.thumb_request_size < giant.thumb_request_size
         );
+    }
+
+    #[test]
+    fn ensure_visible_offset_keeps_visible_item_and_minimal_scrolls() {
+        // Elemento completamente visible: conserva el offset actual.
+        assert_eq!(
+            ensure_visible_offset(120.0, 200.0, 1000.0, 150.0, 250.0),
+            120.0
+        );
+        // Elemento por encima del viewport: alinea su borde superior.
+        assert_eq!(
+            ensure_visible_offset(300.0, 200.0, 1000.0, 80.0, 120.0),
+            80.0
+        );
+        // Elemento por debajo del viewport: muestra su borde inferior.
+        assert_eq!(
+            ensure_visible_offset(100.0, 200.0, 1000.0, 450.0, 500.0),
+            300.0
+        );
+    }
+
+    #[test]
+    fn ensure_visible_offset_clamps_last_item_without_overscroll() {
+        let max_offset = 800.0;
+        // Último elemento ya visible al final: mantiene el offset máximo.
+        assert_eq!(
+            ensure_visible_offset(max_offset, 200.0, 1000.0, 973.0, 1000.0),
+            max_offset
+        );
+        // Último elemento con un offset previo pasado de rango.
+        assert_eq!(
+            ensure_visible_offset(2500.0, 200.0, 1000.0, 973.0, 1000.0),
+            max_offset
+        );
+        // Segundo pase tras el clamp: no rebota ni deja zona vacía.
+        assert_eq!(
+            ensure_visible_offset(max_offset, 200.0, 1000.0, 973.0, 1000.0),
+            max_offset
+        );
+    }
+
+    #[test]
+    fn ensure_visible_offset_returns_zero_for_short_content_or_invalid_viewport() {
+        assert_eq!(
+            ensure_visible_offset(75.0, 300.0, 250.0, 100.0, 140.0),
+            0.0
+        );
+        assert_eq!(
+            ensure_visible_offset(75.0, 300.0, 300.0, 100.0, 140.0),
+            0.0
+        );
+        assert_eq!(
+            ensure_visible_offset(75.0, 0.0, 1000.0, 100.0, 140.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn ensure_visible_offset_list_columns_moves_only_minimally() {
+        let viewport = 500.0;
+        let total = 1000.0;
+        // Columnas visibles dentro del viewport mantienen el offset actual.
+        assert_eq!(
+            ensure_visible_offset(0.0, viewport, total, 0.0, 224.0),
+            0.0
+        );
+        assert_eq!(
+            ensure_visible_offset(0.0, viewport, total, 230.0, 454.0),
+            0.0
+        );
+        // Columna a la derecha: desplazamiento mínimo hasta su borde derecho.
+        let right = ensure_visible_offset(0.0, viewport, total, 690.0, 914.0);
+        assert_eq!(right, 414.0);
+        // Volver a una columna a la izquierda: desplazamiento mínimo hasta su borde izquierdo.
+        assert_eq!(
+            ensure_visible_offset(right, viewport, total, 230.0, 454.0),
+            230.0
+        );
+        assert_eq!(
+            ensure_visible_offset(230.0, viewport, total, 0.0, 224.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn entry_menu_includes_open_in_explorer_only_for_single_folder() {
+        let integrations = AvailableIntegrations::default();
+        let folder_a = fake_entry(r"C:\demo\carpeta_a", true);
+        let folder_b = fake_entry(r"C:\demo\carpeta_b", true);
+        let file = fake_entry(r"C:\demo\archivo.txt", false);
+
+        let folder_spec = entry_menu_spec(&[&folder_a], &integrations);
+        assert!(folder_spec.primary.contains(&EntryMenuItem::OpenInExplorer));
+
+        let file_spec = entry_menu_spec(&[&file], &integrations);
+        assert!(!file_spec.primary.contains(&EntryMenuItem::OpenInExplorer));
+
+        let multi_spec = entry_menu_spec(&[&folder_a, &folder_b], &integrations);
+        assert!(!multi_spec.primary.contains(&EntryMenuItem::OpenInExplorer));
+    }
+
+    #[test]
+    fn folder_menu_includes_open_in_explorer_for_folder_background() {
+        let integrations = AvailableIntegrations::default();
+        let options = FolderMenuOptions {
+            has_clipboard: false,
+            pinned: false,
+            integrations: &integrations,
+            lang: Lang::Es,
+            show_open: false,
+            show_pin: true,
+            show_refresh: true,
+        };
+        let spec = folder_menu_spec(&options);
+        assert!(spec.primary.contains(&FolderMenuItem::OpenInExplorer));
     }
 }

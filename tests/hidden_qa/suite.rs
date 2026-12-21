@@ -865,9 +865,39 @@ fn v140_visual_qa() {
     println!("v1.4.0 idle CPU: {idle_cpu_pct:.3}%");
     assert!(idle_cpu_pct < 0.5, "idle CPU too high: {idle_cpu_pct:.3}%");
 
-    // 2. Vista Detalles con columnas redimensionables.
-    ui.frame();
+    // 2. Vista Detalles con columnas redimensionables y navegación con flecha ↓ sin saltos ni rebote.
+    let details_initial = ui.frame();
     ui.capture(&report.join("01-details.png"));
+    let initial_first_row_y = details_initial["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e[0] == "Proyecto con espacios")
+        .map(|e| e[2].as_f64().unwrap())
+        .expect("first row y");
+    ui.click(&details_initial, "Proyecto con espacios", 3);
+    ui.until("first row selected", |f| {
+        f["selected_names"] == serde_json::json!(["Proyecto con espacios"])
+    });
+    for _ in 0..14 {
+        ui.key(40, false); // VK_DOWN
+        ui.frame();
+    }
+    let details_after_down = ui.until("last row selected", |f| {
+        f["selected_names"] == serde_json::json!(["video.mp4"])
+    });
+    let after_first_row_y = details_after_down["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e[0] == "Proyecto con espacios")
+        .map(|e| e[2].as_f64().unwrap())
+        .expect("first row y after down nav");
+    assert!(
+        (after_first_row_y - initial_first_row_y).abs() < 1.5,
+        "Details view scrolled unexpectedly while navigating visible rows: {initial_first_row_y} -> {after_first_row_y}"
+    );
+    ui.capture(&report.join("06-details-down-nav.png"));
 
     // 3. Redimensionar a ventana estrecha (~520x400 px lógicos escalados al DPI actual).
     let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(window) }.max(96);
@@ -929,6 +959,21 @@ fn v140_visual_qa() {
     thread::sleep(Duration::from_millis(800));
     ui.frame();
     ui.capture(&report.join("03-large-icons.png"));
+
+    // 4b. Cambiar a Iconos gigantes via Ctrl+K para verificar miniatura real en video.mp4.
+    ui.key(75, true);
+    ui.until("palette open giant", |f| f["palette"]["focus"] == true);
+    ui.text("Vista: Iconos gigantes");
+    ui.until("giant icons match", |f| {
+        f["palette"]["count"].as_u64().unwrap() > 0
+    });
+    ui.key(13, false);
+    ui.frame();
+    // video.mp4 ya está seleccionado: pulsar ↓ asegura que el scroll de Iconos gigantes lo trae a la vista.
+    ui.key(40, false);
+    thread::sleep(Duration::from_millis(900));
+    ui.frame();
+    ui.capture(&report.join("05-giant-icons.png"));
 
     // 5. Abrir Ajustes -> Accesos rápidos via Ctrl+K y verificar los 8 elementos.
     ui.key(75, true);

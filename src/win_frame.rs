@@ -17,7 +17,8 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromWindow,
 };
 use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::HiDpi::{
@@ -26,11 +27,12 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, MINMAXINFO,
-    NCCALCSIZE_PARAMS, PostMessageW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE, WM_DPICHANGED,
-    WM_DWMCOMPOSITIONCHANGED, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    GetClientRect, GetWindowRect, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
+    IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCHITTEST,
 };
 
 /// Tamaño mínimo lógico de la ventana principal (escalado por DPI del monitor actual).
@@ -57,6 +59,7 @@ pub(crate) fn compute_min_track_size(dpi: u32) -> POINT {
 }
 
 /// Calcula `ptMaxPosition` y `ptMaxSize` relativos al monitor destino (`rcMonitor` y `rcWork`).
+#[cfg(test)]
 pub(crate) fn compute_max_bounds(rc_monitor: RECT, rc_work: RECT) -> (POINT, POINT) {
     let max_pos = POINT {
         x: rc_work.left - rc_monitor.left,
@@ -100,6 +103,206 @@ pub(crate) fn compute_nccalcsize_rect(
         rect.bottom -= frame_y;
     }
     rect
+}
+
+/// Aplica únicamente el tamaño mínimo de arrastre escalado al DPI de la ventana, sin
+/// alterar `ptMaxPosition`, `ptMaxSize` ni `ptMaxTrackSize` calculados por Windows/winit.
+pub(crate) fn apply_min_track_size(mmi: &mut MINMAXINFO, dpi: u32) {
+    mmi.ptMinTrackSize = compute_min_track_size(dpi);
+}
+
+fn intersect_rect_sizes(a: RECT, b: RECT) -> Option<(i64, i64)> {
+    let left = i64::from(a.left.max(b.left));
+    let top = i64::from(a.top.max(b.top));
+    let right = i64::from(a.right.min(b.right));
+    let bottom = i64::from(a.bottom.min(b.bottom));
+    if right > left && bottom > top {
+        Some((right - left, bottom - top))
+    } else {
+        None
+    }
+}
+
+fn squared_distance_to_rect(x: i64, y: i64, rect: RECT) -> i128 {
+    let left = i64::from(rect.left);
+    let top = i64::from(rect.top);
+    let right = i64::from(rect.right);
+    let bottom = i64::from(rect.bottom);
+    let dx = if x < left {
+        left - x
+    } else if x > right {
+        x - right
+    } else {
+        0
+    };
+    let dy = if y < top {
+        top - y
+    } else if y > bottom {
+        y - bottom
+    } else {
+        0
+    };
+    i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy)
+}
+
+/// Corrige una ventana fuera de pantalla o con la barra de título oculta llevándola al
+/// monitor más cercano y acotando su tamaño al área de trabajo disponible.
+pub(crate) fn sanitize_window_rect(
+    window: RECT,
+    work_areas: &[RECT],
+    titlebar_h: i32,
+) -> Option<RECT> {
+    if work_areas.is_empty() {
+        return None;
+    }
+
+    let titlebar_height = titlebar_h.max(16);
+    let titlebar = RECT {
+        left: window.left,
+        top: window.top,
+        right: window.right,
+        bottom: window.top.saturating_add(titlebar_height),
+    };
+    let titlebar_visible = work_areas.iter().any(|work| {
+        intersect_rect_sizes(titlebar, *work).is_some_and(|(width, height)| {
+            width >= 48 && height >= i64::from(titlebar_height)
+        })
+    });
+    if titlebar_visible {
+        return None;
+    }
+
+    let center_x =
+        (i64::from(window.left) + i64::from(window.right)) / 2;
+    let center_y =
+        (i64::from(window.top) + i64::from(window.bottom)) / 2;
+    let work = work_areas
+        .iter()
+        .min_by_key(|work| squared_distance_to_rect(center_x, center_y, **work))
+        .copied()?;
+
+    let work_width = i64::from(work.right) - i64::from(work.left);
+    let work_height = i64::from(work.bottom) - i64::from(work.top);
+    let window_width = (i64::from(window.right) - i64::from(window.left)).max(0);
+    let window_height = (i64::from(window.bottom) - i64::from(window.top)).max(0);
+    let target_width = window_width.min(work_width.max(0));
+    let target_height = window_height.min(work_height.max(0));
+
+    let max_left = i64::from(work.right) - target_width;
+    let max_top = i64::from(work.bottom) - target_height;
+    let left = i64::from(window.left).clamp(i64::from(work.left), max_left.max(i64::from(work.left)));
+    let top = i64::from(window.top).clamp(i64::from(work.top), max_top.max(i64::from(work.top)));
+
+    let left = i32::try_from(left).ok()?;
+    let top = i32::try_from(top).ok()?;
+    let width = i32::try_from(target_width).ok()?;
+    let height = i32::try_from(target_height).ok()?;
+    Some(RECT {
+        left,
+        top,
+        right: left.saturating_add(width),
+        bottom: top.saturating_add(height),
+    })
+}
+
+unsafe extern "system" fn enum_monitor_proc(
+    monitor: HMONITOR,
+    _hdc: HDC,
+    _clip: *mut RECT,
+    lparam: LPARAM,
+) -> i32 {
+    if lparam == 0 {
+        return 1;
+    }
+    // SAFETY: `lparam` apunta al `Vec<RECT>` vivo durante toda la llamada a `EnumDisplayMonitors`.
+    let work_areas = unsafe { &mut *(lparam as *mut Vec<RECT>) };
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+        rcMonitor: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rcWork: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dwFlags: 0,
+    };
+    // SAFETY: `monitor` es un HMONITOR válido entregado por Windows e `info` es un búfer escribible.
+    if unsafe { GetMonitorInfoW(monitor, &raw mut info) } != 0 {
+        work_areas.push(info.rcWork);
+    }
+    1
+}
+
+fn collect_work_areas(hwnd: HWND) -> Vec<RECT> {
+    let mut work_areas = Vec::new();
+    // SAFETY: `lparam` apunta a `work_areas`, que permanece vivo y sin préstamos activos
+    // durante la llamada síncrona a `EnumDisplayMonitors`.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(enum_monitor_proc),
+            (&raw mut work_areas) as LPARAM,
+        );
+    }
+    if work_areas.is_empty()
+        && let Some((_, work)) = monitor_rects(hwnd)
+    {
+        work_areas.push(work);
+    }
+    work_areas
+}
+
+/// Recupera la ventana si quedó fuera de todos los monitores o con la barra de título oculta.
+fn ensure_window_on_screen(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: `hwnd` es la ventana activa; `IsIconic` y `GetWindowRect` solo consultan su estado
+    // y geometría en un `RECT` de pila válido.
+    let window_rect = unsafe {
+        if IsIconic(hwnd) != 0 {
+            return;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &raw mut rect) == 0 {
+            return;
+        }
+        rect
+    };
+
+    let work_areas = collect_work_areas(hwnd);
+    // SAFETY: `GetDpiForWindow` solo consulta el DPI de la ventana.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    let titlebar_h = ((38.0 * f64::from(dpi) / 96.0).round() as i32).max(16);
+    let Some(target) = sanitize_window_rect(window_rect, &work_areas, titlebar_h) else {
+        return;
+    };
+
+    // SAFETY: `hwnd` es una ventana válida y `target` contiene coordenadas y tamaño acotados.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            target.left,
+            target.top,
+            target.right.saturating_sub(target.left),
+            target.bottom.saturating_sub(target.top),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 fn monitor_rects(hwnd: HWND) -> Option<(RECT, RECT)> {
@@ -252,6 +455,8 @@ pub(crate) fn install(
         );
     }
 
+    ensure_window_on_screen(hwnd);
+
     Some(hit_test)
 }
 
@@ -356,64 +561,66 @@ unsafe extern "system" fn custom_subclass_proc(
 
         match msg {
             WM_NCCALCSIZE if wparam != 0 => {
-                // SAFETY: Cuando `msg == WM_NCCALCSIZE` y `wparam != 0`, Windows garantiza que
-                // `lparam` apunta a un `NCCALCSIZE_PARAMS` escribible.
-                let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
-                // SAFETY: `hwnd` es la ventana activa entregada por el despachador de mensajes.
+                if lparam == 0 {
+                    return 0;
+                }
+                // SAFETY: `lparam` apunta a un `NCCALCSIZE_PARAMS` escribible.
+                let params_ptr = lparam as *mut NCCALCSIZE_PARAMS;
+                // SAFETY: `hwnd` es la ventana activa y `IsZoomed` solo consulta su estado.
+                let maximized = unsafe { IsZoomed(hwnd) != 0 };
+                if !maximized {
+                    // SAFETY: `params_ptr` es válido; se conserva el borde superior
+                    // extendido mientras Windows/DWM calcula los bordes invisibles laterales.
+                    let original_top = unsafe { (*params_ptr).rgrc[0].top };
+                    // SAFETY: Delegación estándar para que el Shell/uDWM calcule el marco
+                    // no cliente exacto del monitor/DPI actuales.
+                    unsafe {
+                        let _ = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    }
+                    // SAFETY: El puntero sigue siendo válido tras `DefSubclassProc`; se restaura
+                    // el borde superior de 1 px extendido sobre el cliente.
+                    unsafe {
+                        (*params_ptr).rgrc[0].top = original_top;
+                    }
+                    return 0;
+                }
+
+                // SAFETY: `hwnd` es la ventana activa del mensaje.
                 let dpi = unsafe { GetDpiForWindow(hwnd) };
                 let dpi = if dpi == 0 { 96 } else { dpi };
-                // SAFETY: `GetSystemMetricsForDpi` e `IsZoomed` solo consultan métricas del sistema y ventana.
-                let (frame_x, frame_y, maximized) = unsafe {
+                // SAFETY: `GetSystemMetricsForDpi` solo consulta métricas del sistema.
+                let (frame_x, frame_y) = unsafe {
                     (
                         GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
                             + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi),
                         GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
                             + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi),
-                        IsZoomed(hwnd) != 0,
                     )
                 };
-                let work_area = if maximized {
-                    monitor_rects(hwnd).map(|(_, rc_work)| rc_work)
-                } else {
-                    None
-                };
-                params.rgrc[0] =
-                    compute_nccalcsize_rect(params.rgrc[0], frame_x, frame_y, maximized, work_area);
+                // SAFETY: `params_ptr` es válido durante todo el mensaje.
+                let rect = unsafe { (*params_ptr).rgrc[0] };
+                let adjusted =
+                    compute_nccalcsize_rect(rect, frame_x, frame_y, true, None);
+                // SAFETY: `params_ptr` es válido y se escribe el rectángulo cliente calculado.
+                unsafe {
+                    (*params_ptr).rgrc[0] = adjusted;
+                }
                 return 0;
             }
             WM_GETMINMAXINFO if lparam != 0 => {
-                // SAFETY: Delegamos primero a `winit`/Win32 y después ajustamos con el DPI y monitor actuales.
+                // SAFETY: Delegamos primero a `winit`/Win32 y después ajustamos con el DPI actual.
                 let lresult = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
                 // SAFETY: Para `WM_GETMINMAXINFO` con `lparam != 0`, Windows entrega un `MINMAXINFO` escribible.
                 let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
                 // SAFETY: `hwnd` es la ventana activa del mensaje.
                 let dpi = unsafe { GetDpiForWindow(hwnd) };
-                mmi.ptMinTrackSize = compute_min_track_size(dpi);
-                if let Some((rc_monitor, rc_work)) = monitor_rects(hwnd) {
-                    let (max_pos, max_size) = compute_max_bounds(rc_monitor, rc_work);
-                    mmi.ptMaxPosition = max_pos;
-                    mmi.ptMaxSize = max_size;
-                }
+                apply_min_track_size(mmi, dpi);
                 return lresult;
             }
             WM_DPICHANGED => {
-                // Delega a `winit`/`eframe` para que aplique el `RECT` sugerido en `lParam` y actualice
-                // su factor de escala, y fuerza un recálculo del marco no cliente con el nuevo DPI.
-                // SAFETY: `DefSubclassProc` procesa `WM_DPICHANGED` en el flujo estándar de `winit`.
-                let lresult = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-                // SAFETY: `SetWindowPos` con `SWP_FRAMECHANGED` solo solicita recalcular `WM_NCCALCSIZE`.
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
-                }
-                return lresult;
+                // SAFETY: Delega directamente a `winit`/eframe sin `SetWindowPos` adicional para
+                // no competir con su manejo del rectángulo sugerido en `lParam`.
+                return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             }
             WM_NCHITTEST => {
                 // SAFETY: `state_ptr` es válido hasta `WM_NCDESTROY` y `hit_test` solo usa atómicos.
@@ -424,6 +631,9 @@ unsafe extern "system" fn custom_subclass_proc(
             }
             WM_DWMCOMPOSITIONCHANGED => {
                 extend_dwm_frame(hwnd);
+            }
+            WM_DISPLAYCHANGE => {
+                ensure_window_on_screen(hwnd);
             }
             WM_NCDESTROY => {
                 // SAFETY: `WM_NCDESTROY` es el último mensaje de la ventana. Se retira el subclass
@@ -652,5 +862,173 @@ mod tests {
             ),
             (108, 100, 592, 492)
         );
+    }
+
+    #[test]
+    fn nccalcsize_rect_handles_96_and_144_dpi_maximized_and_normal() {
+        let frame = RECT {
+            left: 10,
+            top: 20,
+            right: 1010,
+            bottom: 720,
+        };
+
+        // 96 DPI: marco invisible de 8 px (SM_CXSIZEFRAME + SM_CXPADDEDBORDER).
+        let maximized_96 = compute_nccalcsize_rect(frame, 8, 8, true, None);
+        assert_eq!(
+            (
+                maximized_96.left,
+                maximized_96.top,
+                maximized_96.right,
+                maximized_96.bottom
+            ),
+            (18, 28, 1002, 712)
+        );
+        let normal_96 = compute_nccalcsize_rect(frame, 8, 8, false, None);
+        assert_eq!(
+            (
+                normal_96.left,
+                normal_96.top,
+                normal_96.right,
+                normal_96.bottom
+            ),
+            (18, 20, 1002, 712)
+        );
+
+        // 144 DPI: marco invisible de 12 px.
+        let maximized_144 = compute_nccalcsize_rect(frame, 12, 12, true, None);
+        assert_eq!(
+            (
+                maximized_144.left,
+                maximized_144.top,
+                maximized_144.right,
+                maximized_144.bottom
+            ),
+            (22, 32, 998, 708)
+        );
+        let normal_144 = compute_nccalcsize_rect(frame, 12, 12, false, None);
+        assert_eq!(
+            (
+                normal_144.left,
+                normal_144.top,
+                normal_144.right,
+                normal_144.bottom
+            ),
+            (22, 20, 998, 708)
+        );
+    }
+
+    #[test]
+    fn apply_min_track_size_only_changes_min_track_size() {
+        let mut mmi = MINMAXINFO {
+            ptReserved: POINT { x: 1, y: 2 },
+            ptMaxSize: POINT { x: 1920, y: 1040 },
+            ptMaxPosition: POINT { x: -8, y: -8 },
+            ptMinTrackSize: POINT { x: 100, y: 120 },
+            ptMaxTrackSize: POINT { x: 3000, y: 2000 },
+        };
+
+        apply_min_track_size(&mut mmi, 144);
+
+        let expected_min = compute_min_track_size(144);
+        assert_eq!((mmi.ptMinTrackSize.x, mmi.ptMinTrackSize.y), (expected_min.x, expected_min.y));
+        assert_eq!((mmi.ptReserved.x, mmi.ptReserved.y), (1, 2));
+        assert_eq!((mmi.ptMaxSize.x, mmi.ptMaxSize.y), (1920, 1040));
+        assert_eq!((mmi.ptMaxPosition.x, mmi.ptMaxPosition.y), (-8, -8));
+        assert_eq!((mmi.ptMaxTrackSize.x, mmi.ptMaxTrackSize.y), (3000, 2000));
+    }
+
+    #[test]
+    fn sanitize_window_rect_keeps_visible_window_untouched() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let window = RECT {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        assert!(sanitize_window_rect(window, &[work], 32).is_none());
+    }
+
+    #[test]
+    fn sanitize_window_rect_moves_fully_offscreen_window_to_nearest_monitor() {
+        let work_left = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let work_right = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1040,
+        };
+        let offscreen = RECT {
+            left: 5000,
+            top: 100,
+            right: 5800,
+            bottom: 700,
+        };
+
+        let target = sanitize_window_rect(offscreen, &[work_left, work_right], 32)
+            .expect("la ventana fuera de pantalla debe reubicarse");
+        assert_eq!(target.left, 3040);
+        assert_eq!(target.top, 100);
+        assert_eq!(target.right, 3840);
+        assert_eq!(target.bottom, 700);
+        assert!(target.left >= work_right.left && target.right <= work_right.right);
+    }
+
+    #[test]
+    fn sanitize_window_rect_relocates_titlebar_above_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let above = RECT {
+            left: 120,
+            top: -40,
+            right: 920,
+            bottom: 660,
+        };
+
+        let target = sanitize_window_rect(above, &[work], 32)
+            .expect("la barra de título fuera de pantalla debe reubicarse");
+        assert_eq!(target.left, 120);
+        assert_eq!(target.top, 0);
+        assert_eq!(target.right, 920);
+        assert_eq!(target.bottom, 700);
+    }
+
+    #[test]
+    fn sanitize_window_rect_clamps_window_larger_than_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let huge = RECT {
+            left: -100,
+            top: -100,
+            right: 3000,
+            bottom: 2000,
+        };
+
+        let target = sanitize_window_rect(huge, &[work], 32)
+            .expect("la ventana demasiado grande debe acotarse al área de trabajo");
+        assert_eq!(
+            (target.left, target.top, target.right, target.bottom),
+            (0, 0, 1920, 1040)
+        );
+        assert!(sanitize_window_rect(huge, &[], 32).is_none());
     }
 }

@@ -380,6 +380,11 @@ pub fn is_thumbnailable(name: &str) -> bool {
         || is_shell_thumbnailable_extension(name)
 }
 
+/// Acota el tamaño físico solicitado al Shell entre 48 y 256 px.
+pub(crate) fn clamp_shell_thumbnail_size(size: u32) -> i32 {
+    size.clamp(48, 256) as i32
+}
+
 fn load_thumbnail(path: &Path, size: u32, network: bool) -> Result<ThumbnailData, String> {
     let name = path
         .file_name()
@@ -525,24 +530,41 @@ fn load_shell_thumbnail(path: &Path, size: u32, network: bool) -> Result<Thumbna
         unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
             .map_err(|err| format!("IShellItemImageFactory no disponible: {err}"))?;
 
-    let dim = i32::try_from(size.clamp(48, 256)).unwrap_or(160);
-    let flags = if network {
-        SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY
-    } else {
-        SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK
+    let dim = clamp_shell_thumbnail_size(size);
+    let try_image = |dim: i32, flags: windows::Win32::UI::Shell::SIIGBF| -> Result<ThumbnailData, String> {
+        // SAFETY: `factory` es un objeto COM válido; el `HBITMAP` devuelto se transfiere a `OwnedBitmap`.
+        let hbitmap = unsafe { factory.GetImage(SIZE { cx: dim, cy: dim }, flags) }
+            .map_err(|err| format!("GetImage sin miniatura: {err}"))?;
+        let owned = OwnedBitmap(hbitmap.0 as windows_sys::Win32::Graphics::Gdi::HBITMAP);
+        if owned.0.is_null() {
+            return Err("GetImage devolvió un HBITMAP nulo.".to_owned());
+        }
+        // SAFETY: `owned.0` es un `HBITMAP` válido que permanece vivo durante toda la conversión.
+        unsafe { hbitmap_to_rgba(owned.0) }
+            .ok_or_else(|| "No se pudo convertir el HBITMAP de la miniatura a RGBA.".to_owned())
     };
 
-    // SAFETY: `factory` es un objeto COM válido; el `HBITMAP` devuelto se transfiere a `OwnedBitmap`.
-    let hbitmap = unsafe { factory.GetImage(SIZE { cx: dim, cy: dim }, flags) }
-        .map_err(|err| format!("GetImage sin miniatura: {err}"))?;
-    let owned = OwnedBitmap(hbitmap.0 as windows_sys::Win32::Graphics::Gdi::HBITMAP);
-    if owned.0.is_null() {
-        return Err("GetImage devolvió un HBITMAP nulo.".to_owned());
+    if network {
+        return try_image(dim, SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY);
     }
 
-    // SAFETY: `owned.0` es un `HBITMAP` válido que permanece vivo durante toda la conversión.
-    unsafe { hbitmap_to_rgba(owned.0) }
-        .ok_or_else(|| "No se pudo convertir el HBITMAP de la miniatura a RGBA.".to_owned())
+    let mut last_error = String::new();
+    for flags in [
+        SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
+        SIIGBF_THUMBNAILONLY,
+    ] {
+        match try_image(dim, flags) {
+            Ok(data) => return Ok(data),
+            Err(err) => last_error = err,
+        }
+    }
+    if dim > 160 {
+        match try_image(160, SIIGBF_THUMBNAILONLY) {
+            Ok(data) => return Ok(data),
+            Err(err) => last_error = err,
+        }
+    }
+    Err(last_error)
 }
 
 #[cfg(windows)]
@@ -570,7 +592,7 @@ unsafe fn hbitmap_to_rgba(
     }
     let width = u32::try_from(bitmap.bmWidth).ok()?;
     let height = u32::try_from(bitmap.bmHeight).ok()?;
-    if width > 1024 || height > 1024 {
+    if width > 4096 || height > 4096 {
         return None;
     }
 
@@ -612,6 +634,25 @@ unsafe fn hbitmap_to_rgba(
         if all_alpha_zero {
             px[3] = 255;
         }
+    }
+
+    let mut width = width;
+    let mut height = height;
+    if width > 256 || height > 256 {
+        let image = image::RgbaImage::from_raw(width, height, pixels)?;
+        let scale = 256.0 / f64::from(width.max(height));
+        let target_width = ((f64::from(width) * scale).round() as u32).clamp(1, 256);
+        let target_height = ((f64::from(height) * scale).round() as u32).clamp(1, 256);
+        let resized = image::imageops::resize(
+            &image,
+            target_width,
+            target_height,
+            image::imageops::FilterType::Triangle,
+        );
+        let (new_width, new_height) = resized.dimensions();
+        width = new_width;
+        height = new_height;
+        pixels = resized.into_raw();
     }
 
     Some(ThumbnailData {
@@ -731,5 +772,23 @@ mod tests {
         cache.cancel_pending();
         assert!(cache.generation.load(Ordering::Relaxed) > gen_before);
         assert!(cache.pending.is_empty());
+    }
+
+    #[test]
+    fn clamp_shell_thumbnail_size_keeps_physical_size_in_supported_range() {
+        assert_eq!(clamp_shell_thumbnail_size(0), 48);
+        assert_eq!(clamp_shell_thumbnail_size(47), 48);
+        assert_eq!(clamp_shell_thumbnail_size(48), 48);
+        assert_eq!(clamp_shell_thumbnail_size(96), 96);
+        assert_eq!(clamp_shell_thumbnail_size(160), 160);
+        assert_eq!(clamp_shell_thumbnail_size(256), 256);
+        assert_eq!(clamp_shell_thumbnail_size(320), 256);
+        assert_eq!(clamp_shell_thumbnail_size(512), 256);
+        assert_eq!(clamp_shell_thumbnail_size(u32::MAX), 256);
+
+        for size in [0, 47, 96, 160, 256, 320, 512, u32::MAX] {
+            let clamped = clamp_shell_thumbnail_size(size);
+            assert!((48..=256).contains(&clamped));
+        }
     }
 }

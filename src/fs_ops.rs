@@ -169,7 +169,14 @@ pub struct DirectoryError {
 pub enum FsMessage {
     SystemThemeRead { dark: bool },
     TabDetached { tab_id: u64 },
-    ClipboardRead { target_dir: PathBuf, native: Option<(Vec<PathBuf>, bool)> },
+    ClipboardRead {
+        target_dir: PathBuf,
+        native: Option<(Vec<PathBuf>, bool)>,
+    },
+    VirtualFilesPasted {
+        target_dir: PathBuf,
+        result: Result<usize, String>,
+    },
     DirectoryLoaded {
         tab_id: u64,
         request_id: u64,
@@ -2327,7 +2334,7 @@ fn conflict_info(
 }
 
 /// Genera `nombre (2).ext`, `nombre (3).ext`, etc. para «Mantener ambos».
-fn keep_both_destination(destination: &Path, is_dir: bool) -> PathBuf {
+pub(crate) fn keep_both_destination(destination: &Path, is_dir: bool) -> PathBuf {
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     let original_name = destination
         .file_name()
