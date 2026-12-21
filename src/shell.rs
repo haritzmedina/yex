@@ -636,8 +636,102 @@ pub fn launch_elevated(_exe: &Path, _parameters: &str, _working_dir: &Path) -> R
     Err("La elevación UAC solo está disponible en Windows.".to_owned())
 }
 
+/// Resuelve el ejecutable del Explorador de Windows sin depender de `PATH` ni del
+/// explorador predeterminado del usuario (evita bucles si `yex` ocupa ese rol).
+fn resolve_windows_explorer_exe() -> PathBuf {
+    let system_root = std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("WINDIR").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    system_root.join("explorer.exe")
+}
+
+/// Construye la línea de comandos de `explorer.exe` citando la ruta normalizada.
+fn build_explorer_command_line(explorer_exe: &Path, path: &Path, select: bool) -> String {
+    let normalized = normalize_shell_path(path);
+    if select {
+        format!(
+            "\"{}\" /select,\"{}\"",
+            explorer_exe.display(),
+            normalized.display()
+        )
+    } else {
+        format!(
+            "\"{}\" \"{}\"",
+            explorer_exe.display(),
+            normalized.display()
+        )
+    }
+}
+
 /// Abre una carpeta en el Explorador de Windows o selecciona un archivo concreto
-/// mediante `explorer.exe /select,<ruta>`.
+/// mediante `explorer.exe /select,<ruta>` sin mostrar el cursor de carga
+/// (`STARTF_FORCEOFFFEEDBACK`).
+#[cfg(windows)]
+pub fn open_in_windows_explorer(path: &Path, select: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{
+        CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_FORCEOFFFEEDBACK,
+        STARTUPINFOW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` es un handle válido devuelto por `CreateProcessW` y propiedad
+                // exclusiva de esta guarda.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let explorer_exe = resolve_windows_explorer_exe();
+    let explorer_wide = to_wide(&explorer_exe);
+    let command_line = build_explorer_command_line(&explorer_exe, path, select);
+    let mut command_line_wide = to_wide(command_line);
+    let startup_info = STARTUPINFOW {
+        cb: u32::try_from(std::mem::size_of::<STARTUPINFOW>()).unwrap_or(0),
+        dwFlags: STARTF_FORCEOFFFEEDBACK,
+        ..Default::default()
+    };
+    let mut process_info = PROCESS_INFORMATION::default();
+
+    // SAFETY: `explorer_wide` es UTF-16 terminado en nulo; `command_line_wide` es un búfer
+    // mutable UTF-16 terminado en nulo que vive durante la llamada; `startup_info` tiene `cb`
+    // correcto y `process_info` es un puntero de salida válido.
+    let created = unsafe {
+        CreateProcessW(
+            PCWSTR(explorer_wide.as_ptr()),
+            Some(PWSTR(command_line_wide.as_mut_ptr())),
+            None,
+            None,
+            false,
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            PCWSTR::null(),
+            &startup_info,
+            &mut process_info,
+        )
+    };
+    if let Err(err) = created {
+        return Err(format!(
+            "No se pudo abrir el Explorador de Windows: {err} ({})",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let _process_guard = OwnedHandle(process_info.hProcess);
+    let _thread_guard = OwnedHandle(process_info.hThread);
+    Ok(())
+}
+
+#[cfg(not(windows))]
 pub fn open_in_windows_explorer(path: &Path, select: bool) -> Result<(), String> {
     let normalized = normalize_shell_path(path);
     let mut command = std::process::Command::new("explorer.exe");
@@ -1198,6 +1292,46 @@ mod tests {
 
         let long_unc = PathBuf::from(format!(r"\\?\UNC\servidor\share\{long_segment}\foto.png"));
         assert_eq!(normalize_shell_path(&long_unc), long_unc);
+    }
+
+    #[test]
+    fn resolve_windows_explorer_exe_uses_system_root() {
+        let resolved = resolve_windows_explorer_exe();
+        assert_eq!(
+            resolved.file_name(),
+            Some(std::ffi::OsStr::new("explorer.exe"))
+        );
+        let expected_root = std::env::var_os("SystemRoot")
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("WINDIR").filter(|value| !value.is_empty()))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        assert_eq!(resolved, expected_root.join("explorer.exe"));
+        assert!(!resolved.to_string_lossy().contains(r"\\?\"));
+    }
+
+    #[test]
+    fn build_explorer_command_line_quotes_and_normalizes_paths() {
+        let explorer = Path::new(r"C:\Windows\explorer.exe");
+        let folder = build_explorer_command_line(
+            explorer,
+            Path::new(r"\\?\C:\Users\Demo\Proyecto con espacios"),
+            false,
+        );
+        assert_eq!(
+            folder,
+            "\"C:\\Windows\\explorer.exe\" \"C:\\Users\\Demo\\Proyecto con espacios\""
+        );
+
+        let file = build_explorer_command_line(
+            explorer,
+            Path::new(r"\\?\C:\Users\Demo\notas.txt"),
+            true,
+        );
+        assert_eq!(
+            file,
+            "\"C:\\Windows\\explorer.exe\" /select,\"C:\\Users\\Demo\\notas.txt\""
+        );
     }
 
     #[test]

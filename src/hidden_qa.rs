@@ -101,6 +101,7 @@ pub fn feed(ctx: &egui::Context, input: &mut RawInput, snapshot: &mut Option<isi
                     38 => Key::ArrowUp,
                     40 => Key::ArrowDown,
                     65 => Key::A,
+                    67 => Key::C,
                     75 => Key::K,
                     90 => Key::Z,
                     113 => Key::F2,
@@ -120,6 +121,10 @@ pub fn feed(ctx: &egui::Context, input: &mut RawInput, snapshot: &mut Option<isi
                         repeat: false,
                         modifiers,
                     });
+                }
+                if key == Key::C && modifiers.ctrl {
+                    // Igual que egui-winit al traducir Ctrl+C: egui entrega Event::Copy a la app.
+                    input.events.push(Event::Copy);
                 }
             }
             2 => {

@@ -35,7 +35,8 @@ use windows::Win32::UI::Shell::{
     SHCreateShellItemArrayFromIDLists,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_APP, WM_QUIT,
+    DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    TranslateMessage, WM_APP, WM_QUIT,
 };
 use windows::core::PCWSTR;
 use windows_sys::Win32::System::DataExchange::{
@@ -486,36 +487,47 @@ fn dispatch_command(command: WorkerCommand) -> bool {
 
 fn worker_main(queue: Arc<Mutex<VecDeque<WorkerCommand>>>, thread_id_tx: Sender<u32>) {
     let mut message = MSG::default();
-    // SAFETY: Fuerza la creación de la cola de mensajes del hilo antes de publicar su id.
+    // SAFETY: Fuerza la creación de la cola de mensajes del hilo antes de inicializar OLE y
+    // publicar su id.
     unsafe {
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
     }
+
+    // OLE debe quedar inicializado en el apartamento STA antes de que otro hilo publique
+    // comandos o de que COM cree la ventana principal del hilo.
+    let ole_guard = OleGuard::new();
+    let ole_ready = ole_guard.is_ok();
+
     // SAFETY: `GetCurrentThreadId` solo consulta el identificador del hilo actual.
     let thread_id = unsafe { GetCurrentThreadId() };
     let _ = thread_id_tx.send(thread_id);
 
-    let ole_guard = OleGuard::new();
-    let ole_ready = ole_guard.is_ok();
     let mut state = WorkerState::default();
-
     loop {
         // SAFETY: `GetMessageW` bloquea en la cola del hilo sin consumo de CPU; `message` es un
-        // `MSG` válido en pila y se procesan solo mensajes de trabajo o `WM_QUIT`.
+        // `MSG` válido en pila.
         let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
         if result.0 <= 0 {
             break;
         }
-        if message.message != WORKER_WAKE_MESSAGE {
-            continue;
-        }
-        let commands = {
-            let mut guard = queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.drain(..).collect::<Vec<_>>()
-        };
-        if process_commands(&mut state, ole_ready, commands) {
-            break;
+        if message.hwnd.0.is_null() && message.message == WORKER_WAKE_MESSAGE {
+            let commands = {
+                let mut guard = queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.drain(..).collect::<Vec<_>>()
+            };
+            if process_commands(&mut state, ole_ready, commands) {
+                break;
+            }
+        } else {
+            // SAFETY: `message` proviene de esta cola Win32; se traduce y despacha para que OLE
+            // y COM atiendan los mensajes de la ventana principal (RPC entrante de Explorer,
+            // `rdpclip.exe`, etc.).
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
     }
     // `state` se libera antes que `ole_guard` por orden inverso de declaración.
@@ -1161,7 +1173,9 @@ fn extract_virtual_files_from_data_object(
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::os::windows::ffi::OsStringExt;
+    use std::process::Command;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     #[test]
     fn reads_move_effect_from_little_endian_bytes() {
@@ -1522,5 +1536,241 @@ mod tests {
         assert_eq!(modified, last_write_seconds);
 
         fs::remove_dir_all(root).ok();
+    }
+
+    fn query_and_get_medium(
+        data_object: &IDataObject,
+        format_id: u16,
+        tymed: u32,
+    ) -> Result<OwnedStgMedium, String> {
+        let formatetc = FORMATETC {
+            cfFormat: format_id,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed,
+        };
+        // SAFETY: `data_object` es un `IDataObject` COM válido y `formatetc` vive durante la
+        // consulta.
+        let query = unsafe { data_object.QueryGetData(&formatetc) };
+        query.ok().map_err(|err| {
+            format!("QueryGetData falló para el formato {format_id} (tymed {tymed}): {err}")
+        })?;
+        // SAFETY: `data_object` es COM válido y `formatetc` permanece vivo; el medio devuelto se
+        // envuelve en `OwnedStgMedium` para liberarlo con `ReleaseStgMedium`.
+        let medium = unsafe { data_object.GetData(&formatetc) }.map_err(|err| {
+            format!("GetData falló para el formato {format_id} (tymed {tymed}): {err}")
+        })?;
+        Ok(OwnedStgMedium::new(medium))
+    }
+
+    fn hdrop_paths(medium: &STGMEDIUM) -> Result<Vec<PathBuf>, String> {
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+        if medium.tymed != TYMED_HGLOBAL.0 as u32 {
+            return Err(format!("CF_HDROP no usa TYMED_HGLOBAL: {}.", medium.tymed));
+        }
+        // SAFETY: El contrato COM garantiza que la unión contiene `hGlobal` para TYMED_HGLOBAL.
+        let hglobal = unsafe { medium.u.hGlobal };
+        if hglobal.0.is_null() {
+            return Err("CF_HDROP contiene un HGLOBAL nulo.".to_owned());
+        }
+        let hdrop = HDROP(hglobal.0);
+        // SAFETY: `hdrop` es un HDROP válido mientras `medium` no se libere y el índice
+        // `u32::MAX` solicita únicamente el número de rutas.
+        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+        let mut paths = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for index in 0..count {
+            // SAFETY: `hdrop` sigue vivo y `None` consulta la longitud necesaria.
+            let length = unsafe { DragQueryFileW(hdrop, index, None) };
+            let length = usize::try_from(length)
+                .map_err(|_| "Longitud de ruta CF_HDROP inválida.".to_owned())?;
+            if length == 0 {
+                return Err("CF_HDROP contiene una ruta vacía.".to_owned());
+            }
+            let mut buffer = vec![0u16; length + 1];
+            // SAFETY: `buffer` tiene capacidad para la ruta y su terminador nulo.
+            let written = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) };
+            let written = usize::try_from(written)
+                .map_err(|_| "Longitud escrita CF_HDROP inválida.".to_owned())?;
+            if written == 0 || written > length {
+                return Err("CF_HDROP devolvió una longitud de ruta incoherente.".to_owned());
+            }
+            let path = std::ffi::OsString::from_wide(&buffer[..written]);
+            paths.push(PathBuf::from(path));
+        }
+        Ok(paths)
+    }
+
+    #[test]
+    fn ole_clipboard_ipc_child() {
+        let Some(expected_path) = std::env::var_os("YEX_OLE_IPC_EXPECTED_PATH") else {
+            return;
+        };
+        let expected_path = PathBuf::from(expected_path);
+        let _ole_guard = OleGuard::new().expect("OleInitialize en el proceso hijo");
+
+        let started = Instant::now();
+        let data_object = loop {
+            // SAFETY: OLE está inicializado en este hilo STA y `OleGetClipboard` entrega un
+            // `IDataObject` propio que se libera al salir del ámbito.
+            match unsafe { OleGetClipboard() } {
+                Ok(data_object) => break data_object,
+                Err(err)
+                    if err.code() == windows::Win32::Foundation::CLIPBRD_E_CANT_OPEN
+                        && started.elapsed() < Duration::from_millis(100) =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => panic!("OleGetClipboard en el proceso hijo: {err}"),
+            }
+        };
+
+        let hdrop_medium = query_and_get_medium(
+            &data_object,
+            windows::Win32::System::Ole::CF_HDROP.0,
+            TYMED_HGLOBAL.0 as u32,
+        )
+        .expect("QueryGetData/GetData de CF_HDROP");
+        let paths = hdrop_paths(hdrop_medium.as_ref()).expect("leer rutas de CF_HDROP");
+        assert_eq!(
+            paths,
+            vec![expected_path],
+            "CF_HDROP debe contener exactamente la ruta esperada"
+        );
+
+        let idlist_format = register_clipboard_format("Shell IDList Array");
+        assert_ne!(idlist_format, 0, "Shell IDList Array debe registrarse");
+        let idlist_medium = query_and_get_medium(
+            &data_object,
+            idlist_format,
+            TYMED_HGLOBAL.0 as u32,
+        )
+        .or_else(|_| {
+            query_and_get_medium(&data_object, idlist_format, TYMED_ISTREAM.0 as u32)
+        })
+        .expect("QueryGetData/GetData de Shell IDList Array");
+        let idlist_bytes = medium_bytes(&idlist_medium, MAX_DESCRIPTOR_BYTES)
+            .expect("leer Shell IDList Array");
+        assert!(
+            !idlist_bytes.is_empty(),
+            "Shell IDList Array debe contener datos no vacíos"
+        );
+
+        let drop_effect_format = register_clipboard_format(PREFERRED_DROP_EFFECT);
+        assert_ne!(drop_effect_format, 0, "Preferred DropEffect debe registrarse");
+        let effect_medium = query_and_get_medium(
+            &data_object,
+            drop_effect_format,
+            TYMED_HGLOBAL.0 as u32,
+        )
+        .expect("QueryGetData/GetData de Preferred DropEffect");
+        let effect_bytes =
+            medium_bytes(&effect_medium, 16).expect("leer Preferred DropEffect");
+        assert_eq!(
+            effect_bytes.len(),
+            4,
+            "Preferred DropEffect debe tener exactamente 4 bytes"
+        );
+        let effect = u32::from_le_bytes(
+            effect_bytes
+                .as_slice()
+                .try_into()
+                .expect("Preferred DropEffect de 4 bytes"),
+        );
+        assert_eq!(
+            effect, DROPEFFECT_COPY,
+            "Preferred DropEffect debe ser DROPEFFECT_COPY"
+        );
+
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!("OLE cross-process read elapsed: {elapsed_ms:.2} ms");
+        assert!(
+            elapsed_ms < 150.0,
+            "lectura OLE entre procesos demasiado lenta: {elapsed_ms:.2} ms"
+        );
+    }
+
+    #[test]
+    fn ole_clipboard_cross_process_ipc_reads_under_150ms() {
+        struct ClipboardTestCleanup {
+            file: PathBuf,
+            sequence: Option<u32>,
+        }
+
+        impl Drop for ClipboardTestCleanup {
+            fn drop(&mut self) {
+                if let Some(sequence) = self.sequence.take() {
+                    let _ = dispatch_command(WorkerCommand::ClearIfSequence { sequence });
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while is_file_list_available() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                let _ = fs::remove_file(&self.file);
+            }
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("reloj")
+            .as_nanos();
+        let temp_file = std::env::temp_dir().join(format!(
+            "yex_ole_ipc_{}_{}.txt",
+            std::process::id(),
+            stamp
+        ));
+        fs::write(&temp_file, b"contenido OLE entre procesos").expect("crear archivo temporal");
+        let mut cleanup = ClipboardTestCleanup {
+            file: temp_file.clone(),
+            sequence: None,
+        };
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        assert!(
+            dispatch_command(WorkerCommand::SetFiles {
+                paths: vec![temp_file.clone()],
+                move_effect: false,
+                reply: reply_tx,
+            }),
+            "no se pudo despachar SetFiles al hilo STA"
+        );
+        let reply = reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("el hilo STA no respondió a SetFiles");
+        reply.expect("SetFiles OLE falló");
+        cleanup.sequence = Some(clipboard_sequence());
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                "native_clipboard::tests::ole_clipboard_ipc_child",
+                "--nocapture",
+            ])
+            .env("YEX_OLE_IPC_EXPECTED_PATH", &temp_file)
+            .output()
+            .expect("lanzar el proceso hijo de lectura OLE");
+        if !output.status.success() {
+            eprintln!(
+                "stdout del hijo: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            eprintln!(
+                "stderr del hijo: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(
+            output.status.success(),
+            "el proceso hijo de lectura OLE falló: {}",
+            output.status
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("OLE cross-process read elapsed:"),
+            "stdout del hijo sin medición OLE: {stdout}"
+        );
+        println!("{}", stdout.trim());
     }
 }

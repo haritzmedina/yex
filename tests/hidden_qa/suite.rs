@@ -856,14 +856,40 @@ fn v140_visual_qa() {
     let _ = fs::remove_dir_all(&report);
     fs::create_dir_all(&report).unwrap();
 
-    // 1. Medir CPU en reposo (debe ser ~0.000%).
-    thread::sleep(Duration::from_millis(800));
-    let cpu_before = process.cpu_time_100ns();
+    // 1. Medir CPU en reposo inicial (3 s, debe ser ~0.000%) y RAM privada inicial.
     thread::sleep(Duration::from_secs(2));
+    let (working_initial, private_initial) = process.memory_mb();
+    println!(
+        "v1.4.0 initial RAM: working set {working_initial:.2} MiB, private {private_initial:.2} MiB"
+    );
+    let idle_started = Instant::now();
+    let cpu_before = process.cpu_time_100ns();
+    thread::sleep(Duration::from_secs(3));
     let cpu_after = process.cpu_time_100ns();
-    let idle_cpu_pct = ((cpu_after.saturating_sub(cpu_before) as f64 / 10_000_000.0) / 2.0) * 100.0;
-    println!("v1.4.0 idle CPU: {idle_cpu_pct:.3}%");
-    assert!(idle_cpu_pct < 0.5, "idle CPU too high: {idle_cpu_pct:.3}%");
+    let idle_cpu_pct = ((cpu_after.saturating_sub(cpu_before) as f64 / 10_000_000.0)
+        / idle_started.elapsed().as_secs_f64())
+        * 100.0;
+    println!("v1.4.0 initial idle CPU (3s): {idle_cpu_pct:.3}%");
+    assert!(
+        idle_cpu_pct < 0.1,
+        "initial idle CPU too high: {idle_cpu_pct:.3}%"
+    );
+
+    // 1b. Latencia de apertura del menú contextual sobre «Proyecto con espacios».
+    let context_frame = ui.frame();
+    let context_started = Instant::now();
+    ui.click(&context_frame, "Proyecto con espacios", 4);
+    ui.until("context menu open for latency", |f| label(f, "Propiedades"));
+    let context_latency_ms = context_started.elapsed().as_secs_f64() * 1000.0;
+    println!("v1.4.0 context menu latency: {context_latency_ms:.1} ms");
+    assert!(
+        context_latency_ms < 1000.0,
+        "context menu latency too high: {context_latency_ms:.1} ms"
+    );
+    ui.key(27, false);
+    ui.until("context menu closed after latency", |f| {
+        !label(f, "Propiedades")
+    });
 
     // 2. Vista Detalles con columnas redimensionables y navegación con flecha ↓ sin saltos ni rebote.
     let details_initial = ui.frame();
@@ -948,9 +974,16 @@ fn v140_visual_qa() {
     thread::sleep(Duration::from_millis(250));
     ui.frame();
 
-    // 4. Cambiar a Iconos grandes via Ctrl+K.
+    // 4. Cambiar a Iconos grandes via Ctrl+K y medir la latencia de apertura.
+    let palette_started = Instant::now();
     ui.key(75, true);
     ui.until("palette open", |f| f["palette"]["focus"] == true);
+    let palette_latency_ms = palette_started.elapsed().as_secs_f64() * 1000.0;
+    println!("v1.4.0 Ctrl+K palette open latency: {palette_latency_ms:.1} ms");
+    assert!(
+        palette_latency_ms < 1000.0,
+        "Ctrl+K palette open latency too high: {palette_latency_ms:.1} ms"
+    );
     ui.text("Vista: Iconos grandes");
     ui.until("large icons match", |f| {
         f["palette"]["count"].as_u64().unwrap() > 0
@@ -974,6 +1007,38 @@ fn v140_visual_qa() {
     thread::sleep(Duration::from_millis(900));
     ui.frame();
     ui.capture(&report.join("05-giant-icons.png"));
+
+    // 4c. Copia OLE (Ctrl+C) de notas.txt tras cargar miniaturas en Iconos gigantes y
+    // medición de CPU/RAM en reposo post-OLE y post-miniaturas.
+    let giant_frame = ui.until("notas.txt visible in giant icons", |f| {
+        label(f, "notas.txt")
+    });
+    ui.click(&giant_frame, "notas.txt", 3);
+    ui.until("notas.txt selected for OLE copy", |f| {
+        f["selected_names"] == serde_json::json!(["notas.txt"])
+    });
+    ui.key(67, true);
+    thread::sleep(Duration::from_secs(1));
+    let (_, private_after) = process.memory_mb();
+    let post_started = Instant::now();
+    let post_cpu_before = process.cpu_time_100ns();
+    thread::sleep(Duration::from_secs(3));
+    let post_cpu_after = process.cpu_time_100ns();
+    let post_idle_cpu_pct = ((post_cpu_after.saturating_sub(post_cpu_before) as f64 / 10_000_000.0)
+        / post_started.elapsed().as_secs_f64())
+        * 100.0;
+    println!("v1.4.0 post-OLE/post-thumbnails idle CPU (3s): {post_idle_cpu_pct:.3}%");
+    println!(
+        "v1.4.0 private RAM initial {private_initial:.2} MiB, post-thumbnails {private_after:.2} MiB"
+    );
+    assert!(
+        post_idle_cpu_pct < 0.1,
+        "post-OLE/post-thumbnails idle CPU too high: {post_idle_cpu_pct:.3}%"
+    );
+    assert!(
+        private_after < 350.0,
+        "post-thumbnails private RAM too high: {private_after:.2} MiB"
+    );
 
     // 5. Abrir Ajustes -> Accesos rápidos via Ctrl+K y verificar los 8 elementos.
     ui.key(75, true);
