@@ -1,6 +1,6 @@
 # yex User Guide
 
-A practical guide to navigating, searching, and working faster in **yex v1.4.0**.
+A practical guide to navigating, searching, and working faster in **yex v1.4.1**.
 
 - [Configuration Reference (`config.toml` & `recent.json`)](configuration.md)
 - [Custom Integrations & AI Setup](custom-integrations.md)

@@ -3,7 +3,7 @@ param(
     [string]$IdentityName = "hmsoft.yex",
     [string]$Publisher = "CN=BEE21EFA-9821-444E-BB39-44BBABD1C84B",
     [string]$PublisherDisplayName = "hmsoft",
-    [string]$Version = "1.4.0",
+    [string]$Version = "1.4.1",
     [switch]$SkipBuild,
     [switch]$SelfSign
 )

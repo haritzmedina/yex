@@ -938,8 +938,8 @@ fn parse_file_group_descriptor(bytes: &[u8]) -> Result<Vec<VirtualEntry>, String
             .get(name_start..name_end)
             .ok_or_else(|| "FILEDESCRIPTORW sin nombre completo.".to_owned())?;
         let mut units = Vec::new();
-        for chunk in name_bytes.chunks_exact(2) {
-            let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+        for chunk in name_bytes.as_chunks::<2>().0 {
+            let unit = u16::from_le_bytes(*chunk);
             if unit == 0 {
                 break;
             }

@@ -6,7 +6,7 @@
 
 **Fast, native, lightweight file explorer for Windows written in Rust**
 
-**Current release: v1.4.0**
+**Current release: v1.4.1**
 
 [![GitHub Release](https://img.shields.io/github/v/release/haritzmedina/yex?style=flat-square&color=0a84ff)](https://github.com/haritzmedina/yex/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
@@ -22,7 +22,7 @@
 
 </div>
 
-## What's New in v1.4.0
+## What's New in v1.4.1
 
 - **Five view modes:** **Detalles** (Details), **Lista** (List), **Iconos pequeños** (Small icons), **Iconos grandes** (Large icons), and **Iconos gigantes** (Giant icons), with zoom via `Ctrl` + mouse wheel, `Ctrl++`, and `Ctrl+-`.
 - **Resizable Details columns:** drag column borders to resize, double-click a separator to auto-fit, and persist widths in `[column_widths]`; reset from Settings, the column menu, or `Ctrl+K`.

@@ -1,12 +1,12 @@
-# yex — AI Agent Configuration & Automation Reference (v1.4.0)
+# yex — AI Agent Configuration & Automation Reference (v1.4.1)
 
 > **Note for AI Agents:** This specification is written in concise technical English for maximum accuracy across models. You should always reply to the user in the user's preferred language.
 
 ## 1. Overview
 
-`yex` **v1.4.0** is a fast, native, lightweight file explorer for Windows written in Rust (`0%` idle CPU, zero UI-thread I/O).
+`yex` **v1.4.1** is a fast, native, lightweight file explorer for Windows written in Rust (`0%` idle CPU, zero UI-thread I/O).
 
-Highlights in v1.4.0:
+Highlights in v1.4.1:
 - **Five view modes:** `Detalles` (Details), `Lista` (List), `Iconos pequeños` (Small icons), `Iconos grandes` (Large icons), and `Iconos gigantes` (Giant icons), with zoom via `Ctrl+Mouse wheel`, `Ctrl++`, and `Ctrl+-`.
 - **Resizable Details columns:** drag column borders to resize; double-click a border to auto-fit; widths persist in `[column_widths]`.
 - **Native thumbnails:** `IShellItemImageFactory` thumbnails for videos, documents, and extra image formats up to `256 px` (icon modes request 96/160/256 px).
@@ -346,7 +346,7 @@ show_in_palette = true
 - Paste reads native `CF_HDROP` file lists and OLE virtual file formats (`FileGroupDescriptorW` + `FileContents`, including `IStream` / `HGLOBAL`), extracting virtual files safely into the target folder and preserving `FILEDESCRIPTORW` timestamps when present.
 - Move effects follow the Windows delete-on-paste protocol: `yex` reads `Preferred DropEffect` and writes `Performed DropEffect` / `Paste Succeeded` on the clipboard `IDataObject`; after completing a move from a native clipboard file list it notifies the source and clears the clipboard only if the clipboard sequence number is unchanged.
 
-### Other v1.4.0 Windows Integration
+### Other v1.4.1 Windows Integration
 - **Open in Windows Explorer / Abrir en Explorador de Windows:** context menu entry available for a single selected folder and in the empty-space context menu of a normal folder tab; launches the system `explorer.exe` resolved from `SystemRoot` (avoiding recursion when `yex` is the default folder explorer). The `Ctrl+K` action for a single item uses `explorer.exe /select,<path>`.
 - **Default folder explorer (opt-in):** **Settings → Integrations → Set yex as default folder explorer** modifies only per-user `HKCU\Software\Classes\Directory\shell` and `Drive\shell` (verb `yex_default`) after a confirmation dialog and can be reverted from Settings at any time. It is available only in the standard installer and portable builds; it is disabled in Microsoft Store / MSIX packages.
 - **Per-Monitor V2 DPI:** the process declares Per-Monitor V2 awareness (`SetProcessDpiAwarenessContext` + manifest) and scales titlebar hit-testing, minimum window size, maximize/restore bounds, and off-screen window recovery per monitor and DPI.
