@@ -1945,10 +1945,16 @@ mod tests {
             TYMED_HGLOBAL.0 as u32,
         )
         .expect("QueryGetData/GetData de CF_HDROP");
-        let paths = hdrop_paths(hdrop_medium.as_ref()).expect("leer rutas de CF_HDROP");
+        let paths: Vec<_> = hdrop_paths(hdrop_medium.as_ref())
+            .expect("leer rutas de CF_HDROP")
+            .into_iter()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .collect();
+        let expected_canonical =
+            std::fs::canonicalize(&expected_path).unwrap_or_else(|_| expected_path.clone());
         assert_eq!(
             paths,
-            vec![expected_path],
+            vec![expected_canonical],
             "CF_HDROP debe contener exactamente la ruta esperada"
         );
 
