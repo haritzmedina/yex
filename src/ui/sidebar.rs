@@ -1,17 +1,21 @@
 //! Barra lateral de accesos rápidos, fijados y unidades.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align, Align2, FontId, Layout, Margin, RichText, Sense, Vec2};
 
 use crate::app::YexApp;
 use crate::config::{Config, QuickAccessItem};
 use crate::i18n::Lang;
+use crate::native_dnd::{self, DropTargetKind, ResolvedDropEffect};
 use crate::network;
 use crate::state::tab::{ContextAction, TabLocation};
 use crate::ui::icons::{LinkIcon, paint_link_icon};
 use crate::ui::theme::{secondary_text_color, surface_base};
-use crate::ui::views::{FolderMenuOptions, folder_context_menu, pinned_key};
+use crate::ui::views::{
+    FolderMenuOptions, folder_context_menu, paint_drop_target, pinned_key, register_drop_zone,
+};
 use crate::util::{format_size, same_path, user_home};
 
 const SIDEBAR_WIDTH: f32 = 224.0;
@@ -253,6 +257,28 @@ pub(crate) fn quick_link_label(link: &QuickLink, lang: Lang) -> &str {
     }
 }
 
+fn register_sidebar_folder_target(
+    state: &Arc<Mutex<native_dnd::DropTargetState>>,
+    hover: &native_dnd::DragHoverSnapshot,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    path: &Path,
+) {
+    register_drop_zone(
+        state,
+        rect,
+        DropTargetKind::SidebarFolder(path.to_path_buf()),
+    );
+    if hover.effect != ResolvedDropEffect::None
+        && matches!(
+            &hover.hovered_kind,
+            Some(DropTargetKind::SidebarFolder(hovered)) if hovered.as_path() == path
+        )
+    {
+        paint_drop_target(painter, rect);
+    }
+}
+
 impl YexApp {
     pub(crate) fn show_sidebar(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
@@ -272,6 +298,8 @@ impl YexApp {
         let integrations = self.available_integrations.clone();
         let has_clipboard = self.has_file_clipboard();
         let dark_mode = self.dark_mode;
+        let drop_target_state = self.drop_target_state.clone();
+        let dnd_hover = self.dnd_hover_snapshot.clone();
         let base = surface_base(dark_mode);
         let window_width = ui.available_width();
         // En ventanas muy estrechas (< 540 px lógicos) ocultamos temporalmente la barra
@@ -329,8 +357,20 @@ impl YexApp {
                                     label,
                                     current_dir.is_some_and(|dir| same_path(&link.path, dir)),
                                 );
+                                register_sidebar_folder_target(
+                                    &drop_target_state,
+                                    &dnd_hover,
+                                    ui.painter(),
+                                    response.rect,
+                                    &link.path,
+                                );
                                 if response.clicked() {
                                     navigate_to = Some(link.path.clone());
+                                }
+                                if response.middle_clicked() {
+                                    sidebar_action = Some(ContextAction::OpenNewTab {
+                                        path: link.path.clone(),
+                                    });
                                 }
                                 response.context_menu(|ui| {
                                     let menu_options = FolderMenuOptions {
@@ -359,6 +399,19 @@ impl YexApp {
                                     s.sidebar_trash,
                                     is_trash_active,
                                 );
+                                register_drop_zone(
+                                    &drop_target_state,
+                                    trash_response.rect,
+                                    DropTargetKind::SidebarTrash,
+                                );
+                                if dnd_hover.effect != ResolvedDropEffect::None
+                                    && matches!(
+                                        &dnd_hover.hovered_kind,
+                                        Some(DropTargetKind::SidebarTrash)
+                                    )
+                                {
+                                    paint_drop_target(ui.painter(), trash_response.rect);
+                                }
                                 if trash_response.clicked() {
                                     open_trash = true;
                                 }
@@ -394,8 +447,20 @@ impl YexApp {
                                     &link.label,
                                     current_dir.is_some_and(|dir| same_path(&link.path, dir)),
                                 );
+                                register_sidebar_folder_target(
+                                    &drop_target_state,
+                                    &dnd_hover,
+                                    ui.painter(),
+                                    response.rect,
+                                    &link.path,
+                                );
                                 if response.clicked() {
                                     navigate_to = Some(link.path.clone());
+                                }
+                                if response.middle_clicked() {
+                                    sidebar_action = Some(ContextAction::OpenNewTab {
+                                        path: link.path.clone(),
+                                    });
                                 }
                                 response.context_menu(|ui| {
                                     let menu_options = FolderMenuOptions {
@@ -472,8 +537,20 @@ impl YexApp {
                                     current_dir.is_some_and(|dir| same_path(&drive.path, dir)),
                                     drive.remote,
                                 );
+                                register_sidebar_folder_target(
+                                    &drop_target_state,
+                                    &dnd_hover,
+                                    ui.painter(),
+                                    response.rect,
+                                    &drive.path,
+                                );
                                 if response.clicked() {
                                     navigate_to = Some(drive.path.clone());
+                                }
+                                if response.middle_clicked() {
+                                    sidebar_action = Some(ContextAction::OpenNewTab {
+                                        path: drive.path.clone(),
+                                    });
                                 }
                                 response.context_menu(|ui| {
                                     if ui.button(s.open_new_tab).clicked() {
@@ -531,8 +608,20 @@ impl YexApp {
                                     current_dir.is_some_and(|dir| same_path(path, dir)),
                                 )
                                 .on_hover_text(path.display().to_string());
+                                register_sidebar_folder_target(
+                                    &drop_target_state,
+                                    &dnd_hover,
+                                    ui.painter(),
+                                    response.rect,
+                                    path,
+                                );
                                 if response.clicked() {
                                     navigate_to = Some(path.clone());
+                                }
+                                if response.middle_clicked() {
+                                    sidebar_action = Some(ContextAction::OpenNewTab {
+                                        path: path.clone(),
+                                    });
                                 }
                                 response.context_menu(|ui| {
                                     if ui.button(s.open).clicked() {

@@ -144,6 +144,29 @@ impl UiDriver<'_> {
         self.post(1, vk | if ctrl { 0x100 } else { 0 });
     }
 
+    fn key_mod(&self, vk: isize, ctrl: bool, shift: bool) {
+        let mut value = vk;
+        if ctrl {
+            value |= 0x100;
+        }
+        if shift {
+            value |= 0x200;
+        }
+        self.post(1, value);
+    }
+
+    fn pointer_down(&self, x: f32, y: f32) {
+        self.post(9, pointer_position(x, y));
+    }
+
+    fn pointer_move(&self, x: f32, y: f32) {
+        self.post(6, pointer_position(x, y));
+    }
+
+    fn pointer_up(&self, x: f32, y: f32) {
+        self.post(10, pointer_position(x, y));
+    }
+
     fn text(&self, text: &str) {
         for ch in text.chars() {
             self.post(2, ch as isize);
@@ -234,6 +257,12 @@ fn label(frame: &Value, text: &str) -> bool {
         .unwrap()
         .iter()
         .any(|entry| entry[0] == text)
+}
+
+fn pointer_position(x: f32, y: f32) -> isize {
+    let x = (x.round() as isize) & 0xFFFF;
+    let y = (y.round() as isize) & 0xFFFF;
+    (y << 16) | x
 }
 
 fn window_rect(window: Hwnd) -> RECT {
@@ -1262,4 +1291,183 @@ fn address_bar_resolution_hidden_qa() {
     drop(desktop_thread);
     drop(desktop);
     drop(sandbox);
+}
+
+#[test]
+#[ignore = "QA en escritorio oculto para interacciones estilo Windows Explorer"]
+fn explorer_interactions_hidden_qa() {
+    let sandbox = Sandbox::create();
+    let files = sandbox.0.join("files");
+    for index in 1..=25 {
+        fs::write(
+            files.join(format!("item-{index:02}.txt")),
+            format!("elemento {index}"),
+        )
+        .unwrap();
+    }
+    let marquee_dir = files.join("marquee_dir");
+    fs::create_dir(&marquee_dir).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        fs::write(marquee_dir.join(name), name).unwrap();
+    }
+
+    let exe = std::env::var_os("YEX_QA_EXE").map_or_else(release_exe_path, PathBuf::from);
+    let mut desktop = HiddenDesktop::create("yex_qa_hidden");
+    let process = LaunchedProcess::spawn_with_args(
+        &exe,
+        &[
+            OsStr::new("--qa-hidden"),
+            sandbox.0.as_os_str(),
+            files.as_os_str(),
+        ],
+        &mut desktop,
+    );
+    let desktop_thread = DesktopThread::attach(desktop.handle);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let window = loop {
+        if let Some(window) = desktop.visible_window(process.pid) {
+            break window;
+        }
+        let status = unsafe { WaitForSingleObject(process.handle, 0) };
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(process.handle, &mut code) };
+        assert!(
+            status != 0 && Instant::now() < deadline,
+            "hidden yex failed to start, exit={code}"
+        );
+        thread::sleep(Duration::from_millis(30));
+    };
+
+    let mut ui = UiDriver {
+        window,
+        root: &sandbox.0,
+        revision: 0,
+    };
+    ui.until("initial folder loaded", |f| {
+        f["current_dir"] == serde_json::json!(files.display().to_string())
+            && f["loading"] == false
+            && label(f, "item-01.txt")
+    });
+
+    // 1. Home / PageDown / PageUp selection behavior.
+    ui.key_mod(36, false, false);
+    ui.until("Home selects first item", |f| {
+        f["focus_index"] == 0 && f["selection"] == 1
+    });
+    ui.key_mod(34, false, false);
+    let page_down = ui.until("PageDown advances focus one page", |f| {
+        f["focus_index"].as_u64().is_some_and(|index| index > 0) && f["selection"] == 1
+    });
+    println!(
+        "Explorer interactions QA PageDown focus_index: {}",
+        page_down["focus_index"]
+    );
+    ui.key_mod(33, false, false);
+    ui.until("PageUp returns to first item", |f| {
+        f["focus_index"] == 0 && f["selection"] == 1
+    });
+
+    // 2. Shift+ArrowDown extends the selection range.
+    for _ in 0..2 {
+        ui.key_mod(40, false, true);
+        ui.frame();
+    }
+    ui.until("Shift+ArrowDown extends selection to three items", |f| {
+        f["selection"] == 3 && f["focus_index"] == 2
+    });
+
+    // 3. Ctrl+ArrowDown moves focus without clearing the selection.
+    for _ in 0..2 {
+        ui.key_mod(40, true, false);
+        ui.frame();
+    }
+    ui.until(
+        "Ctrl+ArrowDown moves focus without clearing selection",
+        |f| f["focus_index"] == 4 && f["selection"] == 3,
+    );
+
+    // 4. Space toggles the focused item into a discontinuous selection.
+    ui.key_mod(32, false, false);
+    ui.until("Space toggles focused item", |f| {
+        f["focus_index"] == 4 && f["selection"] == 4
+    });
+
+    // 5. Marquee selection in a folder with four items and free space below them.
+    ui.key_mod(76, true, false);
+    ui.frame();
+    ui.replace_text(&marquee_dir.display().to_string());
+    ui.frame();
+    ui.key_mod(13, false, false);
+    let folder_frame = ui.until("marquee_dir loaded", |f| {
+        f["current_dir"] == serde_json::json!(marquee_dir.display().to_string())
+            && f["loading"] == false
+            && label(f, "a.txt")
+            && label(f, "d.txt")
+            && f["selection"] == 0
+    });
+    let label_position = |frame: &Value, name: &str| -> (f32, f32) {
+        let entry = frame["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry[0] == name)
+            .unwrap_or_else(|| panic!("missing label «{name}»: {}", frame["labels"]));
+        (
+            entry[1].as_f64().unwrap() as f32,
+            entry[2].as_f64().unwrap() as f32,
+        )
+    };
+    let (a_x, a_y) = label_position(&folder_frame, "a.txt");
+    let (_, d_y) = label_position(&folder_frame, "d.txt");
+    let start_x = a_x + 80.0;
+    let start_y = d_y + 90.0;
+    ui.pointer_down(start_x, start_y);
+    ui.frame();
+    ui.pointer_move(a_x, a_y);
+    ui.frame();
+    ui.pointer_up(a_x, a_y);
+    let marquee_frame = ui.until("marquee selects at least two items", |f| {
+        f["selection"].as_u64().is_some_and(|count| count >= 2)
+    });
+    println!(
+        "Explorer interactions QA marquee selected {} items",
+        marquee_frame["selection"]
+    );
+
+    // 6. Idle CPU and private RAM metrics.
+    thread::sleep(Duration::from_secs(1));
+    let idle_started = Instant::now();
+    let cpu_before = process.cpu_time_100ns();
+    thread::sleep(Duration::from_secs(3));
+    let cpu_after = process.cpu_time_100ns();
+    let idle_cpu_pct = ((cpu_after.saturating_sub(cpu_before) as f64 / 10_000_000.0)
+        / idle_started.elapsed().as_secs_f64())
+        * 100.0;
+    let (_, private_mb) = process.memory_mb();
+    println!("Explorer interactions QA idle CPU (3s): {idle_cpu_pct:.3}%");
+    println!("Explorer interactions QA private RAM: {private_mb:.2} MiB");
+    assert!(
+        idle_cpu_pct < 0.1,
+        "idle CPU too high: {idle_cpu_pct:.3}%"
+    );
+    assert!(
+        private_mb < 350.0,
+        "private RAM too high: {private_mb:.2} MiB"
+    );
+
+    assert_ne!(unsafe { PostMessageW(window, WM_CLOSE, 0, 0) }, 0);
+    assert_eq!(
+        unsafe { WaitForSingleObject(process.handle, 5000) },
+        0,
+        "graceful exit"
+    );
+    let mut code = 1;
+    assert_ne!(unsafe { GetExitCodeProcess(process.handle, &mut code) }, 0);
+    assert_eq!(code, 0);
+    drop(process);
+    drop(desktop_thread);
+    drop(desktop);
+    drop(sandbox);
+    assert!(!std::env::temp_dir().join("yex_qa_sandbox").exists());
+    println!("Explorer interactions QA completed cleanly.");
 }

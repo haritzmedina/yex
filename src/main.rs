@@ -12,6 +12,7 @@ mod hidden_qa;
 mod i18n;
 mod integrations;
 mod native_clipboard;
+mod native_dnd;
 mod network;
 mod palette;
 mod preview;

@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Layout, Margin, Modifiers, RichText, Sense,
@@ -15,9 +16,10 @@ use crate::config::{ColumnSettings, ColumnWidths, ViewMode};
 use crate::fs_ops::EntryInfo;
 use crate::i18n::Lang;
 use crate::integrations::{self, AvailableIntegrations, IntegrationAction, TerminalShell};
+use crate::native_dnd;
 use crate::state::tab::{
-    ArchiveAction, ArchiveSortColumn, ContextAction, Marquee, SortColumn, Tab, TabAction,
-    TabUiOptions, TrashAction, TrashSortColumn,
+    ArchiveAction, ArchiveSortColumn, ContextAction, Marquee, MarqueeMode, SortColumn, Tab, TabAction,
+    TabUiOptions, TrashAction, TrashSortColumn, ViewLayoutMetrics,
 };
 use crate::thumbnails::{self, ThumbnailCache};
 use crate::trash_bin::{TrashEntry, TrashSize};
@@ -25,7 +27,7 @@ use crate::ui::icons::{
     ContextMenuIcon, paint_context_menu_icon, paint_entry_icon, paint_sort_indicator,
 };
 use crate::ui::theme::{border_color, content_bg, surface_raised};
-use crate::util::{format_optional_datetime, format_size, path_key, same_volume};
+use crate::util::{format_optional_datetime, format_size, path_key};
 
 const ROW_HEIGHT: f32 = 27.0;
 const HEADER_HEIGHT: f32 = 30.0;
@@ -55,20 +57,184 @@ pub(crate) fn ensure_visible_offset(
     }
 }
 
-pub(crate) struct DragPayload {
-    pub(crate) source_tab_id: u64,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MarqueeViewport {
+    pub(crate) viewport_rect: egui::Rect,
+    pub(crate) scroll_offset: egui::Vec2,
+    pub(crate) content_size: egui::Vec2,
+    pub(crate) horizontal: bool,
+}
+
+const MARQUEE_EDGE_ZONE: f32 = 28.0;
+const MARQUEE_MIN_SCROLL_SPEED: f32 = 180.0;
+const MARQUEE_MAX_SCROLL_SPEED: f32 = 640.0;
+
+struct MarqueeFrame {
+    selection_rect_content: egui::Rect,
+    release: bool,
+}
+
+pub(crate) fn screen_to_content(
+    pos: egui::Pos2,
+    viewport_origin: egui::Pos2,
+    scroll_offset: egui::Vec2,
+) -> egui::Pos2 {
+    egui::pos2(
+        pos.x - viewport_origin.x + scroll_offset.x,
+        pos.y - viewport_origin.y + scroll_offset.y,
+    )
+}
+
+pub(crate) fn content_to_screen(
+    pos: egui::Pos2,
+    viewport_origin: egui::Pos2,
+    scroll_offset: egui::Vec2,
+) -> egui::Pos2 {
+    egui::pos2(
+        viewport_origin.x + pos.x - scroll_offset.x,
+        viewport_origin.y + pos.y - scroll_offset.y,
+    )
+}
+
+pub(crate) fn compute_marquee_autoscroll(
+    pointer_pos: egui::Pos2,
+    viewport: egui::Rect,
+    current_scroll: egui::Vec2,
+    content_size: egui::Vec2,
+    horizontal: bool,
+    dt: f32,
+) -> Option<egui::Vec2> {
+    let dt = dt.clamp(0.0, 0.05);
+    let max_scroll = (content_size - viewport.size()).max(egui::Vec2::ZERO);
+    let (axis_pos, viewport_min, viewport_max) = if horizontal {
+        (pointer_pos.x, viewport.left(), viewport.right())
+    } else {
+        (pointer_pos.y, viewport.top(), viewport.bottom())
+    };
+
+    let direction = if axis_pos < viewport_min + MARQUEE_EDGE_ZONE {
+        let distance = (viewport_min + MARQUEE_EDGE_ZONE) - axis_pos;
+        -(distance / MARQUEE_EDGE_ZONE).clamp(0.0, 1.0)
+    } else if axis_pos > viewport_max - MARQUEE_EDGE_ZONE {
+        let distance = axis_pos - (viewport_max - MARQUEE_EDGE_ZONE);
+        (distance / MARQUEE_EDGE_ZONE).clamp(0.0, 1.0)
+    } else {
+        return None;
+    };
+
+    if direction == 0.0 || dt <= 0.0 {
+        return None;
+    }
+
+    let speed = MARQUEE_MIN_SCROLL_SPEED
+        + (MARQUEE_MAX_SCROLL_SPEED - MARQUEE_MIN_SCROLL_SPEED) * direction.abs();
+    let delta = direction.signum() * speed * dt;
+    let mut next = current_scroll;
+    if horizontal {
+        next.x = (current_scroll.x + delta).clamp(0.0, max_scroll.x);
+    } else {
+        next.y = (current_scroll.y + delta).clamp(0.0, max_scroll.y);
+    }
+    (next != current_scroll).then_some(next)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NativeDragCandidate {
     pub(crate) paths: Vec<PathBuf>,
+    pub(crate) press_origin: egui::Pos2,
 }
 
-fn drop_is_copy(ctx: &egui::Context, paths: &[PathBuf], target_dir: &Path) -> bool {
-    ctx.input(|input| input.modifiers.ctrl)
-        || paths.iter().any(|path| !same_volume(path, target_dir))
+pub(crate) struct NativeDndUi<'a> {
+    pub(crate) drop_target_state: &'a Arc<Mutex<native_dnd::DropTargetState>>,
+    pub(crate) dnd_hover: &'a native_dnd::DragHoverSnapshot,
+    pub(crate) native_drag_candidate: &'a mut Option<NativeDragCandidate>,
+    pub(crate) pending_native_drag: &'a mut Option<Vec<PathBuf>>,
 }
 
+pub(crate) fn register_drop_zone(
+    state: &Arc<Mutex<native_dnd::DropTargetState>>,
+    rect: egui::Rect,
+    kind: native_dnd::DropTargetKind,
+) {
+    let mut guard = match state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.register_zone(rect, kind);
+}
+
+fn begin_drag_candidate(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    entry_path: &Path,
+    selected: &HashSet<PathBuf>,
+    row_is_selected: bool,
+    dnd: &mut NativeDndUi<'_>,
+) {
+    if !response.is_pointer_button_down_on() || !ui.input(|input| input.pointer.primary_pressed()) {
+        return;
+    }
+    let paths = if row_is_selected {
+        selected.iter().cloned().collect()
+    } else {
+        vec![entry_path.to_path_buf()]
+    };
+    let press_origin = ui.input(|input| {
+        input
+            .pointer
+            .press_origin()
+            .or_else(|| input.pointer.interact_pos())
+            .or_else(|| input.pointer.latest_pos())
+            .unwrap_or(egui::Pos2::ZERO)
+    });
+    *dnd.native_drag_candidate = Some(NativeDragCandidate { paths, press_origin });
+}
+
+fn advance_drag_candidate(ui: &egui::Ui, dnd: &mut NativeDndUi<'_>) {
+    let Some(press_origin) = dnd
+        .native_drag_candidate
+        .as_ref()
+        .map(|candidate| candidate.press_origin)
+    else {
+        return;
+    };
+    if !ui.input(|input| input.pointer.primary_down()) {
+        return;
+    }
+    let Some(pointer_pos) = ui.input(|input| {
+        input
+            .pointer
+            .interact_pos()
+            .or_else(|| input.pointer.latest_pos())
+    }) else {
+        return;
+    };
+    let delta = (pointer_pos - press_origin).abs();
+    let threshold = native_dnd::system_drag_threshold_logical(ui.ctx().pixels_per_point());
+    if (delta.x >= threshold.x || delta.y >= threshold.y)
+        && let Some(candidate) = dnd.native_drag_candidate.take()
+    {
+        *dnd.pending_native_drag = Some(candidate.paths);
+    }
+}
+
+fn folder_hover_matches(
+    dnd_hover: &native_dnd::DragHoverSnapshot,
+    path: &Path,
+) -> bool {
+    dnd_hover.effect != native_dnd::ResolvedDropEffect::None
+        && matches!(
+            &dnd_hover.hovered_kind,
+            Some(native_dnd::DropTargetKind::Folder(hovered)) if hovered == path
+        )
+}
+
+#[cfg(test)]
 fn external_files_active(ctx: &egui::Context) -> bool {
     ctx.input(|input| !input.raw.hovered_files.is_empty())
 }
 
+#[cfg(test)]
 fn external_pointer_over(ctx: &egui::Context, rect: egui::Rect) -> bool {
     ctx.input(|input| {
         input
@@ -78,6 +244,7 @@ fn external_pointer_over(ctx: &egui::Context, rect: egui::Rect) -> bool {
     })
 }
 
+#[cfg(test)]
 fn external_drop_on_rect(ctx: &egui::Context, rect: egui::Rect) -> Option<Vec<PathBuf>> {
     let paths: Vec<PathBuf> = ctx.input(|input| {
         input
@@ -163,7 +330,7 @@ fn paint_archive_entry_visual(
     paint_entry_icon(painter, rect, entry.is_dir, &entry.name, dark_mode);
 }
 
-fn paint_drop_target(painter: &egui::Painter, rect: egui::Rect) {
+pub(crate) fn paint_drop_target(painter: &egui::Painter, rect: egui::Rect) {
     painter.rect_filled(
         rect,
         egui::CornerRadius::same(4),
@@ -886,6 +1053,16 @@ impl YexApp {
         let content = content_bg(dark_mode);
         let mut action: Option<TabAction> = None;
         let mut zoom_steps: i32 = 0;
+        let drop_target_state = Arc::clone(&self.drop_target_state);
+        let dnd_hover = self.dnd_hover_snapshot.clone();
+        let mut native_drag_candidate = self.native_drag_candidate.take();
+        let mut pending_native_drag = self.pending_native_drag.take();
+        let mut dnd = NativeDndUi {
+            drop_target_state: &drop_target_state,
+            dnd_hover: &dnd_hover,
+            native_drag_candidate: &mut native_drag_candidate,
+            pending_native_drag: &mut pending_native_drag,
+        };
 
         let panel_resp = egui::CentralPanel::default()
             .frame(
@@ -931,9 +1108,13 @@ impl YexApp {
                         }
                     }
                 }
-                action = self.show_pane(ui, self.active_tab, &tab_options);
+                action = self.show_pane(ui, self.active_tab, &tab_options, &mut dnd);
             });
         let _ = panel_resp;
+        self.native_drag_candidate = native_drag_candidate;
+        if pending_native_drag.is_some() {
+            self.pending_native_drag = pending_native_drag;
+        }
 
         if zoom_steps > 0 {
             self.step_view_mode(true);
@@ -951,46 +1132,40 @@ impl YexApp {
         ui: &mut egui::Ui,
         tab_index: usize,
         options: &TabUiOptions<'_>,
+        dnd: &mut NativeDndUi<'_>,
     ) -> Option<TabAction> {
         if tab_index >= self.tabs.len() {
             return None;
         }
 
         let pane_rect = ui.available_rect_before_wrap();
+        let current_dir = self.tabs[tab_index].current_dir().map(Path::to_path_buf);
+        if let Some(dir) = &current_dir {
+            register_drop_zone(
+                dnd.drop_target_state,
+                pane_rect,
+                native_dnd::DropTargetKind::Background(dir.clone()),
+            );
+        }
 
         let action = {
             let tab = &mut self.tabs[tab_index];
-            tab.show(ui, options, &mut self.thumbnails)
+            tab.show(ui, options, &mut self.thumbnails, dnd)
         };
         if action.is_some() {
             return action;
         }
 
-        let tab_id = self.tabs[tab_index].id;
-        let current_dir = self.tabs[tab_index].current_dir().map(Path::to_path_buf)?;
-
-        if external_files_active(ui.ctx()) && external_pointer_over(ui.ctx(), pane_rect) {
-            let hovered_paths: Vec<PathBuf> = ui.input(|input| {
-                input
-                    .raw
-                    .hovered_files
-                    .iter()
-                    .filter_map(|file| file.path.clone())
-                    .collect()
-            });
-            let copy = drop_is_copy(ui.ctx(), &hovered_paths, &current_dir);
+        let current_dir = current_dir?;
+        if dnd.dnd_hover.effect != native_dnd::ResolvedDropEffect::None
+            && matches!(
+                &dnd.dnd_hover.hovered_kind,
+                Some(native_dnd::DropTargetKind::Background(hovered)) if hovered == &current_dir
+            )
+        {
             let painter = ui.painter();
-            painter.rect_filled(
-                pane_rect.shrink(2.0),
-                egui::CornerRadius::same(6),
-                Color32::from_rgba_unmultiplied(64, 132, 235, 22),
-            );
-            painter.rect_stroke(
-                pane_rect.shrink(2.0),
-                egui::CornerRadius::same(6),
-                Stroke::new(2.0, Color32::from_rgb(74, 144, 240)),
-                egui::StrokeKind::Inside,
-            );
+            paint_drop_target(painter, pane_rect.shrink(2.0));
+            let copy = dnd.dnd_hover.effect == native_dnd::ResolvedDropEffect::Copy;
             painter.text(
                 pane_rect.center_bottom() - Vec2::new(0.0, 14.0),
                 Align2::CENTER_BOTTOM,
@@ -998,51 +1173,6 @@ impl YexApp {
                 FontId::proportional(12.0),
                 ui.visuals().strong_text_color(),
             );
-        }
-        if let Some(paths) = external_drop_on_rect(ui.ctx(), pane_rect) {
-            let copy = drop_is_copy(ui.ctx(), &paths, &current_dir);
-            return Some(TabAction::ExternalDrop {
-                paths,
-                target_dir: current_dir,
-                copy,
-            });
-        }
-
-        if egui::DragAndDrop::has_payload_of_type::<DragPayload>(ui.ctx()) {
-            let pane_response = ui.interact(
-                pane_rect,
-                ui.scope_id().with(("yex_pane_drop", tab_index)),
-                Sense::hover(),
-            );
-            if let Some(payload) = egui::DragAndDrop::payload::<DragPayload>(ui.ctx())
-                && payload.source_tab_id != tab_id
-                && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
-                && pane_rect.contains(pos)
-            {
-                let painter = ui.painter();
-                painter.rect_filled(
-                    pane_rect.shrink(2.0),
-                    egui::CornerRadius::same(6),
-                    Color32::from_rgba_unmultiplied(64, 132, 235, 22),
-                );
-                painter.rect_stroke(
-                    pane_rect.shrink(2.0),
-                    egui::CornerRadius::same(6),
-                    Stroke::new(2.0, Color32::from_rgb(74, 144, 240)),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            if let Some(payload) = pane_response.dnd_release_payload::<DragPayload>()
-                && payload.source_tab_id != tab_id
-            {
-                let copy = drop_is_copy(ui.ctx(), &payload.paths, &current_dir);
-                return Some(TabAction::Drop {
-                    source_tab_id: payload.source_tab_id,
-                    paths: payload.paths.clone(),
-                    target_dir: current_dir,
-                    copy,
-                });
-            }
         }
 
         None
@@ -1055,6 +1185,7 @@ impl Tab {
         ui: &mut egui::Ui,
         options: &TabUiOptions<'_>,
         thumbnails: &mut ThumbnailCache,
+        dnd: &mut NativeDndUi<'_>,
     ) -> Option<TabAction> {
         if self.is_recycle_bin() {
             return self.show_recycle_bin(ui, options, thumbnails);
@@ -1139,14 +1270,14 @@ impl Tab {
                 return None;
             }
 
-            return self.show_entries(ui, options, thumbnails);
+            return self.show_entries(ui, options, thumbnails, dnd);
         }
 
         if self.visible.is_empty() {
             return self.show_empty_state(ui, options);
         }
 
-        self.show_entries(ui, options, thumbnails)
+        self.show_entries(ui, options, thumbnails, dnd)
     }
 
     fn show_recycle_bin(
@@ -1326,8 +1457,7 @@ impl Tab {
 
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
         if response.clicked() {
-            self.selected.clear();
-            self.anchor = None;
+            self.clear_selection();
         }
         if ui.is_rect_visible(rect) {
             ui.painter().text(
@@ -1373,26 +1503,34 @@ impl Tab {
             (self.trash_sort_column == TrashSortColumn::Size).then_some(self.trash_sort_ascending);
 
         let content_rect = ui.available_rect_before_wrap();
+        let viewport_h = (content_rect.height() - HEADER_HEIGHT).max(0.0);
+        self.view_layout = ViewLayoutMetrics {
+            view_mode: ViewMode::Details,
+            rows_per_page: ((viewport_h / ROW_HEIGHT).floor() as usize).max(1),
+            ..ViewLayoutMetrics::default()
+        };
         let mut item_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
         let selection_fill = ui.visuals().selection.bg_fill;
+        let selection_stroke = ui.visuals().selection.stroke.color;
+        let focus_accent = ui.visuals().hyperlink_color;
         let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
         let table_clip = ui.clip_rect();
         let table_left = content_rect.left();
         let table_right = content_rect.right();
 
+        let total_content_h = self.visible.len() as f32 * ROW_HEIGHT;
         let entries = &self.trash_entries;
         let scroll_row = if self.scroll_to_selected {
-            self.anchor.as_ref().and_then(|anchor| {
-                self.visible.iter().position(|&index| {
-                    entries
-                        .get(index)
-                        .is_some_and(|entry| &entry.id_key == anchor)
-                })
-            })
+            self.focus_visible_position()
         } else {
             None
         };
+        let focus_position = self.focus_index;
         let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
+        let pending_scroll = self.pending_marquee_scroll.take();
+        if let Some(offset) = pending_scroll {
+            self.last_scroll_offset.y = offset.y;
+        }
 
         let collect_marquee_rects =
             self.marquee.is_some() || ui.input(|input| input.pointer.primary_pressed() || input.pointer.primary_down());
@@ -1422,17 +1560,28 @@ impl Tab {
                 Column::initial(if compact { 80.0 } else { 110.0 }).at_least(70.0),
             );
 
-        if scroll_to_top {
+        if let Some(offset) = pending_scroll {
+            table = table.vertical_scroll_offset(offset.y);
+        } else if scroll_to_top {
             table = table.vertical_scroll_offset(0.0);
         } else if let Some(row) = scroll_row {
-            table = table.scroll_to_row(row, Some(Align::Center));
+            let item_top = row as f32 * ROW_HEIGHT;
+            let item_bottom = item_top + ROW_HEIGHT;
+            let next = ensure_visible_offset(
+                self.last_scroll_offset.y,
+                viewport_h,
+                total_content_h,
+                item_top,
+                item_bottom,
+            );
+            table = table.vertical_scroll_offset(next);
         }
 
         let visible = &self.visible;
         let selected = &self.selected;
         let s = options.lang.strings();
 
-        table
+        let table_output = table
             .header(HEADER_HEIGHT, |mut header| {
                 header.col(|ui| {
                     if trash_sort_header(ui, s.col_name, name_sort, false) {
@@ -1489,6 +1638,22 @@ impl Tab {
                                 .layer_painter(ui.layer_id())
                                 .with_clip_rect(table_clip)
                                 .rect_filled(row_rect, egui::CornerRadius::same(4), fill);
+                        }
+                        if focus_position == Some(visible_position) {
+                            let ring_color = if is_selected {
+                                selection_stroke
+                            } else {
+                                focus_accent
+                            };
+                            ui.ctx()
+                                .layer_painter(ui.layer_id())
+                                .with_clip_rect(table_clip)
+                                .rect_stroke(
+                                    row_rect,
+                                    egui::CornerRadius::same(4),
+                                    Stroke::new(1.5, ring_color),
+                                    egui::StrokeKind::Inside,
+                                );
                         }
 
                         ui.horizontal(|ui| {
@@ -1564,13 +1729,28 @@ impl Tab {
                 });
             });
 
+        let scroll_y = table_output.state.clamped_offset().y;
+        self.last_scroll_offset.y = scroll_y;
         self.scroll_to_selected = false;
-        self.handle_marquee(
+        let viewport = MarqueeViewport {
+            viewport_rect: table_output.inner_rect,
+            scroll_offset: Vec2::new(0.0, scroll_y),
+            content_size: Vec2::new(content_rect.width(), total_content_h),
+            horizontal: false,
+        };
+        if let Some(frame) = self.begin_marquee_frame(
             ui,
-            content_rect,
+            &viewport,
             &item_rects,
             content_rect.top() + HEADER_HEIGHT + 2.0,
-        );
+        ) {
+            let items_content = self.row_marquee_items_content(
+                ROW_HEIGHT,
+                content_rect.width(),
+                frame.selection_rect_content,
+            );
+            self.complete_marquee_frame(ui, &viewport, frame, &items_content);
+        }
 
         if let Some(column) = sort_click {
             self.set_trash_sort(column);
@@ -1738,26 +1918,34 @@ impl Tab {
             .then_some(self.archive_sort_ascending);
 
         let content_rect = ui.available_rect_before_wrap();
+        let viewport_h = (content_rect.height() - HEADER_HEIGHT).max(0.0);
+        self.view_layout = ViewLayoutMetrics {
+            view_mode: ViewMode::Details,
+            rows_per_page: ((viewport_h / ROW_HEIGHT).floor() as usize).max(1),
+            ..ViewLayoutMetrics::default()
+        };
         let mut item_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
         let selection_fill = ui.visuals().selection.bg_fill;
+        let selection_stroke = ui.visuals().selection.stroke.color;
+        let focus_accent = ui.visuals().hyperlink_color;
         let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
         let table_clip = ui.clip_rect();
         let table_left = content_rect.left();
         let table_right = content_rect.right();
 
+        let total_content_h = self.visible.len() as f32 * ROW_HEIGHT;
         let entries = &self.archive_entries;
         let scroll_row = if self.scroll_to_selected {
-            self.anchor.as_ref().and_then(|anchor| {
-                self.visible.iter().position(|&index| {
-                    entries
-                        .get(index)
-                        .is_some_and(|entry| &entry.virtual_path == anchor)
-                })
-            })
+            self.focus_visible_position()
         } else {
             None
         };
+        let focus_position = self.focus_index;
         let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
+        let pending_scroll = self.pending_marquee_scroll.take();
+        if let Some(offset) = pending_scroll {
+            self.last_scroll_offset.y = offset.y;
+        }
 
         let collect_marquee_rects =
             self.marquee.is_some() || ui.input(|input| input.pointer.primary_pressed() || input.pointer.primary_down());
@@ -1779,17 +1967,28 @@ impl Tab {
             .column(Column::initial(if compact { 86.0 } else { 112.0 }).at_least(76.0))
             .column(Column::initial(if compact { 130.0 } else { 165.0 }).at_least(110.0));
 
-        if scroll_to_top {
+        if let Some(offset) = pending_scroll {
+            table = table.vertical_scroll_offset(offset.y);
+        } else if scroll_to_top {
             table = table.vertical_scroll_offset(0.0);
         } else if let Some(row) = scroll_row {
-            table = table.scroll_to_row(row, Some(Align::Center));
+            let item_top = row as f32 * ROW_HEIGHT;
+            let item_bottom = item_top + ROW_HEIGHT;
+            let next = ensure_visible_offset(
+                self.last_scroll_offset.y,
+                viewport_h,
+                total_content_h,
+                item_top,
+                item_bottom,
+            );
+            table = table.vertical_scroll_offset(next);
         }
 
         let visible = &self.visible;
         let selected = &self.selected;
         let s = options.lang.strings();
 
-        table
+        let table_output = table
             .header(HEADER_HEIGHT, |mut header| {
                 header.col(|ui| {
                     if trash_sort_header(ui, s.col_name, name_sort, false) {
@@ -1846,6 +2045,22 @@ impl Tab {
                                 .layer_painter(ui.layer_id())
                                 .with_clip_rect(table_clip)
                                 .rect_filled(row_rect, egui::CornerRadius::same(4), fill);
+                        }
+                        if focus_position == Some(visible_position) {
+                            let ring_color = if is_selected {
+                                selection_stroke
+                            } else {
+                                focus_accent
+                            };
+                            ui.ctx()
+                                .layer_painter(ui.layer_id())
+                                .with_clip_rect(table_clip)
+                                .rect_stroke(
+                                    row_rect,
+                                    egui::CornerRadius::same(4),
+                                    Stroke::new(1.5, ring_color),
+                                    egui::StrokeKind::Inside,
+                                );
                         }
 
                         ui.horizontal(|ui| {
@@ -1923,13 +2138,28 @@ impl Tab {
                 });
             });
 
+        let scroll_y = table_output.state.clamped_offset().y;
+        self.last_scroll_offset.y = scroll_y;
         self.scroll_to_selected = false;
-        self.handle_marquee(
+        let viewport = MarqueeViewport {
+            viewport_rect: table_output.inner_rect,
+            scroll_offset: Vec2::new(0.0, scroll_y),
+            content_size: Vec2::new(content_rect.width(), total_content_h),
+            horizontal: false,
+        };
+        if let Some(frame) = self.begin_marquee_frame(
             ui,
-            content_rect,
+            &viewport,
             &item_rects,
             content_rect.top() + HEADER_HEIGHT + 2.0,
-        );
+        ) {
+            let items_content = self.row_marquee_items_content(
+                ROW_HEIGHT,
+                content_rect.width(),
+                frame.selection_rect_content,
+            );
+            self.complete_marquee_frame(ui, &viewport, frame, &items_content);
+        }
 
         if let Some(column) = sort_click {
             self.set_archive_sort(column);
@@ -1954,6 +2184,7 @@ impl Tab {
         ui: &mut egui::Ui,
         options: &TabUiOptions<'_>,
         thumbnails: &mut ThumbnailCache,
+        dnd: &mut NativeDndUi<'_>,
     ) -> Option<TabAction> {
         let current_dir = self.current_dir().map(Path::to_path_buf)?;
         let content_rect = ui.available_rect_before_wrap();
@@ -1983,10 +2214,10 @@ impl Tab {
         }
 
         match options.view_mode {
-            ViewMode::Details => self.show_table(ui, options, thumbnails),
-            ViewMode::List => self.show_list(ui, options, thumbnails),
+            ViewMode::Details => self.show_table(ui, options, thumbnails, dnd),
+            ViewMode::List => self.show_list(ui, options, thumbnails, dnd),
             ViewMode::SmallIcons | ViewMode::LargeIcons | ViewMode::GiantIcons => {
-                self.show_icons(ui, options, thumbnails, options.view_mode)
+                self.show_icons(ui, options, thumbnails, options.view_mode, dnd)
             }
         }
     }
@@ -2007,8 +2238,7 @@ impl Tab {
 
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
         if response.clicked() {
-            self.selected.clear();
-            self.anchor = None;
+            self.clear_selection();
         }
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
@@ -2053,13 +2283,14 @@ impl Tab {
         ui: &mut egui::Ui,
         options: &TabUiOptions<'_>,
         thumbnails: &mut ThumbnailCache,
+        dnd: &mut NativeDndUi<'_>,
     ) -> Option<TabAction> {
+        advance_drag_candidate(ui, &mut *dnd);
         let search_active = self.search.active;
         let mut sort_click: Option<SortColumn> = None;
         let mut row_click: Option<(usize, bool, Modifiers)> = None;
         let mut context_click: Option<(usize, bool)> = None;
         let mut context_action: Option<ContextAction> = None;
-        let mut drop_action: Option<TabAction> = None;
         let modifiers = ui.input(|input| input.modifiers);
         let compact = ui.available_width() < 620.0;
 
@@ -2081,11 +2312,16 @@ impl Tab {
         let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
         let sep_color = border_color(ui.visuals().dark_mode);
         let accent = ui.visuals().hyperlink_color;
+        let focus_accent = accent;
 
         let row_height = if search_active { 36.0 } else { ROW_HEIGHT };
         let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
         if scroll_to_top {
             self.last_scroll_offset = Vec2::ZERO;
+        }
+        let pending_scroll = self.pending_marquee_scroll.take();
+        if let Some(offset) = pending_scroll {
+            self.last_scroll_offset.y = offset.y;
         }
         let current_scroll_y = self.last_scroll_offset.y;
         let entries = if search_active {
@@ -2094,16 +2330,11 @@ impl Tab {
             &self.entries
         };
         let selected_position = if self.scroll_to_selected {
-            self.anchor.as_ref().and_then(|anchor| {
-                self.visible.iter().position(|&index| {
-                    entries
-                        .get(index)
-                        .is_some_and(|entry| &entry.path == anchor)
-                })
-            })
+            self.focus_visible_position()
         } else {
             None
         };
+        let focus_position = self.focus_index;
         let collect_marquee_rects = self.marquee.is_some()
             || ui.input(|input| input.pointer.primary_pressed() || input.pointer.primary_down());
 
@@ -2137,6 +2368,7 @@ impl Tab {
         let selected = &self.selected;
         let current_dir = self.current_dir().map(Path::to_path_buf)?;
         let s = options.lang.strings();
+        let mut measured_viewport_h = 0.0_f32;
 
         let table_scroll = egui::ScrollArea::horizontal()
             .id_salt(("yex_table_hscroll", self.id, search_active))
@@ -2260,11 +2492,14 @@ impl Tab {
 
                 // --- Filas virtualizadas con los mismos anchos exactos ---
                 let viewport_h = ui.available_height();
+                measured_viewport_h = viewport_h;
                 let total_content_h = visible.len() as f32 * row_height;
                 let mut vscroll = egui::ScrollArea::vertical()
                     .id_salt(("yex_table_vscroll", self.id, search_active))
                     .auto_shrink([false, false]);
-                if scroll_to_top {
+                if let Some(offset) = pending_scroll {
+                    vscroll = vscroll.vertical_scroll_offset(offset.y);
+                } else if scroll_to_top {
                     vscroll = vscroll.vertical_scroll_offset(0.0);
                 } else if let Some(position) = selected_position {
                     let item_top = position as f32 * row_height;
@@ -2306,6 +2541,19 @@ impl Tab {
                                 row_rect.shrink2(Vec2::new(2.0, 1.0)),
                                 egui::CornerRadius::same(4),
                                 fill,
+                            );
+                        }
+                        if focus_position == Some(visible_position) {
+                            let ring_color = if is_selected {
+                                ui.visuals().selection.stroke.color
+                            } else {
+                                focus_accent
+                            };
+                            ui.painter().rect_stroke(
+                                row_rect.shrink2(Vec2::new(2.0, 1.0)),
+                                egui::CornerRadius::same(4),
+                                Stroke::new(1.5, ring_color),
+                                egui::StrokeKind::Inside,
                             );
                         }
 
@@ -2449,55 +2697,32 @@ impl Tab {
                         } else if response.clicked() {
                             row_click = Some((visible_position, false, modifiers));
                         }
-
-                        let row_is_selected = selected.contains(&entry.path);
-                        if response.drag_started() {
-                            let paths = if row_is_selected {
-                                selected.iter().cloned().collect()
-                            } else {
-                                vec![entry.path.clone()]
-                            };
-                            response.dnd_set_drag_payload(DragPayload {
-                                source_tab_id: self.id,
-                                paths,
+                        if response.middle_clicked() && entry.is_dir {
+                            context_action = Some(ContextAction::OpenNewTab {
+                                path: entry.path.clone(),
                             });
                         }
+
+                        let row_is_selected = selected.contains(&entry.path);
+                        begin_drag_candidate(
+                            ui,
+                            &response,
+                            &entry.path,
+                            selected,
+                            row_is_selected,
+                            &mut *dnd,
+                        );
                         if entry.is_dir {
-                            if external_files_active(&response.ctx)
-                                && external_pointer_over(&response.ctx, row_rect)
-                            {
+                            register_drop_zone(
+                                dnd.drop_target_state,
+                                row_rect,
+                                native_dnd::DropTargetKind::Folder(entry.path.clone()),
+                            );
+                            if folder_hover_matches(dnd.dnd_hover, &entry.path) {
                                 paint_drop_target(
                                     &response.ctx.layer_painter(response.layer_id),
                                     row_rect,
                                 );
-                            }
-                            if let Some(paths) = external_drop_on_rect(&response.ctx, row_rect) {
-                                let copy = drop_is_copy(&response.ctx, &paths, &entry.path);
-                                drop_action = Some(TabAction::ExternalDrop {
-                                    paths,
-                                    target_dir: entry.path.clone(),
-                                    copy,
-                                });
-                            }
-                            if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
-                                && payload.source_tab_id != self.id
-                            {
-                                paint_drop_target(
-                                    &response.ctx.layer_painter(response.layer_id),
-                                    row_rect,
-                                );
-                            }
-                            if let Some(payload) = response.dnd_release_payload::<DragPayload>()
-                                && payload.source_tab_id != self.id
-                            {
-                                let copy =
-                                    drop_is_copy(&response.ctx, &payload.paths, &entry.path);
-                                drop_action = Some(TabAction::Drop {
-                                    source_tab_id: payload.source_tab_id,
-                                    paths: payload.paths.clone(),
-                                    target_dir: entry.path.clone(),
-                                    copy,
-                                });
                             }
                         }
                         if response.secondary_clicked() {
@@ -2520,21 +2745,47 @@ impl Tab {
                         });
                     }
                 });
-                vscroll_output.state.clamped_offset().y
+                let scroll_y = vscroll_output.state.clamped_offset().y;
+                (scroll_y, vscroll_output.inner_rect)
             });
 
-        self.last_scroll_offset.y = table_scroll.inner;
+        let (scroll_y, rows_viewport) = table_scroll.inner;
+        self.last_scroll_offset.y = scroll_y;
+        self.view_layout = ViewLayoutMetrics {
+            view_mode: ViewMode::Details,
+            rows_per_page: ((measured_viewport_h / row_height).floor() as usize).max(1),
+            ..ViewLayoutMetrics::default()
+        };
         self.scroll_to_selected = false;
-        self.handle_marquee(
+        let viewport_rect = rows_viewport.intersect(content_rect);
+        let viewport_rect = if viewport_rect.width() > 0.0 && viewport_rect.height() > 0.0 {
+            viewport_rect
+        } else {
+            rows_viewport
+        };
+        let viewport = MarqueeViewport {
+            viewport_rect,
+            scroll_offset: Vec2::new(0.0, scroll_y),
+            content_size: Vec2::new(
+                total_table_w,
+                self.visible.len() as f32 * row_height,
+            ),
+            horizontal: false,
+        };
+        if let Some(frame) = self.begin_marquee_frame(
             ui,
-            content_rect,
+            &viewport,
             &item_rects,
             content_rect.top() + HEADER_HEIGHT + 2.0,
-        );
-
-        if let Some(action) = drop_action {
-            return Some(action);
+        ) {
+            let items_content = self.row_marquee_items_content(
+                row_height,
+                total_table_w,
+                frame.selection_rect_content,
+            );
+            self.complete_marquee_frame(ui, &viewport, frame, &items_content);
         }
+
         if let Some(column) = sort_click {
             self.set_sort(column);
         }
@@ -2575,7 +2826,9 @@ impl Tab {
         ui: &mut egui::Ui,
         options: &TabUiOptions<'_>,
         thumbnails: &mut ThumbnailCache,
+        dnd: &mut NativeDndUi<'_>,
     ) -> Option<TabAction> {
+        advance_drag_candidate(ui, &mut *dnd);
         const LIST_ROW_HEIGHT: f32 = 24.0;
         const LIST_COL_WIDTH: f32 = 224.0;
         const LIST_COL_GAP: f32 = 6.0;
@@ -2585,39 +2838,44 @@ impl Tab {
         if scroll_to_top {
             self.last_scroll_offset = Vec2::ZERO;
         }
+        let pending_scroll = self.pending_marquee_scroll.take();
+        if let Some(offset) = pending_scroll {
+            self.last_scroll_offset.x = offset.x;
+        }
         let current_scroll_x = self.last_scroll_offset.x;
         let mut row_click: Option<(usize, bool, Modifiers)> = None;
         let mut context_click: Option<(usize, bool)> = None;
         let mut context_action: Option<ContextAction> = None;
-        let mut drop_action: Option<TabAction> = None;
         let modifiers = ui.input(|input| input.modifiers);
         let current_dir = self.current_dir().map(Path::to_path_buf)?;
-        let selected = &self.selected;
-        let entries = if search_active {
-            &self.search.results
-        } else {
-            &self.entries
-        };
         let content_rect = ui.available_rect_before_wrap();
         let mut item_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
         let avail_h = (content_rect.height() - 16.0).max(LIST_ROW_HEIGHT);
         let rows_per_col = ((avail_h / LIST_ROW_HEIGHT).floor() as usize).max(1);
         let col_width = LIST_COL_WIDTH.min((content_rect.width() - 12.0).max(140.0));
         let col_stride = col_width + LIST_COL_GAP;
+        let visible_cols = ((content_rect.width() / col_stride).floor() as usize).max(1);
+        self.view_layout = ViewLayoutMetrics {
+            view_mode: ViewMode::List,
+            rows_per_col,
+            visible_cols,
+            ..ViewLayoutMetrics::default()
+        };
+        let selected = &self.selected;
+        let entries = if search_active {
+            &self.search.results
+        } else {
+            &self.entries
+        };
+        let focus_position = self.focus_index;
         let total_cols = self.visible.len().div_ceil(rows_per_col).max(1);
         let total_content_w = (total_cols as f32 * col_stride - LIST_COL_GAP).max(0.0);
         let total_width = total_content_w.max(content_rect.width());
         let total_height = rows_per_col as f32 * LIST_ROW_HEIGHT;
 
         let selected_col = if self.scroll_to_selected {
-            self.anchor.as_ref().and_then(|anchor| {
-                let position = self.visible.iter().position(|&index| {
-                    entries
-                        .get(index)
-                        .is_some_and(|entry| &entry.path == anchor)
-                })?;
-                Some(position / rows_per_col)
-            })
+            self.focus_visible_position()
+                .map(|position| position / rows_per_col)
         } else {
             None
         };
@@ -2625,7 +2883,9 @@ impl Tab {
         let mut scroll = egui::ScrollArea::horizontal()
             .id_salt(("yex_list_multi", self.id, search_active))
             .auto_shrink([false, false]);
-        if scroll_to_top {
+        if let Some(offset) = pending_scroll {
+            scroll = scroll.horizontal_scroll_offset(offset.x);
+        } else if scroll_to_top {
             scroll = scroll.horizontal_scroll_offset(0.0);
         } else if let Some(col) = selected_col {
             let col_left = col as f32 * col_stride;
@@ -2685,6 +2945,19 @@ impl Tab {
                             visuals.widgets.hovered.weak_bg_fill,
                         );
                     }
+                    if focus_position == Some(position) {
+                        let ring_color = if is_selected {
+                            visuals.selection.stroke.color
+                        } else {
+                            visuals.hyperlink_color
+                        };
+                        painter.rect_stroke(
+                            rect.shrink(1.0),
+                            egui::CornerRadius::same(4),
+                            Stroke::new(1.5, ring_color),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
 
                     let color = if is_selected {
                         visuals.selection.stroke.color
@@ -2737,45 +3010,27 @@ impl Tab {
                     } else if response.clicked() {
                         row_click = Some((position, false, modifiers));
                     }
-                    if response.drag_started() {
-                        let paths = if row_is_selected {
-                            selected.iter().cloned().collect()
-                        } else {
-                            vec![entry.path.clone()]
-                        };
-                        response.dnd_set_drag_payload(DragPayload {
-                            source_tab_id: self.id,
-                            paths,
+                    if response.middle_clicked() && entry.is_dir {
+                        context_action = Some(ContextAction::OpenNewTab {
+                            path: entry.path.clone(),
                         });
                     }
+                    begin_drag_candidate(
+                        ui,
+                        &response,
+                        &entry.path,
+                        selected,
+                        row_is_selected,
+                        &mut *dnd,
+                    );
                     if entry.is_dir {
-                        if external_files_active(ui.ctx()) && external_pointer_over(ui.ctx(), rect)
-                        {
+                        register_drop_zone(
+                            dnd.drop_target_state,
+                            rect,
+                            native_dnd::DropTargetKind::Folder(entry.path.clone()),
+                        );
+                        if folder_hover_matches(dnd.dnd_hover, &entry.path) {
                             paint_drop_target(ui.painter(), rect);
-                        }
-                        if let Some(paths) = external_drop_on_rect(ui.ctx(), rect) {
-                            let copy = drop_is_copy(ui.ctx(), &paths, &entry.path);
-                            drop_action = Some(TabAction::ExternalDrop {
-                                paths,
-                                target_dir: entry.path.clone(),
-                                copy,
-                            });
-                        }
-                        if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
-                            && payload.source_tab_id != self.id
-                        {
-                            paint_drop_target(ui.painter(), rect);
-                        }
-                        if let Some(payload) = response.dnd_release_payload::<DragPayload>()
-                            && payload.source_tab_id != self.id
-                        {
-                            let copy = drop_is_copy(ui.ctx(), &payload.paths, &entry.path);
-                            drop_action = Some(TabAction::Drop {
-                                source_tab_id: payload.source_tab_id,
-                                paths: payload.paths.clone(),
-                                target_dir: entry.path.clone(),
-                                copy,
-                            });
                         }
                     }
                     if response.secondary_clicked() {
@@ -2801,13 +3056,28 @@ impl Tab {
             }
         });
 
-        self.last_scroll_offset.x = scroll_output.state.clamped_offset().x;
+        let scroll_x = scroll_output.state.clamped_offset().x;
+        self.last_scroll_offset.x = scroll_x;
         self.scroll_to_selected = false;
-        self.handle_marquee(ui, content_rect, &item_rects, content_rect.top());
-
-        if let Some(action) = drop_action {
-            return Some(action);
+        let viewport = MarqueeViewport {
+            viewport_rect: scroll_output.inner_rect,
+            scroll_offset: Vec2::new(scroll_x, 0.0),
+            content_size: Vec2::new(total_content_w, total_height),
+            horizontal: true,
+        };
+        if let Some(frame) =
+            self.begin_marquee_frame(ui, &viewport, &item_rects, content_rect.top())
+        {
+            let items_content = self.list_marquee_items_content(
+                rows_per_col,
+                col_width,
+                col_stride,
+                LIST_ROW_HEIGHT,
+                frame.selection_rect_content,
+            );
+            self.complete_marquee_frame(ui, &viewport, frame, &items_content);
         }
+
         if let Some((position, was_selected)) = context_click
             && !was_selected
         {
@@ -2831,25 +3101,24 @@ impl Tab {
         options: &TabUiOptions<'_>,
         thumbnails: &mut ThumbnailCache,
         mode: ViewMode,
+        dnd: &mut NativeDndUi<'_>,
     ) -> Option<TabAction> {
+        advance_drag_candidate(ui, &mut *dnd);
         let search_active = self.search.active;
         let scroll_to_top = std::mem::take(&mut self.scroll_to_top);
         if scroll_to_top {
             self.last_scroll_offset = Vec2::ZERO;
         }
+        let pending_scroll = self.pending_marquee_scroll.take();
+        if let Some(offset) = pending_scroll {
+            self.last_scroll_offset.y = offset.y;
+        }
         let current_scroll_y = self.last_scroll_offset.y;
         let mut row_click: Option<(usize, bool, Modifiers)> = None;
         let mut context_click: Option<(usize, bool)> = None;
         let mut context_action: Option<ContextAction> = None;
-        let mut drop_action: Option<TabAction> = None;
         let modifiers = ui.input(|input| input.modifiers);
         let current_dir = self.current_dir().map(Path::to_path_buf)?;
-        let selected = &self.selected;
-        let entries = if search_active {
-            &self.search.results
-        } else {
-            &self.entries
-        };
 
         let metrics = icon_view_metrics(mode);
         let spacing = 8.0;
@@ -2858,21 +3127,29 @@ impl Tab {
         let row_height = cell_height + spacing;
         let available = (ui.available_width() - 18.0).max(cell_width);
         let columns = (((available + spacing) / (cell_width + spacing)).floor() as usize).max(1);
-        let total_rows = self.visible.len().div_ceil(columns);
         let content_rect = ui.available_rect_before_wrap();
+        let visible_rows = ((content_rect.height() / row_height).floor() as usize).max(1);
+        self.view_layout = ViewLayoutMetrics {
+            view_mode: mode,
+            cols_per_row: columns.max(1),
+            visible_rows,
+            ..ViewLayoutMetrics::default()
+        };
+        let selected = &self.selected;
+        let entries = if search_active {
+            &self.search.results
+        } else {
+            &self.entries
+        };
+        let focus_position = self.focus_index;
+        let total_rows = self.visible.len().div_ceil(columns);
         let mut item_rects: Vec<(PathBuf, egui::Rect)> = Vec::new();
         let name_font = FontId::proportional(12.5);
         let line_height = 15.5;
 
         let selected_row = if self.scroll_to_selected {
-            self.anchor.as_ref().and_then(|anchor| {
-                let position = self.visible.iter().position(|&index| {
-                    entries
-                        .get(index)
-                        .is_some_and(|entry| &entry.path == anchor)
-                })?;
-                Some(position / columns)
-            })
+            self.focus_visible_position()
+                .map(|position| position / columns)
         } else {
             None
         };
@@ -2880,7 +3157,9 @@ impl Tab {
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("yex_icons", self.id, search_active, mode as u8))
             .auto_shrink([false, false]);
-        if scroll_to_top {
+        if let Some(offset) = pending_scroll {
+            scroll = scroll.vertical_scroll_offset(offset.y);
+        } else if scroll_to_top {
             scroll = scroll.vertical_scroll_offset(0.0);
         } else if let Some(row) = selected_row {
             let row_top = row as f32 * row_height;
@@ -2952,6 +3231,19 @@ impl Tab {
                                 rect,
                                 egui::CornerRadius::same(6),
                                 visuals.widgets.hovered.weak_bg_fill,
+                            );
+                        }
+                        if focus_position == Some(position) {
+                            let ring_color = if is_selected {
+                                visuals.selection.stroke.color
+                            } else {
+                                visuals.hyperlink_color
+                            };
+                            painter.rect_stroke(
+                                rect.shrink(1.0),
+                                egui::CornerRadius::same(6),
+                                Stroke::new(1.5, ring_color),
+                                egui::StrokeKind::Inside,
                             );
                         }
 
@@ -3051,53 +3343,33 @@ impl Tab {
                         };
                         response.clone().on_hover_text(tooltip);
 
-                        if response.drag_started() {
-                            let paths = if row_is_selected {
-                                selected.iter().cloned().collect()
-                            } else {
-                                vec![entry.path.clone()]
-                            };
-                            response.dnd_set_drag_payload(DragPayload {
-                                source_tab_id: self.id,
-                                paths,
-                            });
-                        }
+                        begin_drag_candidate(
+                            ui,
+                            &response,
+                            &entry.path,
+                            selected,
+                            row_is_selected,
+                            &mut *dnd,
+                        );
                         if entry.is_dir {
-                            if external_files_active(ui.ctx())
-                                && external_pointer_over(ui.ctx(), rect)
-                            {
+                            register_drop_zone(
+                                dnd.drop_target_state,
+                                rect,
+                                native_dnd::DropTargetKind::Folder(entry.path.clone()),
+                            );
+                            if folder_hover_matches(dnd.dnd_hover, &entry.path) {
                                 paint_drop_target(ui.painter(), rect);
-                            }
-                            if let Some(paths) = external_drop_on_rect(ui.ctx(), rect) {
-                                let copy = drop_is_copy(ui.ctx(), &paths, &entry.path);
-                                drop_action = Some(TabAction::ExternalDrop {
-                                    paths,
-                                    target_dir: entry.path.clone(),
-                                    copy,
-                                });
-                            }
-                            if let Some(payload) = response.dnd_hover_payload::<DragPayload>()
-                                && payload.source_tab_id != self.id
-                            {
-                                paint_drop_target(ui.painter(), rect);
-                            }
-                            if let Some(payload) = response.dnd_release_payload::<DragPayload>()
-                                && payload.source_tab_id != self.id
-                            {
-                                let copy =
-                                    drop_is_copy(ui.ctx(), &payload.paths, &entry.path);
-                                drop_action = Some(TabAction::Drop {
-                                    source_tab_id: payload.source_tab_id,
-                                    paths: payload.paths.clone(),
-                                    target_dir: entry.path.clone(),
-                                    copy,
-                                });
                             }
                         }
                         if response.double_clicked() {
                             row_click = Some((position, true, modifiers));
                         } else if response.clicked() {
                             row_click = Some((position, false, modifiers));
+                        }
+                        if response.middle_clicked() && entry.is_dir {
+                            context_action = Some(ContextAction::OpenNewTab {
+                                path: entry.path.clone(),
+                            });
                         }
                         if response.secondary_clicked() {
                             context_click = Some((position, row_is_selected));
@@ -3123,13 +3395,31 @@ impl Tab {
             }
         });
 
-        self.last_scroll_offset.y = scroll_output.state.clamped_offset().y;
+        let scroll_y = scroll_output.state.clamped_offset().y;
+        self.last_scroll_offset.y = scroll_y;
         self.scroll_to_selected = false;
-        self.handle_marquee(ui, content_rect, &item_rects, content_rect.top());
-
-        if let Some(action) = drop_action {
-            return Some(action);
+        let total_content_w =
+            columns as f32 * cell_width + columns.saturating_sub(1) as f32 * spacing;
+        let total_content_h = total_rows as f32 * row_height;
+        let viewport = MarqueeViewport {
+            viewport_rect: scroll_output.inner_rect,
+            scroll_offset: Vec2::new(0.0, scroll_y),
+            content_size: Vec2::new(total_content_w, total_content_h),
+            horizontal: false,
+        };
+        if let Some(frame) =
+            self.begin_marquee_frame(ui, &viewport, &item_rects, content_rect.top())
+        {
+            let items_content = self.icon_marquee_items_content(
+                columns,
+                cell_width,
+                cell_height,
+                spacing,
+                frame.selection_rect_content,
+            );
+            self.complete_marquee_frame(ui, &viewport, frame, &items_content);
         }
+
         if let Some((position, was_selected)) = context_click
             && !was_selected
         {
@@ -3147,6 +3437,7 @@ impl Tab {
         None
     }
 
+    #[cfg(test)]
     pub(crate) fn handle_marquee(
         &mut self,
         ui: &egui::Ui,
@@ -3154,7 +3445,25 @@ impl Tab {
         items: &[(PathBuf, egui::Rect)],
         header_bottom: f32,
     ) {
-        let (pressed, down, released, pointer_pos, ctrl) = ui.input(|input| {
+        let viewport = MarqueeViewport {
+            viewport_rect: content_rect,
+            scroll_offset: Vec2::ZERO,
+            content_size: content_rect.size(),
+            horizontal: false,
+        };
+        if let Some(frame) = self.begin_marquee_frame(ui, &viewport, items, header_bottom) {
+            self.complete_marquee_frame(ui, &viewport, frame, items);
+        }
+    }
+
+    fn begin_marquee_frame(
+        &mut self,
+        ui: &egui::Ui,
+        viewport: &MarqueeViewport,
+        rendered_items: &[(PathBuf, egui::Rect)],
+        header_bottom: f32,
+    ) -> Option<MarqueeFrame> {
+        let (pressed, down, released, pointer_pos, modifiers, dt) = ui.input(|input| {
             (
                 input.pointer.primary_pressed(),
                 input.pointer.primary_down(),
@@ -3163,82 +3472,329 @@ impl Tab {
                     .pointer
                     .interact_pos()
                     .or_else(|| input.pointer.latest_pos()),
-                input.modifiers.ctrl,
+                input.modifiers,
+                input.stable_dt,
             )
         });
+
+        if self.marquee.is_none() {
+            self.pending_marquee_scroll = None;
+        }
 
         if self.marquee.is_none()
             && pressed
             && let Some(pos) = pointer_pos
-            && content_rect.contains(pos)
-            && pos.y >= header_bottom
-            && pos.x <= content_rect.right() - 18.0
-            && !items.iter().any(|(_, rect)| rect.contains(pos))
+            && let Some(activation_rect) = marquee_activation_rect(viewport, header_bottom)
+            && activation_rect.contains(pos)
+            && !rendered_items.iter().any(|(_, rect)| rect.contains(pos))
             && ui
                 .ctx()
                 .layer_id_at(pos)
                 .is_none_or(|layer| layer == ui.layer_id())
         {
+            let mode = if modifiers.ctrl {
+                MarqueeMode::Toggle
+            } else if modifiers.shift {
+                MarqueeMode::Add
+            } else {
+                MarqueeMode::Replace
+            };
+            let start_content =
+                screen_to_content(pos, viewport.viewport_rect.min, viewport.scroll_offset);
             self.marquee = Some(Marquee {
-                start: pos,
-                current: pos,
+                start_content,
+                current_content: start_content,
+                start_screen: pos,
                 dragging: false,
-                base: ctrl.then(|| self.selected.clone()),
+                mode,
+                base: self.selected.clone(),
             });
         }
 
-        let Some(mut marquee) = self.marquee.take() else {
-            return;
-        };
+        self.marquee.as_ref()?;
 
-        let pointer_in_view = pointer_pos.is_some_and(|pos| {
-            content_rect.contains(pos)
-                && ui
-                    .ctx()
-                    .layer_id_at(pos)
-                    .is_none_or(|layer| layer == ui.layer_id())
-        });
-        if let Some(pos) = pointer_pos
-            && pointer_in_view
-        {
-            marquee.current = pos;
-            if marquee.start.distance(pos) > 3.0 {
-                marquee.dragging = true;
+        let mut dragging = false;
+        let mut mode = MarqueeMode::Replace;
+        let mut selection_rect_content = None;
+
+        if let Some(marquee) = self.marquee.as_mut() {
+            if let Some(pos) = pointer_pos {
+                marquee.current_content =
+                    screen_to_content(pos, viewport.viewport_rect.min, viewport.scroll_offset);
+                if marquee.start_screen.distance(pos) >= 4.0 {
+                    marquee.dragging = true;
+                }
+            }
+
+            if marquee.dragging
+                && down
+                && let Some(pos) = pointer_pos
+                && let Some(next_scroll) = compute_marquee_autoscroll(
+                    pos,
+                    viewport.viewport_rect,
+                    viewport.scroll_offset,
+                    viewport.content_size,
+                    viewport.horizontal,
+                    dt,
+                )
+            {
+                self.pending_marquee_scroll = Some(next_scroll);
+                marquee.current_content =
+                    screen_to_content(pos, viewport.viewport_rect.min, next_scroll);
+                ui.ctx().request_repaint();
+            }
+
+            dragging = marquee.dragging;
+            mode = marquee.mode;
+            if dragging {
+                selection_rect_content = Some(egui::Rect::from_two_pos(
+                    marquee.start_content,
+                    marquee.current_content,
+                ));
             }
         }
 
-        if marquee.dragging {
-            let selection_rect = egui::Rect::from_two_pos(marquee.start, marquee.current);
-            let selection = marquee_selection(&marquee.base, items, selection_rect);
-            self.anchor = items
-                .iter()
-                .find(|(path, rect)| rect.intersects(selection_rect) && selection.contains(path))
-                .map(|(path, _)| path.clone());
-            self.selected = selection;
-
-            let painter = ui.painter().with_clip_rect(content_rect);
-            painter.rect_filled(
-                selection_rect,
-                egui::CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(64, 132, 235, 48),
-            );
-            painter.rect_stroke(
-                selection_rect,
-                egui::CornerRadius::ZERO,
-                Stroke::new(1.0, Color32::from_rgb(74, 144, 240)),
-                egui::StrokeKind::Inside,
-            );
+        let release = released || !down;
+        if dragging {
+            return selection_rect_content.map(|selection_rect_content| MarqueeFrame {
+                selection_rect_content,
+                release,
+            });
         }
 
-        if released {
-            if !marquee.dragging {
+        if release {
+            if matches!(mode, MarqueeMode::Replace) {
                 self.selected.clear();
                 self.anchor = None;
+                self.focus_index = None;
+                self.selection_anchor = None;
             }
-        } else if down || pressed {
+            self.marquee = None;
+            self.pending_marquee_scroll = None;
+        }
+        None
+    }
+
+    fn complete_marquee_frame(
+        &mut self,
+        ui: &egui::Ui,
+        viewport: &MarqueeViewport,
+        frame: MarqueeFrame,
+        items_content: &[(PathBuf, egui::Rect)],
+    ) {
+        let Some(marquee) = self.marquee.take() else {
+            return;
+        };
+        let selection = marquee_selection_with_mode(
+            marquee.mode,
+            &marquee.base,
+            items_content,
+            frame.selection_rect_content,
+        );
+        self.anchor = items_content
+            .iter()
+            .find(|(path, rect)| {
+                rect.intersects(frame.selection_rect_content) && selection.contains(path)
+            })
+            .map(|(path, _)| path.clone());
+        self.selected = selection;
+        let anchor_position = self
+            .anchor
+            .as_deref()
+            .and_then(|anchor| self.visible_position_for_key(anchor));
+        self.focus_index = anchor_position;
+        self.selection_anchor = anchor_position;
+
+        let selection_rect_screen = egui::Rect::from_min_max(
+            content_to_screen(
+                frame.selection_rect_content.min,
+                viewport.viewport_rect.min,
+                viewport.scroll_offset,
+            ),
+            content_to_screen(
+                frame.selection_rect_content.max,
+                viewport.viewport_rect.min,
+                viewport.scroll_offset,
+            ),
+        );
+        let visuals = ui.visuals();
+        let fill_base = visuals.selection.bg_fill;
+        let fill = Color32::from_rgba_unmultiplied(fill_base.r(), fill_base.g(), fill_base.b(), 46);
+        let painter = ui.painter().with_clip_rect(viewport.viewport_rect);
+        painter.rect_filled(selection_rect_screen, egui::CornerRadius::ZERO, fill);
+        painter.rect_stroke(
+            selection_rect_screen,
+            egui::CornerRadius::ZERO,
+            Stroke::new(1.0, visuals.hyperlink_color),
+            egui::StrokeKind::Inside,
+        );
+
+        if frame.release {
+            self.pending_marquee_scroll = None;
+        } else {
             self.marquee = Some(marquee);
         }
     }
+
+    fn row_marquee_items_content(
+        &self,
+        row_height: f32,
+        content_width: f32,
+        selection_rect: egui::Rect,
+    ) -> Vec<(PathBuf, egui::Rect)> {
+        if self.visible.is_empty() || row_height <= 0.0 {
+            return Vec::new();
+        }
+        let total_height = self.visible.len() as f32 * row_height;
+        if selection_rect.max.y < 0.0 || selection_rect.min.y > total_height {
+            return Vec::new();
+        }
+        let start = ((selection_rect.min.y.max(0.0) / row_height).floor() as usize)
+            .saturating_sub(1);
+        let end = (((selection_rect.max.y.max(0.0) / row_height).ceil() as usize)
+            .saturating_add(1))
+        .min(self.visible.len());
+        let mut items = Vec::with_capacity(end.saturating_sub(start));
+        for position in start..end {
+            let Some(&index) = self.visible.get(position) else {
+                break;
+            };
+            let Some(key) = self.item_key_at(index).cloned() else {
+                continue;
+            };
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(0.0, position as f32 * row_height),
+                egui::vec2(content_width, row_height),
+            );
+            if rect.intersects(selection_rect) {
+                items.push((key, rect));
+            }
+        }
+        items
+    }
+
+    fn list_marquee_items_content(
+        &self,
+        rows_per_col: usize,
+        col_width: f32,
+        col_stride: f32,
+        row_height: f32,
+        selection_rect: egui::Rect,
+    ) -> Vec<(PathBuf, egui::Rect)> {
+        if self.visible.is_empty()
+            || rows_per_col == 0
+            || col_width <= 0.0
+            || col_stride <= 0.0
+            || row_height <= 0.0
+        {
+            return Vec::new();
+        }
+        let total_cols = self.visible.len().div_ceil(rows_per_col).max(1);
+        if selection_rect.max.x < 0.0 {
+            return Vec::new();
+        }
+        let start_col = ((selection_rect.min.x.max(0.0) / col_stride).floor() as usize)
+            .saturating_sub(1)
+            .min(total_cols);
+        let end_col = (((selection_rect.max.x.max(0.0) / col_stride).ceil() as usize)
+            .saturating_add(1))
+        .min(total_cols);
+        let mut items = Vec::new();
+        for col in start_col..end_col {
+            for row in 0..rows_per_col {
+                let position = col * rows_per_col + row;
+                if position >= self.visible.len() {
+                    break;
+                }
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(col as f32 * col_stride, row as f32 * row_height),
+                    egui::vec2(col_width, row_height),
+                );
+                if !rect.intersects(selection_rect) {
+                    continue;
+                }
+                let Some(&index) = self.visible.get(position) else {
+                    break;
+                };
+                let Some(key) = self.item_key_at(index).cloned() else {
+                    continue;
+                };
+                items.push((key, rect));
+            }
+        }
+        items
+    }
+
+    fn icon_marquee_items_content(
+        &self,
+        columns: usize,
+        cell_width: f32,
+        cell_height: f32,
+        spacing: f32,
+        selection_rect: egui::Rect,
+    ) -> Vec<(PathBuf, egui::Rect)> {
+        if self.visible.is_empty()
+            || columns == 0
+            || cell_width <= 0.0
+            || cell_height <= 0.0
+            || spacing < 0.0
+        {
+            return Vec::new();
+        }
+        let col_stride = cell_width + spacing;
+        let row_stride = cell_height + spacing;
+        let total_rows = self.visible.len().div_ceil(columns);
+        if selection_rect.max.x < 0.0 || selection_rect.max.y < 0.0 {
+            return Vec::new();
+        }
+        let start_row = ((selection_rect.min.y.max(0.0) / row_stride).floor() as usize)
+            .saturating_sub(1)
+            .min(total_rows);
+        let end_row = (((selection_rect.max.y.max(0.0) / row_stride).ceil() as usize)
+            .saturating_add(1))
+        .min(total_rows);
+        let start_col = ((selection_rect.min.x.max(0.0) / col_stride).floor() as usize)
+            .saturating_sub(1)
+            .min(columns);
+        let end_col = (((selection_rect.max.x.max(0.0) / col_stride).ceil() as usize)
+            .saturating_add(1))
+        .min(columns);
+        let mut items = Vec::new();
+        for row in start_row..end_row {
+            for col in start_col..end_col {
+                let position = row * columns + col;
+                if position >= self.visible.len() {
+                    break;
+                }
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(col as f32 * col_stride, row as f32 * row_stride),
+                    egui::vec2(cell_width, cell_height),
+                );
+                if !rect.intersects(selection_rect) {
+                    continue;
+                }
+                let Some(&index) = self.visible.get(position) else {
+                    break;
+                };
+                let Some(key) = self.item_key_at(index).cloned() else {
+                    continue;
+                };
+                items.push((key, rect));
+            }
+        }
+        items
+    }
+}
+
+fn marquee_activation_rect(viewport: &MarqueeViewport, header_bottom: f32) -> Option<egui::Rect> {
+    let mut rect = viewport.viewport_rect;
+    rect.min.y = rect.min.y.max(header_bottom);
+    if viewport.horizontal {
+        rect.max.y = (rect.max.y - 16.0).max(rect.min.y);
+    } else {
+        rect.max.x = (rect.max.x - 18.0).max(rect.min.x);
+    }
+    (rect.width() > 0.0 && rect.height() > 0.0).then_some(rect)
 }
 
 pub(crate) fn pinned_key(path: &Path) -> String {
@@ -3758,18 +4314,51 @@ fn is_archive_entry(entry: &EntryInfo) -> bool {
     !entry.is_dir && integrations::is_archive(&entry.path)
 }
 
+pub(crate) fn marquee_selection_with_mode(
+    mode: MarqueeMode,
+    base: &HashSet<PathBuf>,
+    items_content: &[(PathBuf, egui::Rect)],
+    selection_rect_content: egui::Rect,
+) -> HashSet<PathBuf> {
+    let mut selection = match mode {
+        MarqueeMode::Replace => HashSet::new(),
+        MarqueeMode::Toggle | MarqueeMode::Add => base.clone(),
+    };
+    for (path, rect) in items_content {
+        if !rect.intersects(selection_rect_content) {
+            continue;
+        }
+        match mode {
+            MarqueeMode::Replace | MarqueeMode::Add => {
+                selection.insert(path.clone());
+            }
+            MarqueeMode::Toggle => {
+                if !selection.remove(path) {
+                    selection.insert(path.clone());
+                }
+            }
+        }
+    }
+    selection
+}
+
+#[cfg(test)]
 pub(crate) fn marquee_selection(
     base: &Option<HashSet<PathBuf>>,
     items: &[(PathBuf, egui::Rect)],
     selection_rect: egui::Rect,
 ) -> HashSet<PathBuf> {
-    let mut selection = base.clone().unwrap_or_default();
-    for (path, rect) in items {
-        if rect.intersects(selection_rect) {
-            selection.insert(path.clone());
+    match base {
+        Some(base) => {
+            marquee_selection_with_mode(MarqueeMode::Add, base, items, selection_rect)
         }
+        None => marquee_selection_with_mode(
+            MarqueeMode::Replace,
+            &HashSet::new(),
+            items,
+            selection_rect,
+        ),
     }
-    selection
 }
 
 #[cfg(test)]
@@ -4649,5 +5238,365 @@ mod tests {
         };
         let spec = folder_menu_spec(&options);
         assert!(spec.primary.contains(&FolderMenuItem::OpenInExplorer));
+    }
+
+    #[test]
+    fn marquee_content_coordinates_follow_scrolled_viewport() {
+        let viewport_rect =
+            egui::Rect::from_min_size(egui::pos2(100.0, 80.0), Vec2::new(400.0, 300.0));
+        let scroll = Vec2::new(0.0, 600.0);
+        let screen_start = egui::pos2(110.0, 156.0);
+        let screen_end = egui::pos2(160.0, 181.0);
+        let content_start = screen_to_content(screen_start, viewport_rect.min, scroll);
+        let content_end = screen_to_content(screen_end, viewport_rect.min, scroll);
+        assert_eq!(content_start, egui::pos2(10.0, 676.0));
+        assert_eq!(content_end, egui::pos2(60.0, 701.0));
+        assert_eq!(
+            content_to_screen(content_start, viewport_rect.min, scroll),
+            screen_start
+        );
+        assert_eq!(
+            content_to_screen(content_end, viewport_rect.min, scroll),
+            screen_end
+        );
+
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        tab.set_entries(
+            (0..40)
+                .map(|index| fake_entry(&format!(r"C:\root\item_{index:02}.txt"), false))
+                .collect(),
+        );
+        let selection_rect = egui::Rect::from_two_pos(content_start, content_end);
+        let items_content =
+            tab.row_marquee_items_content(27.0, 400.0, selection_rect);
+        assert_eq!(items_content.len(), 1);
+        assert_eq!(items_content[0].0, PathBuf::from(r"C:\root\item_25.txt"));
+        assert_eq!(
+            items_content[0].1,
+            egui::Rect::from_min_size(egui::pos2(0.0, 25.0 * 27.0), Vec2::new(400.0, 27.0))
+        );
+
+        let selection = marquee_selection_with_mode(
+            MarqueeMode::Replace,
+            &HashSet::new(),
+            &items_content,
+            selection_rect,
+        );
+        assert_eq!(
+            selection,
+            HashSet::from([PathBuf::from(r"C:\root\item_25.txt")])
+        );
+    }
+
+    #[test]
+    fn marquee_modes_replace_toggle_and_add() {
+        let rect = |y: f32| {
+            egui::Rect::from_min_size(egui::pos2(0.0, y), Vec2::new(100.0, 20.0))
+        };
+        let items = vec![
+            (PathBuf::from(r"C:\a"), rect(0.0)),
+            (PathBuf::from(r"C:\b"), rect(30.0)),
+            (PathBuf::from(r"C:\c"), rect(60.0)),
+            (PathBuf::from(r"C:\d"), rect(90.0)),
+        ];
+        let selection_rect =
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 55.0));
+        let base = HashSet::from([PathBuf::from(r"C:\b"), PathBuf::from(r"C:\d")]);
+
+        let replace = marquee_selection_with_mode(
+            MarqueeMode::Replace,
+            &base,
+            &items,
+            selection_rect,
+        );
+        assert_eq!(
+            replace,
+            HashSet::from([PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")])
+        );
+
+        let add =
+            marquee_selection_with_mode(MarqueeMode::Add, &base, &items, selection_rect);
+        assert_eq!(
+            add,
+            HashSet::from([
+                PathBuf::from(r"C:\a"),
+                PathBuf::from(r"C:\b"),
+                PathBuf::from(r"C:\d"),
+            ])
+        );
+
+        let toggle =
+            marquee_selection_with_mode(MarqueeMode::Toggle, &base, &items, selection_rect);
+        assert_eq!(
+            toggle,
+            HashSet::from([PathBuf::from(r"C:\a"), PathBuf::from(r"C:\d")])
+        );
+    }
+
+    #[test]
+    fn marquee_autoscroll_vertical_clamps_and_speed_is_bounded() {
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let content = Vec2::new(400.0, 1000.0);
+        let max_scroll = 700.0;
+
+        // Zona central: no hay desplazamiento.
+        assert_eq!(
+            compute_marquee_autoscroll(
+                egui::pos2(200.0, 150.0),
+                viewport,
+                Vec2::new(0.0, 100.0),
+                content,
+                false,
+                1.0 / 60.0,
+            ),
+            None
+        );
+
+        // Borde inferior: avanza con velocidad acotada 180..=640 px/s y dt máximo 0.05.
+        let down = compute_marquee_autoscroll(
+            egui::pos2(200.0, 299.0),
+            viewport,
+            Vec2::new(0.0, 100.0),
+            content,
+            false,
+            1.0,
+        );
+        let down = assert_some(down);
+        assert!(down.y >= 100.0 + 180.0 * 0.05);
+        assert!(down.y <= 100.0 + 640.0 * 0.05);
+        assert_eq!(down.x, 0.0);
+
+        // Borde superior: retrocede.
+        let up = compute_marquee_autoscroll(
+            egui::pos2(200.0, 1.0),
+            viewport,
+            Vec2::new(0.0, 100.0),
+            content,
+            false,
+            1.0 / 60.0,
+        );
+        let up = assert_some(up);
+        assert!(up.y < 100.0 && up.y >= 0.0);
+
+        // Ya en el tope inferior o superior: sin cambios y sin repintado.
+        assert_eq!(
+            compute_marquee_autoscroll(
+                egui::pos2(200.0, 299.0),
+                viewport,
+                Vec2::new(0.0, max_scroll),
+                content,
+                false,
+                1.0 / 60.0,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_marquee_autoscroll(
+                egui::pos2(200.0, 1.0),
+                viewport,
+                Vec2::new(0.0, 0.0),
+                content,
+                false,
+                1.0 / 60.0,
+            ),
+            None
+        );
+
+        // Puntero fuera del viewport: sigue desplazando y queda clamp al máximo.
+        let outside = compute_marquee_autoscroll(
+            egui::pos2(200.0, 360.0),
+            viewport,
+            Vec2::new(0.0, max_scroll - 1.0),
+            content,
+            false,
+            0.05,
+        );
+        assert_eq!(outside, Some(Vec2::new(0.0, max_scroll)));
+    }
+
+    #[test]
+    fn marquee_autoscroll_horizontal_clamps_and_uses_x_axis() {
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let content = Vec2::new(1000.0, 300.0);
+        let max_scroll = 600.0;
+
+        assert_eq!(
+            compute_marquee_autoscroll(
+                egui::pos2(200.0, 150.0),
+                viewport,
+                Vec2::new(100.0, 0.0),
+                content,
+                true,
+                1.0 / 60.0,
+            ),
+            None
+        );
+
+        let right = compute_marquee_autoscroll(
+            egui::pos2(400.0, 150.0),
+            viewport,
+            Vec2::new(0.0, 0.0),
+            content,
+            true,
+            1.0,
+        );
+        assert_eq!(right, Some(Vec2::new(640.0 * 0.05, 0.0)));
+
+        let left = compute_marquee_autoscroll(
+            egui::pos2(0.0, 150.0),
+            viewport,
+            Vec2::new(100.0, 0.0),
+            content,
+            true,
+            1.0 / 60.0,
+        );
+        let left = assert_some(left);
+        assert!(left.x < 100.0 && left.x >= 0.0);
+        assert_eq!(left.y, 0.0);
+
+        assert_eq!(
+            compute_marquee_autoscroll(
+                egui::pos2(399.0, 150.0),
+                viewport,
+                Vec2::new(max_scroll, 0.0),
+                content,
+                true,
+                1.0 / 60.0,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_marquee_autoscroll(
+                egui::pos2(1.0, 150.0),
+                viewport,
+                Vec2::new(0.0, 0.0),
+                content,
+                true,
+                1.0 / 60.0,
+            ),
+            None
+        );
+        // Puntero fuera del borde derecho: clampa al máximo.
+        assert_eq!(
+            compute_marquee_autoscroll(
+                egui::pos2(450.0, 150.0),
+                viewport,
+                Vec2::new(max_scroll - 1.0, 0.0),
+                content,
+                true,
+                0.05,
+            ),
+            Some(Vec2::new(max_scroll, 0.0))
+        );
+    }
+
+    fn assert_some<T>(value: Option<T>) -> T {
+        match value {
+            Some(value) => value,
+            None => panic!("esperaba Some"),
+        }
+    }
+
+    #[test]
+    fn marquee_handle_uses_ctrl_shift_modes_and_keeps_selection_idle() {
+        let ctx = egui::Context::default();
+        let content = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let items = vec![
+            (
+                PathBuf::from(r"C:\root\a"),
+                egui::Rect::from_min_size(egui::pos2(10.0, 60.0), Vec2::new(100.0, 20.0)),
+            ),
+            (
+                PathBuf::from(r"C:\root\b"),
+                egui::Rect::from_min_size(egui::pos2(10.0, 90.0), Vec2::new(100.0, 20.0)),
+            ),
+            (
+                PathBuf::from(r"C:\root\c"),
+                egui::Rect::from_min_size(egui::pos2(10.0, 420.0), Vec2::new(100.0, 20.0)),
+            ),
+        ];
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        let press = |pos: egui::Pos2, modifiers: Modifiers| {
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                },
+            ]
+        };
+        let release = |pos: egui::Pos2| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        let run_frame = |tab: &mut Tab, time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(content),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                tab.handle_marquee(ui, content, &items, 50.0);
+            });
+            output.textures_delta.clear();
+        };
+
+        // Ctrl: diferencia simétrica respecto a la base {b, c} al intersectar {a, b}.
+        tab.selected = HashSet::from([
+            PathBuf::from(r"C:\root\b"),
+            PathBuf::from(r"C:\root\c"),
+        ]);
+        run_frame(&mut tab, 0.0, press(egui::pos2(300.0, 300.0), Modifiers::CTRL));
+        run_frame(
+            &mut tab,
+            0.1,
+            vec![egui::Event::PointerMoved(egui::pos2(50.0, 50.0))],
+        );
+        run_frame(&mut tab, 0.2, release(egui::pos2(50.0, 50.0)));
+        assert_eq!(
+            tab.selected,
+            HashSet::from([
+                PathBuf::from(r"C:\root\a"),
+                PathBuf::from(r"C:\root\c"),
+            ])
+        );
+        // Un frame en reposo no debe borrar la selección.
+        run_frame(&mut tab, 0.3, Vec::new());
+        assert_eq!(
+            tab.selected,
+            HashSet::from([
+                PathBuf::from(r"C:\root\a"),
+                PathBuf::from(r"C:\root\c"),
+            ])
+        );
+
+        // Shift: añade a la base {c} los elementos intersectados {a, b}.
+        run_frame(
+            &mut tab,
+            0.4,
+            press(egui::pos2(300.0, 300.0), Modifiers::SHIFT),
+        );
+        run_frame(
+            &mut tab,
+            0.5,
+            vec![egui::Event::PointerMoved(egui::pos2(50.0, 50.0))],
+        );
+        run_frame(&mut tab, 0.6, release(egui::pos2(50.0, 50.0)));
+        assert_eq!(
+            tab.selected,
+            HashSet::from([
+                PathBuf::from(r"C:\root\a"),
+                PathBuf::from(r"C:\root\b"),
+                PathBuf::from(r"C:\root\c"),
+            ])
+        );
     }
 }

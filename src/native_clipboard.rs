@@ -648,8 +648,13 @@ fn clear_if_sequence(state: &mut WorkerState, ole_ready: bool, expected_sequence
     }
 }
 
-fn set_file_list_ole(paths: &[PathBuf], move_effect: bool) -> Result<IDataObject, String> {
+/// Construye el `IDataObject` OLE del Shell para una lista de rutas normalizadas.
+pub(crate) fn build_shell_data_object(paths: &[PathBuf]) -> Result<IDataObject, String> {
     use std::os::windows::ffi::OsStrExt;
+
+    if paths.is_empty() {
+        return Err("La lista de rutas está vacía.".to_owned());
+    }
 
     let mut owned_pidls = Vec::with_capacity(paths.len());
     let mut pidl_ptrs = Vec::with_capacity(paths.len());
@@ -677,6 +682,11 @@ fn set_file_list_ole(paths: &[PathBuf], move_effect: bool) -> Result<IDataObject
     // SAFETY: `array` es un objeto COM válido y devuelve un IDataObject con referencia propia.
     let data_object: IDataObject = unsafe { array.BindToHandler(None, &BHID_DataObject) }
         .map_err(|err| format!("No se pudo obtener el IDataObject del Shell: {err}"))?;
+    Ok(data_object)
+}
+
+fn set_file_list_ole(paths: &[PathBuf], move_effect: bool) -> Result<IDataObject, String> {
+    let data_object = build_shell_data_object(paths)?;
 
     let effect: u32 = if move_effect {
         DROPEFFECT_MOVE
@@ -1182,7 +1192,7 @@ fn write_virtual_file_contents(
     }
 }
 
-fn extract_virtual_files_from_data_object(
+pub(crate) fn extract_virtual_files_from_data_object(
     data_object: &IDataObject,
     target_dir: &Path,
 ) -> Result<usize, String> {

@@ -10,6 +10,7 @@ use eframe::egui::{
 use crate::app::YexApp;
 use crate::config::ViewMode;
 use crate::i18n::Lang;
+use crate::native_dnd::{DropTargetKind, ResolvedDropEffect};
 use crate::network;
 use crate::state::tab::TabLocation;
 use crate::ui::icons::{
@@ -17,6 +18,7 @@ use crate::ui::icons::{
     settings_button,
 };
 use crate::ui::theme::{border_color, surface_base, surface_raised, text_edit_bg};
+use crate::ui::views::{paint_drop_target, register_drop_zone};
 
 const FILTER_WIDTH: f32 = 240.0;
 const TITLEBAR_HEIGHT: f32 = 38.0;
@@ -74,6 +76,8 @@ impl YexApp {
         let raised = surface_raised(dark_mode);
         let border = border_color(dark_mode);
         let preview_visible = self.preview.visible;
+        let drop_target_state = self.drop_target_state.clone();
+        let dnd_hover = self.dnd_hover_snapshot.clone();
 
         let active_tab_id = self.active().id;
         let active_changed = ui.data_mut(|data| {
@@ -212,6 +216,21 @@ impl YexApp {
                                     &tooltip,
                                     lang,
                                 );
+                                let tab_drop_rect = tab_rect.intersect(tabs_rect);
+                                register_drop_zone(
+                                    &drop_target_state,
+                                    tab_drop_rect,
+                                    DropTargetKind::Tab { index, is_active },
+                                );
+                                if matches!(
+                                    &dnd_hover.hovered_kind,
+                                    Some(DropTargetKind::Tab {
+                                        index: hovered_index,
+                                        is_active: false,
+                                    }) if *hovered_index == index
+                                ) {
+                                    paint_drop_target(ui.painter(), tab_drop_rect);
+                                }
                                 if is_active {
                                     if active_changed && !tabs_rect.contains_rect(tab_rect) {
                                         response.scroll_to_me(Some(Align::Center));
@@ -549,6 +568,25 @@ impl YexApp {
                                                     );
                                                 }
                                                 let response = breadcrumb_pill(&mut child, label);
+                                                register_drop_zone(
+                                                    &drop_target_state,
+                                                    response.rect,
+                                                    DropTargetKind::Breadcrumb(path.clone()),
+                                                );
+                                                if dnd_hover.effect
+                                                    != ResolvedDropEffect::None
+                                                    && matches!(
+                                                        &dnd_hover.hovered_kind,
+                                                        Some(DropTargetKind::Breadcrumb(
+                                                            hovered
+                                                        )) if hovered == path
+                                                    )
+                                                {
+                                                    paint_drop_target(
+                                                        child.painter(),
+                                                        response.rect,
+                                                    );
+                                                }
                                                 if response.clicked() {
                                                     segment_clicked = true;
                                                     toolbar_action = Some(ToolbarAction::Navigate(
@@ -589,6 +627,27 @@ impl YexApp {
                                                     );
                                                 }
                                                 let response = breadcrumb_pill(&mut child, label);
+                                                if index != last_real_idx {
+                                                    register_drop_zone(
+                                                        &drop_target_state,
+                                                        response.rect,
+                                                        DropTargetKind::Breadcrumb(path.clone()),
+                                                    );
+                                                    if dnd_hover.effect
+                                                        != ResolvedDropEffect::None
+                                                        && matches!(
+                                                            &dnd_hover.hovered_kind,
+                                                            Some(DropTargetKind::Breadcrumb(
+                                                                hovered
+                                                            )) if hovered == path
+                                                        )
+                                                    {
+                                                        paint_drop_target(
+                                                            child.painter(),
+                                                            response.rect,
+                                                        );
+                                                    }
+                                                }
                                                 if response.clicked() {
                                                     segment_clicked = true;
                                                     if index == last_real_idx {

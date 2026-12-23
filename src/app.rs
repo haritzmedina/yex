@@ -21,6 +21,7 @@ use crate::integrations::{
     self, AvailableIntegrations, DetectedIntegrations, IntegrationAction, IntegrationMessage,
 };
 use crate::native_clipboard;
+use crate::native_dnd;
 use crate::network;
 use crate::palette::{PaletteAction, PaletteCategory, PaletteEntry};
 use crate::preview::{self, PreviewContent, PreviewData, PreviewMessage};
@@ -29,7 +30,8 @@ use crate::search::{self, SearchMessage, SearchTask};
 use crate::shell;
 use crate::state::clipboard::{ClipboardShortcut, FileClipboard, clipboard_shortcut_from_events};
 use crate::state::tab::{
-    ArchiveAction, ContextAction, SearchState, SortColumn, Tab, TabAction, TabLocation, TrashAction,
+    ArchiveAction, ContextAction, NavDirection, NavMode, SearchState, SortColumn, Tab, TabAction,
+    TabLocation, TrashAction,
 };
 use crate::taskbar::TransferTelemetry;
 use crate::thumbnails::ThumbnailCache;
@@ -44,7 +46,7 @@ use crate::ui::theme::{
     apply_theme, border_color, content_bg, detect_system_dark, effective_dark, surface_base,
 };
 use crate::ui::toolbar::ToolbarAction;
-use crate::ui::views::{DragPayload, pinned_key};
+use crate::ui::views::{NativeDragCandidate, pinned_key};
 use crate::undo::{self, UndoAction};
 use crate::updater::{self, UpdateInfo, UpdateMessage, UpdateStatus};
 use crate::util::{format_modified, format_size, path_is_within, same_path, user_home};
@@ -74,6 +76,12 @@ pub struct YexApp {
     pub(crate) network_poll_last: Option<Instant>,
     pub(crate) native_paste_down: bool,
     pub(crate) native_drag_active: bool,
+    pub(crate) drop_target_state: Arc<Mutex<native_dnd::DropTargetState>>,
+    _drop_target_guard: Option<native_dnd::NativeDropTargetGuard>,
+    pub(crate) native_drag_candidate: Option<NativeDragCandidate>,
+    pub(crate) pending_native_drag: Option<Vec<PathBuf>>,
+    pub(crate) resync_pointer_release: bool,
+    pub(crate) dnd_hover_snapshot: native_dnd::DragHoverSnapshot,
     pub(crate) dragging_tab: Option<usize>,
     pub(crate) tab_drag_delta: f32,
     pub(crate) quick_links: Vec<QuickLink>,
@@ -226,6 +234,12 @@ impl YexApp {
         let hwnd_raw = hwnd.unwrap_or(0);
         let titlebar_hit_test = win_frame::install(#[cfg(feature = "hidden-qa")] &ctx, hwnd_raw, dark_mode);
         let app_icon = load_app_icon_texture(&ctx);
+        let drop_target_state = Arc::new(Mutex::new(native_dnd::DropTargetState::new()));
+        let drop_target_guard = native_dnd::install_drop_target(
+            hwnd_raw,
+            ctx.clone(),
+            Arc::clone(&drop_target_state),
+        );
 
         let mut app = Self {
             #[cfg(feature = "hidden-qa")]
@@ -245,6 +259,12 @@ impl YexApp {
             network_poll_last: None,
             native_paste_down: false,
             native_drag_active: false,
+            drop_target_state,
+            _drop_target_guard: drop_target_guard,
+            native_drag_candidate: None,
+            pending_native_drag: None,
+            resync_pointer_release: false,
+            dnd_hover_snapshot: native_dnd::DragHoverSnapshot::default(),
             dragging_tab: None,
             tab_drag_delta: 0.0,
             quick_links,
@@ -3036,27 +3056,48 @@ impl YexApp {
                 self.undo_last();
             }
 
+            let active_tab = self.active_tab;
+            let now = Instant::now();
+            let prefix_active = self.tabs[active_tab].type_ahead_active(now);
             let typed = ctx.input(|input| {
                 if input.modifiers.ctrl || input.modifiers.alt || input.modifiers.command {
-                    String::new()
-                } else {
-                    input
-                        .events
-                        .iter()
-                        .filter_map(|event| {
-                            if let egui::Event::Text(text) = event {
-                                Some(text.as_str())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<String>()
+                    return String::new();
                 }
+                let mut out = String::new();
+                for event in &input.events {
+                    if let egui::Event::Text(text) = event {
+                        for ch in text.chars() {
+                            if ch.is_control() {
+                                continue;
+                            }
+                            if ch.is_whitespace() {
+                                if prefix_active || !out.is_empty() {
+                                    out.push(ch);
+                                }
+                            } else {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                }
+                out
             });
-            let typed: String = typed.chars().filter(|ch| ch.is_alphanumeric()).collect();
             if !typed.is_empty() {
-                let index = self.active_tab;
-                self.tabs[index].type_ahead(&typed);
+                self.tabs[active_tab].type_ahead(&typed);
+            }
+            let space_clean_modifiers = ctx.input(|input| {
+                !input.modifiers.shift && !input.modifiers.alt && !input.modifiers.ctrl
+            });
+            let ctrl_space =
+                ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Space));
+            let space = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space));
+            if ctrl_space
+                || (space
+                    && space_clean_modifiers
+                    && typed.is_empty()
+                    && !prefix_active)
+            {
+                self.tabs[active_tab].toggle_focus_selection();
             }
 
             let ctrl_v_consumed = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::V));
@@ -3067,17 +3108,14 @@ impl YexApp {
                 clipboard_shortcut = Some(ClipboardShortcut::Paste);
             }
 
+            // Alt+Arrow debe consumirse antes que la navegación sin modificadores:
+            // `consume_key` ignora Shift/Alt extra en su comparación lógica.
             let back = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowLeft));
             let forward = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowRight));
             let up = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowUp));
             let reload = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F5));
             let up_level =
                 ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Backspace));
-            let move_up = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
-            let move_down =
-                ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
-            let first = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Home));
-            let last = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::End));
             let select_all = ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::A));
             let clear_selection =
                 ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
@@ -3111,17 +3149,26 @@ impl YexApp {
             let active_tab = self.active_tab;
             let in_recycle_bin = self.tabs[active_tab].is_recycle_bin();
             let in_archive = self.tabs[active_tab].is_archive();
-            if move_up {
-                self.tabs[active_tab].move_selection(-1);
-            }
-            if move_down {
-                self.tabs[active_tab].move_selection(1);
-            }
-            if first {
-                self.tabs[active_tab].select_edge(false);
-            }
-            if last {
-                self.tabs[active_tab].select_edge(true);
+            let nav_keys = [
+                (Key::ArrowUp, NavDirection::Up),
+                (Key::ArrowDown, NavDirection::Down),
+                (Key::ArrowLeft, NavDirection::Left),
+                (Key::ArrowRight, NavDirection::Right),
+                (Key::Home, NavDirection::Home),
+                (Key::End, NavDirection::End),
+                (Key::PageUp, NavDirection::PageUp),
+                (Key::PageDown, NavDirection::PageDown),
+            ];
+            for (modifiers, mode) in [
+                (Modifiers::CTRL, NavMode::MoveFocusOnly),
+                (Modifiers::SHIFT, NavMode::ExtendRange),
+                (Modifiers::NONE, NavMode::Simple),
+            ] {
+                for (key, direction) in nav_keys {
+                    if ctx.input_mut(|input| input.consume_key(modifiers, key)) {
+                        self.tabs[active_tab].navigate(direction, mode);
+                    }
+                }
             }
             if select_all {
                 self.tabs[active_tab].select_all_visible();
@@ -5000,61 +5047,132 @@ impl YexApp {
         }
     }
 
-    fn maybe_start_native_drag(&mut self, frame: &eframe::Frame) {
-        if self.native_drag_active {
-            return;
-        }
-        let Some(payload) = egui::DragAndDrop::payload::<DragPayload>(&self.ctx) else {
-            return;
+    fn poll_native_drop_state(&mut self) {
+        let now = Instant::now();
+        let (pending_drops, spring_tab, spring_remaining, hover_snapshot) = {
+            let mut state = match self.drop_target_state.lock() {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let pending_drops = state.drain_drops();
+            let (spring_tab, spring_remaining) = state.take_spring_loaded_tab(now);
+            state.begin_frame(self.ctx.pixels_per_point());
+            let hover_snapshot = state.hover_snapshot();
+            (
+                pending_drops,
+                spring_tab,
+                spring_remaining,
+                hover_snapshot,
+            )
         };
-        let pointer_left_window = self.ctx.input(|input| {
-            input
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::PointerGone))
-                || input
-                    .pointer
-                    .interact_pos()
-                    .is_some_and(|position| !input.content_rect().contains(position))
-        });
-        let primary_down = self.ctx.input(|input| input.pointer.primary_down());
-        if !pointer_left_window || !primary_down {
-            return;
+
+        for pending in pending_drops {
+            match pending {
+                native_dnd::PendingDrop::Files {
+                    paths,
+                    target_dir,
+                    copy,
+                } => self.drop_paths(paths, target_dir, copy, false),
+                native_dnd::PendingDrop::Trash { paths } => self.delete_paths(paths, false),
+                native_dnd::PendingDrop::Virtual {
+                    marshaled,
+                    target_dir,
+                } => native_dnd::spawn_extract_virtual_drop(
+                    self.ctx.clone(),
+                    self.fs_tx.clone(),
+                    marshaled,
+                    target_dir,
+                ),
+            }
         }
 
-        let paths = payload.paths.clone();
-        if paths.is_empty() {
-            return;
+        if let Some(tab_index) = spring_tab
+            && tab_index < self.tabs.len()
+            && tab_index != self.active_tab
+        {
+            self.active_tab = tab_index;
+            self.thumbnails.cancel_pending();
+            self.sync_preview();
+            self.sync_file_watcher();
         }
-        egui::DragAndDrop::clear_payload(&self.ctx);
-        self.native_drag_active = true;
-        let ctx = self.ctx.clone();
-        let result = drag::start_drag(
-            frame,
-            drag::DragItem::Files(paths),
-            drag::Image::Raw(include_bytes!("../assets/drag-preview.png").to_vec()),
-            move |_result, _position| ctx.request_repaint(),
-            drag::Options {
-                mode: drag::DragMode::Copy,
-                ..Default::default()
-            },
-        );
-        self.native_drag_active = false;
-        if let Err(error) = result {
-            self.set_error(format!(
-                "No se pudo iniciar el arrastre hacia otra aplicación: {error}"
-            ));
+        if let Some(remaining) = spring_remaining {
+            self.ctx.request_repaint_after(remaining);
+        }
+        self.dnd_hover_snapshot = hover_snapshot;
+    }
+
+    fn start_pending_native_drag(&mut self) {
+        if let Some(paths) = self.pending_native_drag.take()
+            && !paths.is_empty()
+            && !self.native_drag_active
+        {
+            self.native_drag_active = true;
+            self.native_drag_candidate = None;
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.marquee = None;
+            }
+            egui::DragAndDrop::clear_payload(&self.ctx);
+            if let Err(err) = native_dnd::start_native_drag(&paths, self.dark_mode) {
+                self.set_error(format!("No se pudo iniciar el arrastre nativo: {err}"));
+            }
+            self.native_drag_active = false;
+            self.resync_pointer_release = true;
+            self.ctx.request_repaint();
+        }
+        if !self.ctx.input(|input| input.pointer.primary_down()) {
+            self.native_drag_candidate = None;
         }
     }
 }
 
 impl eframe::App for YexApp {
-    #[cfg(feature = "hidden-qa")]
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        #[cfg(feature = "hidden-qa")]
         crate::hidden_qa::feed(ctx, input, &mut self.qa_snapshot);
+
+        if self.resync_pointer_release {
+            self.resync_pointer_release = false;
+            let pos = input
+                .events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    egui::Event::PointerButton { pos, .. } => Some(*pos),
+                    egui::Event::PointerMoved(pos) => Some(*pos),
+                    _ => None,
+                })
+                .unwrap_or(egui::Pos2::ZERO);
+            let last_pointer_event = input.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton { pos, .. } => Some(Some(*pos)),
+                egui::Event::PointerMoved(pos) => Some(Some(*pos)),
+                egui::Event::PointerGone => Some(None),
+                _ => None,
+            });
+            let pointer_outside = match last_pointer_event {
+                Some(Some(last_pos)) => input
+                    .screen_rect
+                    .is_some_and(|rect| !rect.contains(last_pos)),
+                Some(None) => true,
+                None => ctx.input(|state| {
+                    let Some(last_pos) = state.pointer.latest_pos() else {
+                        return true;
+                    };
+                    !state.content_rect().contains(last_pos)
+                }),
+            };
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            });
+            if pointer_outside {
+                input.events.push(egui::Event::PointerGone);
+            }
+        }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let minimized = self
             .ctx
             .input(|input| input.viewport().minimized.unwrap_or(false));
@@ -5066,6 +5184,7 @@ impl eframe::App for YexApp {
             return;
         }
 
+        self.poll_native_drop_state();
         let overlay_before = self.overlay_open();
         self.poll_search_messages();
         self.poll_preview_messages();
@@ -5099,7 +5218,7 @@ impl eframe::App for YexApp {
             self.show_palette();
         }
         self.show_close_confirmation();
-        self.maybe_start_native_drag(frame);
+        self.start_pending_native_drag();
         if overlay_before && !self.overlay_open() {
             self.restore_view_focus();
         }
@@ -5118,6 +5237,25 @@ impl eframe::App for YexApp {
         self.persist_session();
         native_clipboard::flush_on_exit();
     }
+}
+
+/// Variantes heredadas del arrastre interno que se conservan en `TabAction`
+/// por compatibilidad de la API interna; el arrastre nativo ya no las produce.
+#[allow(dead_code)]
+fn retained_tab_drop_action_variants() -> [TabAction; 2] {
+    [
+        TabAction::Drop {
+            source_tab_id: 0,
+            paths: Vec::new(),
+            target_dir: PathBuf::new(),
+            copy: false,
+        },
+        TabAction::ExternalDrop {
+            paths: Vec::new(),
+            target_dir: PathBuf::new(),
+            copy: false,
+        },
+    ]
 }
 
 fn load_app_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
@@ -5922,6 +6060,12 @@ mod tests {
             network_poll_last: None,
             native_paste_down: false,
             native_drag_active: false,
+            drop_target_state: Arc::new(Mutex::new(native_dnd::DropTargetState::new())),
+            _drop_target_guard: None,
+            native_drag_candidate: None,
+            pending_native_drag: None,
+            resync_pointer_release: false,
+            dnd_hover_snapshot: native_dnd::DragHoverSnapshot::default(),
             dragging_tab: None,
             tab_drag_delta: 0.0,
             quick_links: Vec::new(),

@@ -209,7 +209,14 @@ pub fn feed(ctx: &egui::Context, input: &mut RawInput, snapshot: &mut Option<isi
                     8 => Key::Backspace,
                     13 => Key::Enter,
                     27 => Key::Escape,
+                    32 => Key::Space,
+                    33 => Key::PageUp,
+                    34 => Key::PageDown,
+                    35 => Key::End,
+                    36 => Key::Home,
+                    37 => Key::ArrowLeft,
                     38 => Key::ArrowUp,
+                    39 => Key::ArrowRight,
                     40 => Key::ArrowDown,
                     65 => Key::A,
                     67 => Key::C,
@@ -219,10 +226,11 @@ pub fn feed(ctx: &egui::Context, input: &mut RawInput, snapshot: &mut Option<isi
                     113 => Key::F2,
                     _ => panic!("unknown QA key: {value}"),
                 };
-                let modifiers = if value & 0x100 != 0 {
-                    ctrl
-                } else {
-                    Modifiers::NONE
+                let modifiers = Modifiers {
+                    ctrl: value & 0x100 != 0,
+                    command: value & 0x100 != 0,
+                    shift: value & 0x200 != 0,
+                    ..Modifiers::NONE
                 };
                 input.events.push(Event::ModifiersChanged(modifiers));
                 for pressed in [true, false] {
@@ -302,6 +310,16 @@ pub fn feed(ctx: &egui::Context, input: &mut RawInput, snapshot: &mut Option<isi
                     modifiers: Modifiers::NONE,
                 });
             }
+            9 | 10 => {
+                let pos = Pos2::new((value & 0xFFFF) as f32, ((value >> 16) & 0xFFFF) as f32);
+                input.events.push(Event::PointerMoved(pos));
+                input.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: code == 9,
+                    modifiers: Modifiers::NONE,
+                });
+            }
             _ => panic!("unknown QA message: {code}"),
         }
     }
@@ -364,6 +382,7 @@ pub fn publish(app: &YexApp, revision: isize) {
         "revision": revision, "labels": labels, "palette": palette, "file_input": file_input,
         "archive": tab.archive_location().map(|(_, path)| path), "trash": tab.is_recycle_bin(),
         "loading": tab.loading, "selection": tab.selected.len(), "bulk": app.bulk_rename.is_some(),
+        "focus_index": tab.focus_index,
         "selected_names": tab.selected.iter().filter_map(|path| path.file_name()).map(|name| name.to_string_lossy()).collect::<Vec<_>>(),
         "ctrl": ctx.input(|input| input.modifiers.ctrl),
         "properties": app.properties.as_ref().and_then(|state| state.multi.as_ref()).is_some(),

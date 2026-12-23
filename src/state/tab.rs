@@ -20,7 +20,104 @@ use crate::search;
 use crate::trash_bin::{TrashEntry, TrashSize};
 use crate::util::same_path;
 
-const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(800);
+const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(700);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ViewLayoutMetrics {
+    pub(crate) view_mode: ViewMode,
+    pub(crate) rows_per_page: usize,
+    pub(crate) rows_per_col: usize,
+    pub(crate) visible_cols: usize,
+    pub(crate) cols_per_row: usize,
+    pub(crate) visible_rows: usize,
+}
+
+impl Default for ViewLayoutMetrics {
+    fn default() -> Self {
+        Self {
+            view_mode: ViewMode::Details,
+            rows_per_page: 1,
+            rows_per_col: 1,
+            visible_cols: 1,
+            cols_per_row: 1,
+            visible_rows: 1,
+        }
+    }
+}
+
+impl ViewLayoutMetrics {
+    pub(crate) fn page_step(&self) -> usize {
+        match self.view_mode {
+            ViewMode::Details => self.rows_per_page.max(1),
+            ViewMode::List => {
+                let rows = self.rows_per_col.max(1);
+                (rows * self.visible_cols.max(1)).max(rows)
+            }
+            ViewMode::SmallIcons | ViewMode::LargeIcons | ViewMode::GiantIcons => {
+                let cols = self.cols_per_row.max(1);
+                (self.visible_rows.max(1) * cols).max(cols)
+            }
+        }
+    }
+
+    pub(crate) fn directional_delta(&self, dir: NavDirection) -> isize {
+        match self.view_mode {
+            ViewMode::Details => match dir {
+                NavDirection::Up | NavDirection::Left => -1,
+                NavDirection::Down | NavDirection::Right => 1,
+                NavDirection::Home
+                | NavDirection::End
+                | NavDirection::PageUp
+                | NavDirection::PageDown => 0,
+            },
+            ViewMode::List => {
+                let step = self.rows_per_col.max(1) as isize;
+                match dir {
+                    NavDirection::Up => -1,
+                    NavDirection::Down => 1,
+                    NavDirection::Left => -step,
+                    NavDirection::Right => step,
+                    NavDirection::Home
+                    | NavDirection::End
+                    | NavDirection::PageUp
+                    | NavDirection::PageDown => 0,
+                }
+            }
+            ViewMode::SmallIcons | ViewMode::LargeIcons | ViewMode::GiantIcons => {
+                let step = self.cols_per_row.max(1) as isize;
+                match dir {
+                    NavDirection::Left => -1,
+                    NavDirection::Right => 1,
+                    NavDirection::Up => -step,
+                    NavDirection::Down => step,
+                    NavDirection::Home
+                    | NavDirection::End
+                    | NavDirection::PageUp
+                    | NavDirection::PageDown => 0,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NavDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NavMode {
+    Simple,
+    ExtendRange,
+    MoveFocusOnly,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TabLocation {
@@ -199,11 +296,20 @@ pub(crate) struct SearchState {
     pub(crate) results: Vec<EntryInfo>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarqueeMode {
+    Replace,
+    Toggle,
+    Add,
+}
+
 pub(crate) struct Marquee {
-    pub(crate) start: egui::Pos2,
-    pub(crate) current: egui::Pos2,
+    pub(crate) start_content: egui::Pos2,
+    pub(crate) current_content: egui::Pos2,
+    pub(crate) start_screen: egui::Pos2,
     pub(crate) dragging: bool,
-    pub(crate) base: Option<HashSet<PathBuf>>,
+    pub(crate) mode: MarqueeMode,
+    pub(crate) base: HashSet<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -253,6 +359,9 @@ pub(crate) struct Tab {
     pub(crate) folders_first: bool,
     pub(crate) selected: HashSet<PathBuf>,
     pub(crate) anchor: Option<PathBuf>,
+    pub(crate) focus_index: Option<usize>,
+    pub(crate) selection_anchor: Option<usize>,
+    pub(crate) view_layout: ViewLayoutMetrics,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
     pub(crate) history: Vec<TabLocation>,
@@ -272,6 +381,7 @@ pub(crate) struct Tab {
     pub(crate) type_ahead_at: Option<Instant>,
     pub(crate) pending_select: Option<PathBuf>,
     pub(crate) marquee: Option<Marquee>,
+    pub(crate) pending_marquee_scroll: Option<egui::Vec2>,
     pub(crate) search: SearchState,
 }
 
@@ -305,6 +415,9 @@ impl Tab {
             folders_first: true,
             selected: HashSet::new(),
             anchor: None,
+            focus_index: None,
+            selection_anchor: None,
+            view_layout: ViewLayoutMetrics::default(),
             loading: false,
             error: None,
             history_index: 0,
@@ -323,6 +436,7 @@ impl Tab {
             type_ahead_at: None,
             pending_select: None,
             marquee: None,
+            pending_marquee_scroll: None,
             search: SearchState::default(),
         }
     }
@@ -349,6 +463,7 @@ impl Tab {
         self.archive_index = None;
         self.archive_entries.clear();
         self.archive_entries.shrink_to_fit();
+        self.pending_marquee_scroll = None;
     }
 
     pub(crate) fn set_archive_index(&mut self, index: Arc<ArchiveIndex>, inner_path: &str) {
@@ -419,6 +534,7 @@ impl Tab {
 
     /// Registra una nueva ubicación en el historial si `push_history` está activo.
     pub(crate) fn record_navigation(&mut self, location: &TabLocation, push_history: bool) {
+        self.pending_marquee_scroll = None;
         if self.history.is_empty() {
             self.history.push(location.clone());
             self.history_index = 0;
@@ -449,12 +565,14 @@ impl Tab {
 
     pub(crate) fn set_entries(&mut self, entries: Vec<EntryInfo>) {
         self.entries = entries;
+        self.pending_marquee_scroll = None;
         self.rebuild_order();
         self.rebuild_visible();
     }
 
     pub(crate) fn set_trash_entries(&mut self, entries: Vec<TrashEntry>) {
         self.trash_entries = entries;
+        self.pending_marquee_scroll = None;
         self.rebuild_order();
         self.rebuild_visible();
         self.prune_selection_to_visible();
@@ -473,9 +591,16 @@ impl Tab {
         let Some(entry) = entries.iter().find(|entry| same_path(&entry.path, &path)) else {
             return;
         };
+        let entry_path = entry.path.clone();
         self.selected.clear();
-        self.selected.insert(entry.path.clone());
-        self.anchor = Some(entry.path.clone());
+        self.selected.insert(entry_path.clone());
+        self.anchor = Some(entry_path.clone());
+        if let Some(position) = self.visible_position_for_key(&entry_path) {
+            self.sync_nav_to_position(position);
+        } else {
+            self.focus_index = None;
+            self.selection_anchor = None;
+        }
         self.scroll_to_selected = true;
     }
 
@@ -502,7 +627,10 @@ impl Tab {
         self.cancel_search();
         self.selected.clear();
         self.anchor = None;
+        self.focus_index = None;
+        self.selection_anchor = None;
         self.scroll_to_selected = false;
+        self.pending_marquee_scroll = None;
 
         if active {
             self.search = SearchState {
@@ -549,6 +677,46 @@ impl Tab {
                 .get(index)
                 .map(|entry| entry.name_lower.as_str())
         }
+    }
+
+    pub(crate) fn visible_position_for_key(&self, key: &Path) -> Option<usize> {
+        self.visible.iter().position(|&index| {
+            self.item_key_at(index)
+                .is_some_and(|candidate| candidate.as_path() == key)
+        })
+    }
+
+    pub(crate) fn focus_visible_position(&self) -> Option<usize> {
+        self.focus_index
+            .filter(|&position| position < self.visible.len())
+            .or_else(|| {
+                self.anchor
+                    .as_deref()
+                    .and_then(|anchor| self.visible_position_for_key(anchor))
+            })
+    }
+
+    fn clamp_nav_positions(&mut self) {
+        if self.visible.is_empty() {
+            self.focus_index = None;
+            self.selection_anchor = None;
+            return;
+        }
+        let last = self.visible.len() - 1;
+        self.focus_index = self.focus_index.map(|position| position.min(last));
+        self.selection_anchor = self.selection_anchor.map(|position| position.min(last));
+    }
+
+    fn sync_nav_to_position(&mut self, position: usize) {
+        self.focus_index = Some(position);
+        self.selection_anchor = Some(position);
+    }
+
+    pub(crate) fn type_ahead_active(&self, now: Instant) -> bool {
+        !self.type_ahead.is_empty()
+            && self
+                .type_ahead_at
+                .is_some_and(|last| now.saturating_duration_since(last) <= TYPE_AHEAD_TIMEOUT)
     }
 
     pub(crate) fn rebuild_order(&mut self) {
@@ -638,6 +806,7 @@ impl Tab {
                     }
                 }
             }
+            self.clamp_nav_positions();
             return;
         }
 
@@ -658,11 +827,13 @@ impl Tab {
                     }
                 }
             }
+            self.clamp_nav_positions();
             return;
         }
 
         if self.search.active {
             self.visible.extend(self.order.iter().copied());
+            self.clamp_nav_positions();
             return;
         }
 
@@ -683,6 +854,7 @@ impl Tab {
                 }
             }
         }
+        self.clamp_nav_positions();
     }
 
     pub(crate) fn apply_filter(&mut self) {
@@ -692,6 +864,7 @@ impl Tab {
 
         self.filter_lower = self.filter.to_lowercase();
         self.filter_glob = search::glob_matcher(self.filter.trim());
+        self.pending_marquee_scroll = None;
         self.rebuild_visible();
         self.prune_selection_to_visible();
     }
@@ -699,6 +872,8 @@ impl Tab {
     pub(crate) fn prune_selection_to_visible(&mut self) {
         if self.selected.is_empty() {
             self.anchor = None;
+            self.focus_index = None;
+            self.selection_anchor = None;
             return;
         }
 
@@ -709,13 +884,32 @@ impl Tab {
             .collect();
 
         self.selected.retain(|path| visible_paths.contains(path));
-        if self
+        if self.selected.is_empty() {
+            self.anchor = None;
+            self.focus_index = None;
+            self.selection_anchor = None;
+            return;
+        }
+
+        let anchor_selected = self
             .anchor
             .as_ref()
-            .is_some_and(|anchor| !self.selected.contains(anchor))
-        {
+            .is_some_and(|anchor| self.selected.contains(anchor));
+        if !anchor_selected {
             self.anchor = None;
         }
+        let anchor_position = if anchor_selected {
+            self.anchor
+                .as_deref()
+                .and_then(|anchor| self.visible_position_for_key(anchor))
+        } else {
+            None
+        };
+        self.selection_anchor = anchor_position;
+        self.focus_index = match self.focus_index {
+            Some(position) if position < self.visible.len() => Some(position),
+            _ => anchor_position,
+        };
     }
 
     pub(crate) fn set_sort(&mut self, column: SortColumn) {
@@ -763,45 +957,52 @@ impl Tab {
         };
 
         if modifiers.shift {
-            if let Some(anchor) = self.anchor.clone()
-                && let Some(anchor_position) = self
-                    .visible
-                    .iter()
-                    .position(|&index| self.item_key_at(index) == Some(&anchor))
-            {
-                let (start, end) = if anchor_position <= visible_position {
-                    (anchor_position, visible_position)
-                } else {
-                    (visible_position, anchor_position)
-                };
+            let anchor_position = self
+                .selection_anchor
+                .filter(|&position| position < self.visible.len())
+                .or_else(|| {
+                    self.anchor
+                        .as_deref()
+                        .and_then(|anchor| self.visible_position_for_key(anchor))
+                })
+                .unwrap_or(visible_position);
+            let (start, end) = if anchor_position <= visible_position {
+                (anchor_position, visible_position)
+            } else {
+                (visible_position, anchor_position)
+            };
 
-                let keys: Vec<PathBuf> = self.visible[start..=end]
-                    .iter()
-                    .filter_map(|&index| self.item_key_at(index).cloned())
-                    .collect();
-                self.selected.clear();
-                self.selected.extend(keys);
-                return;
-            }
-
+            let keys: Vec<PathBuf> = self.visible[start..=end]
+                .iter()
+                .filter_map(|&index| self.item_key_at(index).cloned())
+                .collect();
             self.selected.clear();
-            self.selected.insert(path.clone());
-            self.anchor = Some(path);
+            self.selected.extend(keys);
+            self.anchor = self
+                .visible
+                .get(anchor_position)
+                .and_then(|&index| self.item_key_at(index).cloned());
+            self.selection_anchor = Some(anchor_position);
+            self.focus_index = Some(visible_position);
         } else if modifiers.ctrl {
             if !self.selected.remove(&path) {
                 self.selected.insert(path.clone());
             }
             self.anchor = Some(path);
+            self.sync_nav_to_position(visible_position);
         } else {
             self.selected.clear();
             self.selected.insert(path.clone());
             self.anchor = Some(path);
+            self.sync_nav_to_position(visible_position);
         }
     }
 
     pub(crate) fn clear_selection(&mut self) {
         self.selected.clear();
         self.anchor = None;
+        self.focus_index = None;
+        self.selection_anchor = None;
     }
 
     pub(crate) fn activate_row(&mut self, visible_position: usize) -> Option<TabAction> {
@@ -817,6 +1018,7 @@ impl Tab {
             self.selected.clear();
             self.selected.insert(vpath.clone());
             self.anchor = Some(vpath);
+            self.sync_nav_to_position(visible_position);
             return Some(TabAction::Archive(if is_dir {
                 ArchiveAction::EnterDir(inner)
             } else {
@@ -835,20 +1037,18 @@ impl Tab {
         self.selected.clear();
         self.selected.insert(path.clone());
         self.anchor = Some(path.clone());
+        self.sync_nav_to_position(visible_position);
 
         Some(TabAction::Open { path, is_dir })
     }
 
+    #[cfg(test)]
     pub(crate) fn move_selection(&mut self, delta: isize) {
         if self.visible.is_empty() {
             return;
         }
 
-        let current_position = self.anchor.as_ref().and_then(|anchor| {
-            self.visible
-                .iter()
-                .position(|&index| self.item_key_at(index) == Some(anchor))
-        });
+        let current_position = self.focus_visible_position();
 
         let new_position = match current_position {
             Some(position) => {
@@ -870,9 +1070,11 @@ impl Tab {
         self.selected.clear();
         self.selected.insert(path.clone());
         self.anchor = Some(path);
+        self.sync_nav_to_position(new_position);
         self.scroll_to_selected = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn select_edge(&mut self, last: bool) {
         if self.visible.is_empty() {
             return;
@@ -886,6 +1088,7 @@ impl Tab {
         self.selected.clear();
         self.selected.insert(path.clone());
         self.anchor = Some(path);
+        self.sync_nav_to_position(position);
         self.scroll_to_selected = true;
     }
 
@@ -902,13 +1105,18 @@ impl Tab {
         self.selected.clear();
         self.selected.extend(keys.iter().cloned());
 
-        let anchor_is_visible = self
+        let anchor_key = self
             .anchor
             .as_ref()
-            .is_some_and(|anchor| self.selected.contains(anchor));
-        if !anchor_is_visible && let Some(first) = keys.first() {
-            self.anchor = Some(first.clone());
-        }
+            .filter(|anchor| self.selected.contains(*anchor))
+            .cloned()
+            .or_else(|| keys.first().cloned());
+        self.anchor = anchor_key.clone();
+        let anchor_position = anchor_key
+            .as_deref()
+            .and_then(|anchor| self.visible_position_for_key(anchor))
+            .unwrap_or(0);
+        self.sync_nav_to_position(anchor_position);
     }
 
     pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
@@ -944,13 +1152,10 @@ impl Tab {
         if !self.is_archive() || self.selected.len() != 1 {
             return None;
         }
-        let anchor = self
-            .anchor
-            .as_ref()
-            .filter(|anchor| self.selected.contains(*anchor))?;
+        let selected_key = self.selected.iter().next()?;
         self.archive_entries
             .iter()
-            .find(|entry| &entry.virtual_path == anchor)
+            .find(|entry| &entry.virtual_path == selected_key)
     }
 
     pub(crate) fn selected_trash_items(&self) -> Vec<TrashItem> {
@@ -972,32 +1177,155 @@ impl Tab {
         if self.is_recycle_bin() || self.is_archive() {
             return None;
         }
-        let anchor = self
+        if let Some(anchor) = self
             .anchor
             .as_ref()
-            .filter(|anchor| self.selected.contains(*anchor))?;
-        self.active_entries()
-            .iter()
-            .find(|entry| &entry.path == anchor)
+            .filter(|anchor| self.selected.contains(*anchor))
+            && let Some(entry) = self
+                .active_entries()
+                .iter()
+                .find(|entry| &entry.path == anchor)
+        {
+            return Some(entry);
+        }
+        if self.selected.len() == 1 {
+            let selected_key = self.selected.iter().next()?;
+            return self
+                .active_entries()
+                .iter()
+                .find(|entry| &entry.path == selected_key);
+        }
+        None
     }
 
     pub(crate) fn single_selection_path(&self) -> Option<PathBuf> {
         if self.is_recycle_bin() || self.is_archive() || self.selected.len() != 1 {
             return None;
         }
-        self.anchor
-            .as_ref()
-            .filter(|anchor| self.selected.contains(*anchor))
-            .cloned()
+        self.selected.iter().next().cloned()
+    }
+
+    pub(crate) fn navigate(&mut self, dir: NavDirection, mode: NavMode) {
+        self.pending_marquee_scroll = None;
+        let len = self.visible.len();
+        if len == 0 {
+            return;
+        }
+        let last = len - 1;
+        let current = self.focus_index.filter(|&position| position < len);
+        let target_pos = match dir {
+            NavDirection::Home => 0,
+            NavDirection::End => last,
+            NavDirection::PageUp => {
+                let step = self.view_layout.page_step().max(1);
+                current.map_or(0, |position| position.saturating_sub(step))
+            }
+            NavDirection::PageDown => {
+                let step = self.view_layout.page_step().max(1);
+                current.map_or_else(|| step.min(last), |position| position.saturating_add(step).min(last))
+            }
+            NavDirection::Up | NavDirection::Down | NavDirection::Left | NavDirection::Right => {
+                let delta = self.view_layout.directional_delta(dir);
+                match current {
+                    Some(position) => {
+                        (position as isize + delta).clamp(0, last as isize) as usize
+                    }
+                    None => {
+                        if delta >= 0 {
+                            0
+                        } else {
+                            last
+                        }
+                    }
+                }
+            }
+        };
+
+        match mode {
+            NavMode::Simple => {
+                let Some(key) = self
+                    .visible
+                    .get(target_pos)
+                    .and_then(|&index| self.item_key_at(index).cloned())
+                else {
+                    return;
+                };
+                self.selected.clear();
+                self.selected.insert(key.clone());
+                self.anchor = Some(key);
+                self.sync_nav_to_position(target_pos);
+                self.scroll_to_selected = true;
+            }
+            NavMode::ExtendRange => {
+                let anchor_pos = self
+                    .selection_anchor
+                    .filter(|&position| position < len)
+                    .or(current)
+                    .or_else(|| {
+                        self.anchor
+                            .as_deref()
+                            .and_then(|anchor| self.visible_position_for_key(anchor))
+                    })
+                    .unwrap_or(0);
+                self.selection_anchor = Some(anchor_pos);
+                self.focus_index = Some(target_pos);
+                let start = anchor_pos.min(target_pos);
+                let end = anchor_pos.max(target_pos);
+                let keys: Vec<PathBuf> = self.visible[start..=end]
+                    .iter()
+                    .filter_map(|&index| self.item_key_at(index).cloned())
+                    .collect();
+                self.selected.clear();
+                self.selected.extend(keys);
+                self.anchor = self
+                    .visible
+                    .get(anchor_pos)
+                    .and_then(|&index| self.item_key_at(index).cloned());
+                self.scroll_to_selected = true;
+            }
+            NavMode::MoveFocusOnly => {
+                self.focus_index = Some(target_pos);
+                self.scroll_to_selected = true;
+            }
+        }
+    }
+
+    pub(crate) fn toggle_focus_selection(&mut self) {
+        if self.visible.is_empty() {
+            return;
+        }
+        let position = self
+            .focus_index
+            .unwrap_or(0)
+            .min(self.visible.len() - 1);
+        self.focus_index = Some(position);
+        self.selection_anchor = Some(position);
+        let Some(key) = self
+            .visible
+            .get(position)
+            .and_then(|&index| self.item_key_at(index).cloned())
+        else {
+            return;
+        };
+        if self.selected.remove(&key) {
+            self.anchor = None;
+        } else {
+            self.selected.insert(key.clone());
+            self.anchor = Some(key);
+        }
+        self.scroll_to_selected = true;
     }
 
     /// Selecciona el primer elemento que empieza por el texto tecleado. Si se
     /// repite la misma letra, avanza al siguiente elemento con esa inicial.
     pub(crate) fn type_ahead(&mut self, text: &str) -> bool {
-        let now = Instant::now();
+        self.type_ahead_at(text, Instant::now())
+    }
+
+    pub(crate) fn type_ahead_at(&mut self, text: &str, now: Instant) -> bool {
         let expired = self
             .type_ahead_at
-            .is_none_or(|last| now.duration_since(last) > TYPE_AHEAD_TIMEOUT);
+            .is_none_or(|last| now.saturating_duration_since(last) > TYPE_AHEAD_TIMEOUT);
         if expired {
             self.type_ahead.clear();
         }
@@ -1016,11 +1344,14 @@ impl Tab {
             self.type_ahead.clone()
         };
 
-        let current_position = self.anchor.as_ref().and_then(|anchor| {
-            self.visible
-                .iter()
-                .position(|&index| self.item_key_at(index) == Some(anchor))
-        });
+        let current_position = self
+            .focus_index
+            .filter(|&position| position < self.visible.len())
+            .or_else(|| {
+                self.anchor
+                    .as_ref()
+                    .and_then(|anchor| self.visible_position_for_key(anchor))
+            });
         let matches: Vec<(usize, PathBuf)> = self
             .visible
             .iter()
@@ -1053,6 +1384,7 @@ impl Tab {
         self.selected.clear();
         self.selected.insert(chosen.1.clone());
         self.anchor = Some(chosen.1.clone());
+        self.sync_nav_to_position(chosen.0);
         self.scroll_to_selected = true;
         true
     }
@@ -1496,5 +1828,305 @@ mod tests {
         assert_eq!(tab.selected_trash_items().len(), 1);
         tab.select_row(2, Modifiers::CTRL);
         assert_eq!(tab.selected_trash_items().len(), 2);
+    }
+
+    fn numbered_tab(count: usize) -> Tab {
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        tab.set_entries(
+            (0..count)
+                .map(|index| entry(&format!("item_{index:02}.txt")))
+                .collect(),
+        );
+        tab
+    }
+
+    fn selected_positions(tab: &Tab) -> Vec<usize> {
+        let mut positions: Vec<usize> = tab
+            .visible
+            .iter()
+            .enumerate()
+            .filter_map(|(position, &index)| {
+                let key = tab.item_key_at(index)?;
+                tab.selected.contains(key).then_some(position)
+            })
+            .collect();
+        positions.sort_unstable();
+        positions
+    }
+
+    #[test]
+    fn page_navigation_details_clamps_to_visible_bounds() {
+        let mut tab = numbered_tab(20);
+        tab.view_layout.rows_per_page = 5;
+
+        tab.navigate(NavDirection::PageUp, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(0));
+
+        tab.focus_index = None;
+        tab.navigate(NavDirection::PageDown, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(5));
+
+        tab.navigate(NavDirection::End, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(19));
+        tab.navigate(NavDirection::PageDown, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(19));
+
+        tab.navigate(NavDirection::PageUp, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(14));
+        for _ in 0..10 {
+            tab.navigate(NavDirection::PageUp, NavMode::Simple);
+        }
+        assert_eq!(tab.focus_index, Some(0));
+        assert_eq!(selected_positions(&tab), vec![0]);
+    }
+
+    #[test]
+    fn page_navigation_list_uses_visible_columns_and_clamps() {
+        let mut tab = numbered_tab(30);
+        tab.view_layout = ViewLayoutMetrics {
+            view_mode: ViewMode::List,
+            rows_per_col: 4,
+            visible_cols: 3,
+            ..ViewLayoutMetrics::default()
+        };
+        assert_eq!(tab.view_layout.page_step(), 12);
+
+        tab.navigate(NavDirection::PageDown, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(12));
+
+        tab.navigate(NavDirection::End, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(29));
+        tab.navigate(NavDirection::PageDown, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(29));
+
+        tab.navigate(NavDirection::PageUp, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(17));
+        tab.navigate(NavDirection::PageUp, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(5));
+        tab.navigate(NavDirection::PageUp, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(0));
+        tab.navigate(NavDirection::PageUp, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(0));
+    }
+
+    #[test]
+    fn page_navigation_large_icons_uses_visible_rows_and_clamps() {
+        let mut tab = numbered_tab(50);
+        tab.view_layout = ViewLayoutMetrics {
+            view_mode: ViewMode::LargeIcons,
+            cols_per_row: 6,
+            visible_rows: 3,
+            ..ViewLayoutMetrics::default()
+        };
+        assert_eq!(tab.view_layout.page_step(), 18);
+
+        tab.navigate(NavDirection::PageDown, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(18));
+
+        tab.navigate(NavDirection::End, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(49));
+        tab.navigate(NavDirection::PageDown, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(49));
+
+        tab.navigate(NavDirection::PageUp, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(31));
+        tab.navigate(NavDirection::PageUp, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(13));
+        tab.navigate(NavDirection::PageUp, NavMode::Simple);
+        assert_eq!(tab.focus_index, Some(0));
+    }
+
+    #[test]
+    fn shift_navigation_extends_from_anchor_and_reverses_on_crossing() {
+        let mut tab = numbered_tab(8);
+        tab.view_layout.rows_per_page = 2;
+        tab.select_row(2, Modifiers::NONE);
+
+        tab.navigate(NavDirection::Down, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(3));
+        assert_eq!(tab.selection_anchor, Some(2));
+        assert_eq!(selected_positions(&tab), vec![2, 3]);
+
+        tab.navigate(NavDirection::Down, NavMode::ExtendRange);
+        assert_eq!(selected_positions(&tab), vec![2, 3, 4]);
+
+        // Cruzar el ancla hacia arriba reduce el rango sin mover el ancla.
+        tab.navigate(NavDirection::Up, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(3));
+        assert_eq!(selected_positions(&tab), vec![2, 3]);
+        tab.navigate(NavDirection::Up, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(2));
+        assert_eq!(selected_positions(&tab), vec![2]);
+        tab.navigate(NavDirection::Up, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(1));
+        assert_eq!(tab.selection_anchor, Some(2));
+        assert_eq!(selected_positions(&tab), vec![1, 2]);
+
+        // Left/Right en Details mueven una posición y mantienen el ancla.
+        tab.navigate(NavDirection::Left, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(0));
+        assert_eq!(selected_positions(&tab), vec![0, 1, 2]);
+        tab.navigate(NavDirection::Right, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(1));
+        assert_eq!(selected_positions(&tab), vec![1, 2]);
+
+        tab.navigate(NavDirection::End, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(7));
+        assert_eq!(tab.selection_anchor, Some(2));
+        assert_eq!(selected_positions(&tab), vec![2, 3, 4, 5, 6, 7]);
+
+        tab.navigate(NavDirection::Home, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(0));
+        assert_eq!(selected_positions(&tab), vec![0, 1, 2]);
+
+        tab.navigate(NavDirection::PageDown, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(2));
+        assert_eq!(selected_positions(&tab), vec![2]);
+
+        tab.navigate(NavDirection::PageUp, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(0));
+        assert_eq!(selected_positions(&tab), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn shift_navigation_uses_grid_deltas_in_icons_view() {
+        let mut tab = numbered_tab(20);
+        tab.view_layout = ViewLayoutMetrics {
+            view_mode: ViewMode::LargeIcons,
+            cols_per_row: 5,
+            visible_rows: 2,
+            ..ViewLayoutMetrics::default()
+        };
+        tab.select_row(4, Modifiers::NONE);
+
+        tab.navigate(NavDirection::Down, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(9));
+        assert_eq!(selected_positions(&tab), (4..=9).collect::<Vec<_>>());
+
+        tab.navigate(NavDirection::Up, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(4));
+        assert_eq!(selected_positions(&tab), vec![4]);
+
+        tab.navigate(NavDirection::Left, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(3));
+        assert_eq!(selected_positions(&tab), vec![3, 4]);
+        tab.navigate(NavDirection::Right, NavMode::ExtendRange);
+        assert_eq!(tab.focus_index, Some(4));
+        assert_eq!(selected_positions(&tab), vec![4]);
+    }
+
+    #[test]
+    fn ctrl_navigation_moves_focus_only_and_space_toggles_discontiguous_selection() {
+        let mut tab = numbered_tab(6);
+        tab.select_row(1, Modifiers::NONE);
+
+        tab.navigate(NavDirection::Down, NavMode::MoveFocusOnly);
+        tab.navigate(NavDirection::Down, NavMode::MoveFocusOnly);
+        assert_eq!(tab.focus_index, Some(3));
+        assert_eq!(tab.selection_anchor, Some(1));
+        assert_eq!(selected_positions(&tab), vec![1]);
+
+        tab.toggle_focus_selection();
+        assert_eq!(tab.focus_index, Some(3));
+        assert_eq!(tab.selection_anchor, Some(3));
+        assert_eq!(selected_positions(&tab), vec![1, 3]);
+
+        tab.navigate(NavDirection::Down, NavMode::MoveFocusOnly);
+        assert_eq!(tab.focus_index, Some(4));
+        assert_eq!(selected_positions(&tab), vec![1, 3]);
+        tab.toggle_focus_selection();
+        assert_eq!(selected_positions(&tab), vec![1, 3, 4]);
+
+        tab.navigate(NavDirection::Up, NavMode::MoveFocusOnly);
+        tab.toggle_focus_selection();
+        assert_eq!(tab.focus_index, Some(3));
+        assert_eq!(selected_positions(&tab), vec![1, 4]);
+    }
+
+    #[test]
+    fn single_selection_helpers_resolve_unique_item_when_anchor_differs() {
+        let mut tab = numbered_tab(4);
+        tab.select_row(0, Modifiers::NONE);
+        tab.select_row(1, Modifiers::CTRL);
+        tab.select_row(0, Modifiers::CTRL);
+
+        assert_eq!(tab.selected.len(), 1);
+        assert_eq!(
+            tab.single_selection_path(),
+            Some(PathBuf::from(r"C:\root\item_01.txt"))
+        );
+        assert_eq!(
+            tab.selected_entry().map(|entry| entry.path.as_path()),
+            Some(Path::new(r"C:\root\item_01.txt"))
+        );
+    }
+
+    #[test]
+    fn legacy_move_selection_and_select_edge_sync_navigation_state() {
+        let mut tab = numbered_tab(4);
+        tab.move_selection(1);
+        assert_eq!(tab.focus_index, Some(0));
+        assert_eq!(tab.selection_anchor, Some(0));
+        assert_eq!(selected_positions(&tab), vec![0]);
+
+        tab.move_selection(1);
+        assert_eq!(tab.focus_index, Some(1));
+        assert_eq!(tab.selection_anchor, Some(1));
+        assert_eq!(selected_positions(&tab), vec![1]);
+
+        tab.select_edge(true);
+        assert_eq!(tab.focus_index, Some(3));
+        assert_eq!(tab.selection_anchor, Some(3));
+        assert_eq!(selected_positions(&tab), vec![3]);
+        tab.select_edge(false);
+        assert_eq!(tab.focus_index, Some(0));
+        assert_eq!(selected_positions(&tab), vec![0]);
+    }
+
+    #[test]
+    fn type_ahead_at_handles_prefix_timeout_cycle_and_case() {
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        tab.set_entries(vec![
+            entry("alpha.txt"),
+            entry("alpes.txt"),
+            entry("bravo.txt"),
+            entry("bueno.txt"),
+            entry("otro.txt"),
+        ]);
+        let start = Instant::now();
+
+        assert!(tab.type_ahead_at("AL", start));
+        assert_eq!(
+            tab.single_selection_path(),
+            Some(PathBuf::from(r"C:\root\alpes.txt"))
+        );
+        assert_eq!(tab.focus_index, Some(0));
+        assert_eq!(tab.selection_anchor, Some(0));
+
+        let after_timeout = start + Duration::from_millis(701);
+        assert!(tab.type_ahead_at("ot", after_timeout));
+        assert_eq!(
+            tab.single_selection_path(),
+            Some(PathBuf::from(r"C:\root\otro.txt"))
+        );
+
+        tab.type_ahead.clear();
+        tab.type_ahead_at = None;
+        let cycle_start = Instant::now();
+        assert!(tab.type_ahead_at("b", cycle_start));
+        assert_eq!(
+            tab.single_selection_path(),
+            Some(PathBuf::from(r"C:\root\bravo.txt"))
+        );
+        assert!(tab.type_ahead_at("B", cycle_start + Duration::from_millis(100)));
+        assert_eq!(
+            tab.single_selection_path(),
+            Some(PathBuf::from(r"C:\root\bueno.txt"))
+        );
+        assert!(tab.type_ahead_at("b", cycle_start + Duration::from_millis(200)));
+        assert_eq!(
+            tab.single_selection_path(),
+            Some(PathBuf::from(r"C:\root\bravo.txt"))
+        );
     }
 }
