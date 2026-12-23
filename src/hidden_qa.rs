@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, mpsc};
 
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, RawInput};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::app::YexApp;
@@ -10,11 +11,118 @@ use crate::ui::modals::Dialog;
 
 pub const MESSAGE: u32 = 0x8000 + 0x79;
 static QA: OnceLock<Qa> = OnceLock::new();
+static DEMO: OnceLock<Option<DemoFixture>> = OnceLock::new();
 
 struct Qa {
     root: PathBuf,
     input: Mutex<VecDeque<(usize, isize)>>,
     report: mpsc::Sender<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct DemoDrive {
+    path: PathBuf,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    total_space: u64,
+    #[serde(default)]
+    available_space: u64,
+    #[serde(default)]
+    remote: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct DemoPathAlias {
+    from: String,
+    to: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct DemoFixture {
+    #[serde(default)]
+    drives: Vec<DemoDrive>,
+    #[serde(default)]
+    path_alias: Option<DemoPathAlias>,
+}
+
+fn demo() -> Option<&'static DemoFixture> {
+    DEMO.get_or_init(|| {
+        let qa = QA.get()?;
+        let path = qa.root.join("demo.json");
+        let bytes = std::fs::read(&path).ok()?;
+        match serde_json::from_slice::<DemoFixture>(&bytes) {
+            Ok(fixture) => Some(fixture),
+            Err(error) => {
+                eprintln!(
+                    "yex QA: demo.json inválido en «{}»: {error}",
+                    path.display()
+                );
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Unidades sintéticas declaradas en `demo.json` del escritorio oculto de QA.
+pub fn demo_drives() -> Option<Vec<crate::fs_ops::DriveInfo>> {
+    let fixture = demo()?;
+    if fixture.drives.is_empty() {
+        return None;
+    }
+    Some(
+        fixture
+            .drives
+            .iter()
+            .map(|drive| crate::fs_ops::DriveInfo {
+                path: drive.path.clone(),
+                label: drive.label.clone(),
+                total_space: drive.total_space,
+                available_space: drive.available_space,
+                remote: drive.remote,
+            })
+            .collect(),
+    )
+}
+
+fn replace_path_prefix(path: &Path, from: &str, to: &str) -> Option<PathBuf> {
+    let from = from.trim_end_matches(['\\', '/']);
+    let to = to.trim_end_matches(['\\', '/']);
+    if from.is_empty() {
+        return None;
+    }
+    let original = path.to_string_lossy();
+    let trimmed = original.trim_end_matches(['\\', '/']);
+    if trimmed.len() < from.len() {
+        return None;
+    }
+    let candidate = trimmed.get(..from.len())?;
+    if !candidate.eq_ignore_ascii_case(from) {
+        return None;
+    }
+    let remainder = &trimmed[from.len()..];
+    if !remainder.is_empty() && !remainder.starts_with(['\\', '/']) {
+        return None;
+    }
+    let replacement = format!("{to}{remainder}");
+    Some(PathBuf::from(replacement))
+}
+
+/// Reemplaza el prefijo `path_alias.from` por `path_alias.to` sólo para mostrar rutas.
+pub fn remap_display_path(path: &Path) -> PathBuf {
+    let Some(alias) = demo().and_then(|fixture| fixture.path_alias.as_ref()) else {
+        return path.to_path_buf();
+    };
+    replace_path_prefix(path, &alias.from, &alias.to).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Invierte `path_alias` al interpretar una ruta ficticia escrita en la barra de direcciones.
+pub fn remap_input_path(path: &Path) -> PathBuf {
+    let Some(alias) = demo().and_then(|fixture| fixture.path_alias.as_ref()) else {
+        return path.to_path_buf();
+    };
+    replace_path_prefix(path, &alias.to, &alias.from).unwrap_or_else(|| path.to_path_buf())
 }
 
 pub fn start(path: &Path) {
@@ -84,6 +192,9 @@ pub fn enqueue(code: usize, value: isize) -> bool {
 
 pub fn feed(ctx: &egui::Context, input: &mut RawInput, snapshot: &mut Option<isize>) {
     let Some(qa) = QA.get() else { return };
+    if demo().is_some() {
+        ctx.set_pixels_per_point(1.0);
+    }
     input.focused = true;
     for (code, value) in qa.input.lock().unwrap().drain(..) {
         let ctrl = Modifiers {
@@ -181,6 +292,15 @@ pub fn feed(ctx: &egui::Context, input: &mut RawInput, snapshot: &mut Option<isi
                         });
                     }),
                 ));
+            }
+            8 => {
+                input.events.push(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, value as f32),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                });
             }
             _ => panic!("unknown QA message: {code}"),
         }

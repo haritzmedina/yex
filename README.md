@@ -6,8 +6,6 @@
 
 **Fast, native, lightweight file explorer for Windows written in Rust**
 
-**Current release: v1.4.1**
-
 [![GitHub Release](https://img.shields.io/github/v/release/haritzmedina/yex?style=flat-square&color=0a84ff)](https://github.com/haritzmedina/yex/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square&logo=windows)](https://github.com/haritzmedina/yex/releases/latest)
@@ -22,14 +20,13 @@
 
 </div>
 
-## What's New in v1.4.1
+## Capabilities & Integrations
 
-- **Five view modes:** **Detalles** (Details), **Lista** (List), **Iconos pequeños** (Small icons), **Iconos grandes** (Large icons), and **Iconos gigantes** (Giant icons), with zoom via `Ctrl` + mouse wheel, `Ctrl++`, and `Ctrl+-`.
-- **Resizable Details columns:** drag column borders to resize, double-click a separator to auto-fit, and persist widths in `[column_widths]`; reset from Settings, the column menu, or `Ctrl+K`.
-- **Native thumbnails:** Windows Shell `IShellItemImageFactory` thumbnails for videos, documents, and extra image formats up to `256 px`, alongside fast direct decoding for PNG/JPEG/WebP.
-- **Revamped `Ctrl+K` palette:** explicit, non-ambiguous commands (show/hide, enable/disable) plus direct shortcuts to the five Settings sections.
-- **Bidirectional OLE clipboard:** compatible with Windows Explorer and Remote Desktop (RDP), including virtual files and the delete-on-paste protocol (`Preferred DropEffect` / `Performed DropEffect` / `Paste Succeeded`), with clipboard flushed on exit.
-- **Windows integration & DPI:** *Open in Windows Explorer* context action for a selected folder or folder background, Per-Monitor V2 DPI support across multi-monitor setups, and an opt-in default folder explorer using per-user `HKCU` keys only (available in the standard installer and portable builds; **disabled in Microsoft Store / MSIX**).
+- **Views & navigation:** five view modes (**Detalles**, **Lista**, **Iconos pequeños**, **Iconos grandes**, **Iconos gigantes**), zoom with `Ctrl` + mouse wheel or `Ctrl++` / `Ctrl+-`, resizable and auto-fit Details columns, titlebar tabs, and native video/document thumbnails up to `256 px`. See the [Views, Zoom & Columns](docs/guide.md#views-zoom--columns) guide.
+- **Fast everyday workflows:** `Ctrl+K` command palette with explicit commands, Settings shortcuts, and contextual actions; filtering (`Ctrl+F` / `F3`) and recursive search (`Ctrl+Shift+F`); bulk rename with live preview (`F2`); built-in Properties with streaming SHA-256 (`Alt+Enter`); preview pane (`Alt+P`); virtual `.zip` browsing; and Recycle Bin management.
+- **Windows-first integration:** PowerShell/CMD and Windows Terminal profiles, bidirectional OLE clipboard with Windows Explorer and Remote Desktop (RDP), Quick Access pin sync, SMB/UNC network shares, Per-Monitor V2 DPI support, and an opt-in default folder explorer for the standard installer and portable builds (per-user `HKCU` keys only; **disabled in Microsoft Store / MSIX**).
+- **Built-in app integrations (zero setup):** auto-detected 7-Zip, Visual Studio Code, Notepad++ (with `notepad.exe` fallback), VLC, Windows Defender, Google Drive, and terminals.
+- **Custom integrations in `config.toml`:** declare `[[custom_integrations]]` (`executable`, `terminal`, or `uri`) for your own tools and AI agents, group them into context submenus, surface them in `Ctrl+K`, and manage them from **Settings → Integrations**. See [Custom Integrations & AI Setup](docs/custom-integrations.md) and the full [User Guide](docs/guide.md).
 
 ## Why yex
 

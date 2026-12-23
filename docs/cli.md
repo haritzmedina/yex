@@ -4,6 +4,12 @@
 
 When installed via the Microsoft Store (MSIX) or the per-user installer, `yex` is available directly on your `PATH`.
 
+**Quick navigation:** [Opening the GUI](#opening-the-gui) · [Headless Subcommands](#headless-subcommands) · [`yex ls`](#yex-ls--list-directory-contents) · [`yex search`](#yex-search--recursive-search) · [`yex info`](#yex-info--file-or-folder-metadata) · [Automation Examples](#practical-automation-examples)
+
+**Related documentation:** [User Guide](guide.md) · [Configuration Reference](configuration.md) · [Custom Integrations & AI Setup](custom-integrations.md)
+
+> **Quick start:** Run `yex <path>` to open a folder in the GUI, or use `yex ls`, `yex search`, and `yex info` (add `--json` for scripts) for fast headless output. All paths in the examples are synthetic placeholders (`D:\Projects\acme-studio`, `C:\Users\demo\...`).
+
 ---
 
 ## Exit Codes
@@ -21,20 +27,20 @@ yex
 
 # Open a specific folder (relative, absolute, UNC, or smb://)
 yex .
-yex 'E:\Projects\yex'
+yex 'D:\Projects\acme-studio'
 yex '\\fileserver\shared'
 yex 'smb://fileserver/shared'
 
 # Pass a file path to open its parent folder with the file selected
-yex '.\Cargo.toml'
+yex '.\README.md'
 
 # Explorer-compatible /select,<path> syntax
-yex '/select,E:\Projects\yex\Cargo.toml'
+yex '/select,D:\Projects\acme-studio\README.md'
 
 # Explicit open subcommand with optional --select
-yex open 'E:\Projects\yex'
-yex open 'E:\Projects\yex' --select 'E:\Projects\yex\Cargo.toml'
-yex open 'E:\Projects\yex' --select='E:\Projects\yex\Cargo.toml'
+yex open 'D:\Projects\acme-studio'
+yex open 'D:\Projects\acme-studio' --select 'D:\Projects\acme-studio\README.md'
+yex open 'D:\Projects\acme-studio' --select='D:\Projects\acme-studio\README.md'
 ```
 
 > Each GUI invocation opens a fresh native `yex` window at the requested target without touching other open windows.
@@ -102,7 +108,7 @@ yex help
 ### PowerShell: Recursive Search into JSON Pipeline
 
 ```powershell
-$res = yex search 'E:\Projects\yex' '*.rs' --max-results 50 --json | ConvertFrom-Json
+$res = yex search 'D:\Projects\acme-studio' '*.rs' --max-results 50 --json | ConvertFrom-Json
 $res.entries | ForEach-Object { $_.path }
 ```
 

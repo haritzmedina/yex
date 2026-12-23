@@ -178,13 +178,14 @@ impl YexApp {
                                 let show_divider = !is_active
                                     && !next_is_active
                                     && index + 1 < total_tabs;
-                                let title = tab.title(lang);
+                                let title = display_tab_title(tab, lang);
                                 let tooltip = match &tab.location {
                                     TabLocation::Path(path) => {
+                                        let display = display_path(path);
                                         if is_active {
-                                            lang.tab_tooltip_active(path)
+                                            lang.tab_tooltip_active(&display)
                                         } else {
-                                            path.display().to_string()
+                                            display.display().to_string()
                                         }
                                     }
                                     TabLocation::RecycleBin => s.trash_title.to_owned(),
@@ -192,10 +193,11 @@ impl YexApp {
                                         archive_path,
                                         inner_path,
                                     } => {
+                                        let archive = display_path(archive_path);
                                         if inner_path.is_empty() {
-                                            archive_path.display().to_string()
+                                            archive.display().to_string()
                                         } else {
-                                            format!("{}\\{}", archive_path.display(), inner_path.replace('/', "\\"))
+                                            format!("{}\\{}", archive.display(), inner_path.replace('/', "\\"))
                                         }
                                     }
                                 };
@@ -441,6 +443,10 @@ impl YexApp {
                                 let path_width = (avail_after_nav - right_reserved).max(48.0);
 
                                 if tab.path_edit_mode {
+                                    let mapped_input = display_path(Path::new(&tab.path_input));
+                                    if mapped_input.as_path() != Path::new(&tab.path_input) {
+                                        tab.path_input = mapped_input.display().to_string();
+                                    }
                                     let path_response = toolbar_text_field(
                                         ui,
                                         path_width,
@@ -483,18 +489,22 @@ impl YexApp {
                                         if let Some(path) =
                                             resolve_input_path(&tab.path_input, &base_dir)
                                         {
-                                            toolbar_action =
-                                                Some(ToolbarAction::SubmitAddress(path));
+                                            toolbar_action = Some(ToolbarAction::SubmitAddress(
+                                                real_input_path(path),
+                                            ));
                                         }
                                         tab.path_edit_mode = false;
-                                        tab.path_input = tab.location.display_input();
+                                        tab.path_input =
+                                            display_location_input(&tab.location);
                                     } else if escape_pressed && path_response.has_focus() {
                                         tab.path_edit_mode = false;
-                                        tab.path_input = tab.location.display_input();
+                                        tab.path_input =
+                                            display_location_input(&tab.location);
                                         path_response.surrender_focus();
                                     } else if path_response.lost_focus() {
                                         tab.path_edit_mode = false;
-                                        tab.path_input = tab.location.display_input();
+                                        tab.path_input =
+                                            display_location_input(&tab.location);
                                     }
                                 } else {
                                     let (rect, background_response) = ui.allocate_exact_size(
@@ -545,7 +555,7 @@ impl YexApp {
                                                         path.clone(),
                                                     ));
                                                 }
-                                                response.on_hover_text(path.display().to_string());
+                                                response.on_hover_text(display_path(path).display().to_string());
                                             }
                                         }
                                         TabLocation::RecycleBin => {
@@ -594,7 +604,7 @@ impl YexApp {
                                                             ));
                                                     }
                                                 }
-                                                response.on_hover_text(path.display().to_string());
+                                                response.on_hover_text(display_path(path).display().to_string());
                                             }
 
                                             let mut accumulated = String::new();
@@ -633,7 +643,8 @@ impl YexApp {
 
                                     if background_response.clicked() && !segment_clicked {
                                         tab.path_edit_mode = true;
-                                        tab.path_input = tab.location.display_input();
+                                        tab.path_input =
+                                            display_location_input(&tab.location);
                                         tab.path_select_all = true;
                                         tab.focus_path_input = true;
                                     }
@@ -1316,7 +1327,123 @@ fn window_control_button(
     response.on_hover_text(tooltip)
 }
 
+fn display_path(path: &Path) -> PathBuf {
+    #[cfg(feature = "hidden-qa")]
+    {
+        crate::hidden_qa::remap_display_path(path)
+    }
+    #[cfg(not(feature = "hidden-qa"))]
+    {
+        path.to_path_buf()
+    }
+}
+
+fn real_input_path(path: PathBuf) -> PathBuf {
+    #[cfg(feature = "hidden-qa")]
+    {
+        crate::hidden_qa::remap_input_path(&path)
+    }
+    #[cfg(not(feature = "hidden-qa"))]
+    {
+        path
+    }
+}
+
+fn display_location_input(location: &TabLocation) -> String {
+    match location {
+        TabLocation::Path(path) => display_path(path).display().to_string(),
+        TabLocation::RecycleBin => String::new(),
+        TabLocation::Archive {
+            archive_path,
+            inner_path,
+        } => {
+            let archive = display_path(archive_path);
+            if inner_path.is_empty() {
+                archive.display().to_string()
+            } else {
+                format!("{}\\{}", archive.display(), inner_path.replace('/', "\\"))
+            }
+        }
+    }
+}
+
+fn display_tab_title(tab: &crate::state::tab::Tab, lang: Lang) -> String {
+    if let TabLocation::Path(path) = &tab.location {
+        let display = display_path(path);
+        if display.as_path() != path.as_path() {
+            let raw = display
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| display.display().to_string());
+            const MAX_CHARS: usize = 28;
+            return if raw.chars().count() <= MAX_CHARS {
+                raw
+            } else {
+                let mut title: String = raw.chars().take(MAX_CHARS - 1).collect();
+                title.push('…');
+                title
+            };
+        }
+    }
+    tab.title(lang)
+}
+
 fn breadcrumb_segments(path: &Path) -> Vec<(String, PathBuf)> {
+    let real = breadcrumb_segments_raw(path);
+    if let Some(visual) = remapped_breadcrumb_segments(path, &real) {
+        return visual;
+    }
+    real
+}
+
+fn remapped_breadcrumb_segments(
+    path: &Path,
+    real: &[(String, PathBuf)],
+) -> Option<Vec<(String, PathBuf)>> {
+    #[cfg(feature = "hidden-qa")]
+    {
+        let visual_path = crate::hidden_qa::remap_display_path(path);
+        if visual_path.as_path() == path {
+            return None;
+        }
+        let visual = breadcrumb_segments_raw(&visual_path);
+        if visual.is_empty() {
+            return None;
+        }
+        let anchor = real
+            .iter()
+            .map(|(_, prefix)| prefix)
+            .find(|prefix| {
+                crate::hidden_qa::remap_display_path(prefix).as_path() != prefix.as_path()
+            })
+            .cloned()
+            .or_else(|| real.last().map(|(_, prefix)| prefix.clone()))
+            .unwrap_or_else(|| path.to_path_buf());
+        Some(
+            visual
+                .into_iter()
+                .map(|(label, visual_prefix)| {
+                    let nav = real
+                        .iter()
+                        .find(|(_, real_prefix)| {
+                            crate::hidden_qa::remap_display_path(real_prefix) == visual_prefix
+                        })
+                        .map(|(_, real_prefix)| real_prefix.clone())
+                        .unwrap_or_else(|| anchor.clone());
+                    (label, nav)
+                })
+                .collect(),
+        )
+    }
+    #[cfg(not(feature = "hidden-qa"))]
+    {
+        let _ = (path, real);
+        None
+    }
+}
+
+fn breadcrumb_segments_raw(path: &Path) -> Vec<(String, PathBuf)> {
     use std::path::Component;
 
     if let Some(parts) = network::unc_parts(path) {

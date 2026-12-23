@@ -2,6 +2,10 @@
 
 `yex` keeps its core fast and dependency-free by separating **built-in native integrations** from **declarative custom integrations** defined in `%APPDATA%\yex\config.toml`.
 
+**Jump to:** [Built-in Integrations](#built-in-integrations-zero-setup) · [Option A: AI-assisted setup](#option-a-recommended-configure-with-your-ai-agent-in-10-seconds) · [Option B: Manual configuration](#option-b-manual-configuration-custom_integrations) · [Ready-to-Use Recipes](#ready-to-use-recipes)
+
+**Related documentation:** [User Guide](guide.md) · [Configuration Reference](configuration.md) · [CLI Reference](cli.md)
+
 ### Built-in Integrations (Zero Setup)
 Auto-detected once in the background after startup:
 - **7-Zip** (open, extract here, extract to folder, add to archive)
@@ -57,16 +61,25 @@ Placeholders expand in `args` (all kinds) and in `command` (when `kind = "uri"`)
 
 | Placeholder | Expanded value |
 |---|---|
-| `{path}` | Target file or folder path (`E:\Projects\yex\README.md`) |
-| `{dir}` | Target folder (or parent folder when target is a file) |
+| `{path}` | Target file or folder path (`D:\Projects\acme-studio\README.md`) |
+| `{dir}` | Target folder (or parent folder when target is a file) (`D:\Projects\acme-studio`) |
 | `{name}` | File or folder name (`README.md`) |
-| `{path_unix}` | `{path}` using forward slashes (`E:/Projects/yex/README.md`) |
-| `{dir_unix}` | `{dir}` using forward slashes (`E:/Projects/yex`) |
+| `{path_unix}` | `{path}` using forward slashes (`D:/Projects/acme-studio/README.md`) |
+| `{dir_unix}` | `{dir}` using forward slashes (`D:/Projects/acme-studio`) |
 | `{path_url}` | Percent-encoded `{path}` for URI query parameters |
 | `{dir_url}` | Percent-encoded `{dir}` for URI query parameters |
 
 ### Managing Defined Integrations in Settings
 When `config.toml` contains at least one `[[custom_integrations]]` entry, **Settings → Integrations** displays a compact card where you can toggle **Enabled**, **Context menu**, and **Ctrl+K**, edit the command, or update the executable path with **Browse…** (for `executable` and `terminal` entries). When `custom_integrations` is empty, Settings stays clean and only shows **Open `config.toml`** and **Reload configuration**.
+
+![yex Settings — Integrations managing custom integrations](screenshots/settings-integrations.png)
+
+> **Tip:** After editing `config.toml` manually, click **Reload configuration** to apply the changes immediately — no restart required.
+
+### Finding Custom Integrations in `Ctrl+K`
+Integrations with `show_in_palette = true` appear in the command palette alongside built-in actions. Press `Ctrl+K` and start typing the integration name or group (for example `Open with AI` or `Typora`) to filter the list; contextual matches for the current selection are shown with their target subtitle.
+
+![Filtering custom integrations in Ctrl+K](screenshots/ctrl-k-filter.png)
 
 ---
 

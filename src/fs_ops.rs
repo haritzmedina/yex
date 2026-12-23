@@ -514,6 +514,12 @@ pub fn spawn_smb_connect(ctx: egui::Context, tx: Sender<FsMessage>, request: Smb
 /// Enumera las unidades y lee sus etiquetas de volumen en segundo plano.
 pub fn spawn_load_drives(ctx: egui::Context, tx: Sender<FsMessage>) {
     thread::spawn(move || {
+        #[cfg(feature = "hidden-qa")]
+        if let Some(drives) = crate::hidden_qa::demo_drives() {
+            let _ = tx.send(FsMessage::DrivesLoaded { drives });
+            ctx.request_repaint();
+            return;
+        }
         let disks = Disks::new_with_refreshed_list().ok();
         let drives = ('A'..='Z')
             .filter_map(|letter| {

@@ -42,6 +42,17 @@ const PALETTE_FRAME_STROKE: f32 = 1.0;
 const PALETTE_SEARCH_BOX_HEIGHT: f32 = 36.0;
 const PALETTE_SEARCH_GAP: f32 = 6.0;
 
+fn display_path(path: &std::path::Path) -> PathBuf {
+    #[cfg(feature = "hidden-qa")]
+    {
+        crate::hidden_qa::remap_display_path(path)
+    }
+    #[cfg(not(feature = "hidden-qa"))]
+    {
+        path.to_path_buf()
+    }
+}
+
 pub(crate) enum Sha256State {
     Idle,
     Computing { cancel: Arc<AtomicBool> },
@@ -2441,7 +2452,7 @@ impl YexApp {
         let all_paths = properties.paths.clone();
         let is_multi = all_paths.len() >= 2;
         let properties_path = all_paths.first().cloned().unwrap_or_default();
-        let full_path = properties_path.display().to_string();
+        let full_path = display_path(&properties_path).display().to_string();
         let name = properties_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -2469,7 +2480,7 @@ impl YexApp {
                     .multi
                     .as_ref()
                     .and_then(|m| m.common_location.as_ref())
-                    .map(|p| p.display().to_string())
+                    .map(|p| display_path(p).display().to_string())
                     .unwrap_or_else(|| s.props_multiple_locations.to_owned());
                 let icon_is_dir = properties
                     .multi
@@ -2529,7 +2540,7 @@ impl YexApp {
                     let location_label = multi
                         .common_location
                         .as_ref()
-                        .map(|p| p.display().to_string())
+                        .map(|p| display_path(p).display().to_string())
                         .unwrap_or_else(|| s.props_multiple_locations.to_owned());
                     let show_contents = multi.selected_folders > 0
                         || multi.total_files > multi.selected_files

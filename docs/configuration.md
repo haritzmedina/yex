@@ -7,6 +7,12 @@
 
 Writes are atomic (written to a `.tmp` file, synced, and renamed) on a dedicated background writer thread.
 
+**Quick navigation:** [General Settings](#general-settings-configtoml) · [Details Columns](#details-view-columns-columns) · [Column Widths](#details-column-widths-column_widths) · [Built-in Integrations](#built-in-integrations-integrations) · [Complete Example](#complete-example-configtoml) · [Recent History](#recent-history-recentjson)
+
+**Related documentation:** [User Guide](guide.md) · [Custom Integrations & AI Setup](custom-integrations.md) · [CLI Reference](cli.md)
+
+> **Quick start:** Most users only need to change `theme`, `language`, or `view_mode` (or use `Ctrl+K` to toggle them). Edit `config.toml` in **Settings → Integrations**, then click **Reload configuration** to apply changes live. All example paths below are placeholders (`D:\Projects\acme-studio`, `C:\Users\demo\...`).
+
 > **Tip:** You can open `config.toml` directly from **Settings → Integrations → Open `config.toml`** and apply manual edits live without restarting by clicking **Reload configuration**.
 
 ---
@@ -89,7 +95,7 @@ theme = "dark"
 language = "system"
 favorites = [
     'C:\Users\demo\Documents',
-    'E:\Projects',
+    'D:\Projects\acme-studio',
 ]
 show_hidden = false
 show_system = false
@@ -165,12 +171,12 @@ Stored separately at `%APPDATA%\yex\recent.json` as a JSON array:
 ```json
 [
   {
-    "path": "E:\\Projects\\yex",
+    "path": "D:\\Projects\\acme-studio",
     "last_used": 1765980000,
     "is_dir": true
   },
   {
-    "path": "E:\\Projects\\yex\\Cargo.toml",
+    "path": "D:\\Projects\\acme-studio\\README.md",
     "last_used": 1765980120,
     "is_dir": false
   }

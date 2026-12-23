@@ -1,14 +1,27 @@
 # yex User Guide
 
-A practical guide to navigating, searching, and working faster in **yex v1.4.1**.
+A practical guide to navigating, searching, and working faster in **yex**.
 
-- [Configuration Reference (`config.toml` & `recent.json`)](configuration.md)
-- [Custom Integrations & AI Setup](custom-integrations.md)
-- [Command-Line Interface (CLI)](cli.md)
+## Contents
+
+- [Navigation & Titlebar Tabs](#navigation--titlebar-tabs)
+- [Views, Zoom & Columns](#views-zoom--columns)
+- [Filtering & Recursive Search](#filtering--recursive-search)
+- [Quick Command Palette (`Ctrl+K`)](#quick-command-palette-ctrlk)
+- [Context Menus](#context-menus)
+- [Settings & Default Folder Explorer](#settings--default-folder-explorer)
+- [Windows Clipboard, DPI & Background Sync](#windows-clipboard-dpi--background-sync)
+- [Keyboard Shortcuts](#keyboard-shortcuts)
+
+**Related documentation:** [Configuration Reference (`config.toml` & `recent.json`)](configuration.md) · [Custom Integrations & AI Setup](custom-integrations.md) · [Command-Line Interface (CLI)](cli.md)
 
 ---
 
 ## Navigation & Titlebar Tabs
+
+> **Quick tip:** Use `Ctrl+T` for a new tab, `Ctrl+L` (or `Alt+D` / `F4`) to type a path, and `Ctrl+W` to close the current tab.
+
+### Everyday Use
 
 - **Titlebar-integrated tabs:** Open multiple folders in the same window (`Ctrl+T`), cycle with `Ctrl+Tab` / `Ctrl+Shift+Tab`, and close with `Ctrl+W`. You can also detach a tab into a new window or drag files between tabs.
 - **Address bar & breadcrumbs:** Click any breadcrumb segment to jump up the tree, or press `Ctrl+L` / `Alt+D` / `F4` (or click the bar) to edit the path directly. Supports local paths, UNC paths (`\\server\share`), and `smb://` URLs.
@@ -18,6 +31,10 @@ A practical guide to navigating, searching, and working faster in **yex v1.4.1**
 ---
 
 ## Views, Zoom & Columns
+
+![yex Large icons view with native thumbnails](screenshots/views-large-icons.png)
+
+> **Quick tip:** Switch view modes with `Ctrl++` / `Ctrl+-` or `Ctrl` + mouse wheel over the file list; your choice is saved automatically.
 
 ### Five View Modes
 
@@ -43,6 +60,10 @@ Switch views from the toolbar, **Settings → Appearance → Default view mode**
 
 ### Native Video & Document Thumbnails
 
+> **In short:** Icon modes show real thumbnails for images, videos, PDFs, Office documents, and more — loaded in the background without blocking navigation.
+
+**Technical details:**
+
 - Icon modes load thumbnails asynchronously on two dedicated COM STA worker threads and keep a bounded GPU LRU cache (up to `220` thumbnails).
 - Standard images (`png`, `jpg`, `jpeg`, `webp`) are decoded directly in memory. Videos, documents, and additional image formats use Windows Shell's native thumbnail provider via **`IShellItemImageFactory::GetImage`**, up to **`256 px`** (requested at `96`, `160`, or `256 px` depending on the view mode), reusing the Windows thumbnail cache.
 - Supported Shell thumbnail extensions include video (`mp4`, `mkv`, `avi`, `mov`, `webm`, `wmv`, `m4v`, `flv`, `mpg`, `mpeg`, `ts`, `m2ts`, `3gp`, `ogv`), documents (`pdf`, `docx`, `xlsx`, `pptx`, `odt`), and extra images (`bmp`, `gif`, `tif`, `tiff`, `heic`, `avif`, `svg`, `psd`). Network thumbnails use cached Shell images only.
@@ -52,6 +73,8 @@ Switch views from the toolbar, **Settings → Appearance → Default view mode**
 
 ## Filtering & Recursive Search
 
+> **Quick tip:** Use `Ctrl+F` (`F3`) to filter only what is already visible in the current folder; press `Ctrl+Shift+F` when you need to search subfolders recursively.
+
 - **Instant folder filter (`Ctrl+F` or `F3`):** Filters visible entries in the current folder in real time with zero disk I/O.
 - **Recursive search (`Ctrl+Shift+F`):** Toggles recursive search across subfolders and automatically focuses the search box (selecting any previous query) so you can type immediately. Searches run on a background worker thread and can be canceled at any time.
 
@@ -60,6 +83,17 @@ Switch views from the toolbar, **Settings → Appearance → Default view mode**
 ## Quick Command Palette (`Ctrl+K`)
 
 Press `Ctrl+K` from anywhere to open the Spotlight-style command palette (100% in-memory, accent-insensitive fuzzy matching).
+
+### Typical Workflow
+
+1. Press `Ctrl+K` to open the palette. Contextual actions for the current selection or folder appear alongside global commands and integrations.
+2. Start typing to filter commands and integrations (for example `term`, `theme`, or the name of a custom integration), then press `Enter` to run the highlighted action.
+
+![yex Ctrl+K command palette showing contextual actions](screenshots/ctrl-k-palette.png)
+
+![Filtering commands and integrations in Ctrl+K](screenshots/ctrl-k-filter.png)
+
+> **Quick tip:** The subtitle shows the current target (`On: file.rs`, `On: 3 items`, or `On: current folder`) so you always know what an action will affect.
 
 ### Explicit Commands (No Ambiguous Toggles)
 Settings and options are exposed as explicit commands, so the action you pick is always unambiguous:
@@ -106,6 +140,8 @@ Search ranking in `Ctrl+K` prioritizes:
 
 ## Context Menus
 
+> **Quick tip:** Right-click a folder (or empty space in a folder) to open it in Windows Explorer, or use `Ctrl+K` on a single item to reveal it with `/select,<path>`.
+
 ### Open in Windows Explorer (*Abrir en Explorador de Windows*)
 - In a normal folder tab, the context menu includes **Open in Windows Explorer** / **Abrir en Explorador de Windows** when **exactly one folder is selected** and in the **empty-space (background) context menu** of the folder.
 - It launches the system `explorer.exe` resolved from `SystemRoot` (avoiding loops when `yex` is set as the default folder explorer).
@@ -121,14 +157,22 @@ Open the Recycle Bin from the sidebar or `Ctrl+K` to sort, filter, **Restore**, 
 
 #### Bulk Rename (`F2` on 2+ items)
 Select 2 or more items and press `F2` to open the live-preview bulk rename dialog:
+
+![yex bulk rename dialog with live preview](screenshots/bulk-rename.png)
+
 - **Find & Replace** mode (with collision detection)
 - **Rename all** mode with sequential numbering formats and padding
 - Single-step **Undo (`Ctrl+Z`)** restores the entire renamed batch atomically.
 
+> **Quick tip:** Check the live preview before confirming — collisions are highlighted, and `Ctrl+Z` restores the entire batch in one step.
+
 #### yex Properties & Streaming SHA-256 (`Alt+Enter`)
 Press `Alt+Enter` (or choose *Properties* in the context menu) on a single file, folder, or multi-selection to open the built-in Properties dialog:
+
+![yex Properties dialog with computed SHA-256 hash](screenshots/properties-sha256.png)
+
 - Aggregates total size, file/folder counts, attributes, timestamps, and disk capacity asynchronously.
-- For **1 single file**, click **Compute SHA-256** to stream-hash the file on a background thread (constant RAM usage, cancelable by closing the dialog) with a one-click **Copy** button.
+- For **1 single file**, click **Compute SHA-256** to stream-hash the file on a background thread with constant RAM usage and a one-click **Copy** button. Close the dialog to cancel an in-progress calculation.
 
 ---
 
@@ -136,7 +180,14 @@ Press `Alt+Enter` (or choose *Properties* in the context menu) on a single file,
 
 Settings is organized into five sections: **Appearance**, **Files & views**, **Integrations**, **Quick access**, and **Updates**.
 
+![yex Settings — Integrations panel](screenshots/settings-integrations.png)
+
+> **Quick tip:** Manage built-in and custom integrations from **Settings → Integrations**; use **Reload configuration** after editing `config.toml` to apply changes without restarting.
+
 ### Default Folder Explorer (Opt-in, Installer & Portable Only)
+
+> **Summary:** Optional toggle for the current Windows user only; it writes per-user `HKCU` registry keys and can be reverted at any time. Not available in the Microsoft Store / MSIX build.
+
 - **Settings → Integrations → Set yex as default folder explorer** lets you make `yex` open folders and drives for your Windows user account.
 - Enabling asks for confirmation first and writes **only per-user `HKCU` registry keys** (`HKCU\Software\Classes\Directory\shell` and `HKCU\Software\Classes\Drive\shell`, verb `yex_default`). No administrator rights are required.
 - You can revert to Windows Explorer at any time with the same toggle in Settings; the installer's uninstaller also removes the per-user default-explorer entries if they belong to `yex`.
@@ -146,7 +197,12 @@ Settings is organized into five sections: **Appearance**, **Files & views**, **I
 
 ## Windows Clipboard, DPI & Background Sync
 
+> **Quick tip:** `Ctrl+C` / `Ctrl+X` / `Ctrl+V` interoperate with Windows Explorer and Remote Desktop, and folders refresh automatically as files change on disk.
+
 ### Bidirectional OLE Clipboard (Windows Explorer + RDP)
+
+**Technical details:**
+
 - **Copy / Cut / Paste** interoperates with Windows Explorer, Remote Desktop clipboard redirection (`rdpclip.exe`), and other Shell-aware applications.
 - Copy and Cut write the file list as a native Shell OLE `IDataObject` through `OleSetClipboard` (with `Preferred DropEffect` set to copy or move) on a dedicated STA worker thread; if OLE is unavailable, `yex` falls back to `CF_HDROP`. The worker pumps Win32 messages so cross-process consumers can read the data while `yex` is open, and `OleFlushClipboard` is called on exit so copied files remain pasteable after closing `yex`.
 - Paste supports both native `CF_HDROP` file lists and virtual files exposed via `FileGroupDescriptorW` + `FileContents` (for example from Remote Desktop or email clients). Virtual files are validated and extracted into the target folder, preserving timestamps when the descriptor provides them.
