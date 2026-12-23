@@ -50,6 +50,12 @@ const GLYPH_WIDTH: i32 = 5;
 const GLYPH_HEIGHT: i32 = 7;
 const GLYPH_GAP: i32 = 1;
 const MAX_HDROP_FILES: u32 = 100_000;
+/// Clave de color magenta puro (B=0xFF, G=0x00, R=0xFF) imposible en la paleta BGRA.
+pub(crate) const DRAG_BADGE_COLOR_KEY: u32 = 0x00FF_00FF;
+
+const fn rgba_to_bgra(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
+    [b, g, r, a]
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ResolvedDropEffect {
@@ -486,6 +492,8 @@ impl Drop for OwnedHbitmap {
 struct BadgePalette {
     shadow: [u8; 4],
     pill_shadow: [u8; 4],
+    pill_outline: [u8; 4],
+    pill_border: [u8; 4],
     page_back: [u8; 4],
     page_back_border: [u8; 4],
     page_mid: [u8; 4],
@@ -501,33 +509,37 @@ struct BadgePalette {
 fn badge_palette(dark_mode: bool) -> BadgePalette {
     if dark_mode {
         BadgePalette {
-            shadow: [0, 0, 0, 85],
-            pill_shadow: [0, 0, 0, 105],
-            page_back: [33, 37, 46, 245],
-            page_back_border: [58, 65, 80, 255],
-            page_mid: [47, 53, 65, 255],
-            page_mid_border: [78, 87, 104, 255],
-            page_front: [62, 69, 84, 255],
-            page_border: [107, 118, 138, 255],
-            page_line: [135, 148, 170, 255],
-            accent_line: [92, 155, 255, 255],
-            accent: [76, 141, 255, 255],
-            text: [255, 255, 255, 255],
+            shadow: rgba_to_bgra(0, 0, 0, 85),
+            pill_shadow: rgba_to_bgra(0, 0, 0, 105),
+            pill_outline: rgba_to_bgra(15, 23, 42, 255),
+            pill_border: rgba_to_bgra(255, 255, 255, 255),
+            page_back: rgba_to_bgra(33, 37, 46, 245),
+            page_back_border: rgba_to_bgra(58, 65, 80, 255),
+            page_mid: rgba_to_bgra(47, 53, 65, 255),
+            page_mid_border: rgba_to_bgra(78, 87, 104, 255),
+            page_front: rgba_to_bgra(62, 69, 84, 255),
+            page_border: rgba_to_bgra(107, 118, 138, 255),
+            page_line: rgba_to_bgra(135, 148, 170, 255),
+            accent_line: rgba_to_bgra(92, 155, 255, 255),
+            accent: rgba_to_bgra(0x25, 0x63, 0xEB, 0xFF),
+            text: rgba_to_bgra(255, 255, 255, 255),
         }
     } else {
         BadgePalette {
-            shadow: [15, 23, 42, 55],
-            pill_shadow: [15, 23, 42, 50],
-            page_back: [211, 219, 232, 245],
-            page_back_border: [176, 186, 202, 255],
-            page_mid: [236, 241, 248, 255],
-            page_mid_border: [190, 199, 214, 255],
-            page_front: [255, 255, 255, 255],
-            page_border: [164, 175, 193, 255],
-            page_line: [167, 178, 194, 255],
-            accent_line: [47, 125, 246, 255],
-            accent: [47, 125, 246, 255],
-            text: [255, 255, 255, 255],
+            shadow: rgba_to_bgra(15, 23, 42, 55),
+            pill_shadow: rgba_to_bgra(15, 23, 42, 50),
+            pill_outline: rgba_to_bgra(15, 23, 42, 255),
+            pill_border: rgba_to_bgra(255, 255, 255, 255),
+            page_back: rgba_to_bgra(211, 219, 232, 245),
+            page_back_border: rgba_to_bgra(176, 186, 202, 255),
+            page_mid: rgba_to_bgra(236, 241, 248, 255),
+            page_mid_border: rgba_to_bgra(190, 199, 214, 255),
+            page_front: rgba_to_bgra(255, 255, 255, 255),
+            page_border: rgba_to_bgra(164, 175, 193, 255),
+            page_line: rgba_to_bgra(167, 178, 194, 255),
+            accent_line: rgba_to_bgra(47, 125, 246, 255),
+            accent: rgba_to_bgra(0x25, 0x63, 0xEB, 0xFF),
+            text: rgba_to_bgra(255, 255, 255, 255),
         }
     }
 }
@@ -761,6 +773,22 @@ pub(crate) fn render_drag_badge_bgra(count: usize, dark_mode: bool) -> (i32, i32
         9.0,
         palette.pill_shadow,
     );
+    canvas.fill_rounded_rect(
+        pill_x0 - 2.8,
+        pill_y0 - 2.8,
+        pill_x1 + 2.8,
+        pill_y1 + 2.8,
+        11.8,
+        palette.pill_outline,
+    );
+    canvas.fill_rounded_rect(
+        pill_x0 - 1.8,
+        pill_y0 - 1.8,
+        pill_x1 + 1.8,
+        pill_y1 + 1.8,
+        10.8,
+        palette.pill_border,
+    );
     canvas.fill_rounded_rect(pill_x0, pill_y0, pill_x1, pill_y1, 9.0, palette.accent);
 
     let text_x = pill_x0 as i32 + (pill_width - text_width) / 2;
@@ -899,7 +927,7 @@ pub(crate) fn start_native_drag(paths: &[PathBuf], dark_mode: bool) -> Result<()
             y: height / 2,
         },
         hbmpDragImage: bitmap,
-        crColorKey: COLORREF(0),
+        crColorKey: COLORREF(DRAG_BADGE_COLOR_KEY),
     };
     // SAFETY: `data_object` y `drag_image` viven durante la llamada y `helper` es un objeto COM
     // válido; `badge` mantiene vivo el HBITMAP hasta que la inicialización tenga éxito.
@@ -1724,6 +1752,125 @@ mod tests {
         let one = render_drag_badge_bgra(1, false).2;
         let many = render_drag_badge_bgra(120, false).2;
         assert_ne!(one, many);
+    }
+
+    #[test]
+    fn render_drag_badge_uses_high_contrast_blue_bgra_and_never_color_key() {
+        const ACCENT_BGRA: [u8; 4] = [0xEB, 0x63, 0x25, 0xFF];
+        const WHITE_BGRA: [u8; 4] = [255, 255, 255, 255];
+
+        fn badge_pill_bounds(count: usize) -> (i32, i32, i32, i32) {
+            let label = if count > 99 {
+                "99+".to_owned()
+            } else {
+                count.to_string()
+            };
+            let text_width = measure_badge_text(&label);
+            let pill_width = text_width + 12;
+            let pill_x1 = 69;
+            let pill_x0 = pill_x1 - pill_width;
+            let pill_y0 = 30;
+            (pill_x0, pill_y0, pill_x1, pill_y0 + PILL_HEIGHT)
+        }
+
+        fn wcag_relative_luminance_bgra(px: [u8; 4]) -> f32 {
+            let linear = |channel: u8| {
+                let value = f32::from(channel) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(px[2]) + 0.7152 * linear(px[1]) + 0.0722 * linear(px[0])
+        }
+
+        fn contrast_ratio(luminance_a: f32, luminance_b: f32) -> f32 {
+            let (lighter, darker) = if luminance_a >= luminance_b {
+                (luminance_a, luminance_b)
+            } else {
+                (luminance_b, luminance_a)
+            };
+            (lighter + 0.05) / (darker + 0.05)
+        }
+
+        for dark_mode in [false, true] {
+            for count in [1usize, 12] {
+                let (width, height, pixels) = render_drag_badge_bgra(count, dark_mode);
+                assert_eq!((width, height), (BADGE_WIDTH, BADGE_HEIGHT));
+                let width_usize = usize::try_from(width).unwrap_or(0);
+                let pixel_at = |x: i32, y: i32| -> [u8; 4] {
+                    let x = usize::try_from(x).unwrap_or(0);
+                    let y = usize::try_from(y).unwrap_or(0);
+                    let index = (y * width_usize + x) * 4;
+                    [
+                        pixels[index],
+                        pixels[index + 1],
+                        pixels[index + 2],
+                        pixels[index + 3],
+                    ]
+                };
+                let (pill_x0, pill_y0, pill_x1, pill_y1) = badge_pill_bounds(count);
+                let mut accent_pixels = 0usize;
+                let mut blue_dominant_pixels = 0usize;
+                let mut white_digit_pixels = 0usize;
+                let mut accent_sample = None;
+                for y in pill_y0..pill_y1 {
+                    for x in pill_x0..pill_x1 {
+                        let px = pixel_at(x, y);
+                        if px == ACCENT_BGRA {
+                            accent_pixels += 1;
+                            if accent_sample.is_none() {
+                                accent_sample = Some(px);
+                            }
+                        }
+                        if px[3] == 255 && px[0] > px[2] {
+                            blue_dominant_pixels += 1;
+                        }
+                        let in_digit_interior = x >= pill_x0 + 3
+                            && x < pill_x1 - 3
+                            && y >= pill_y0 + 3
+                            && y < pill_y1 - 3;
+                        if in_digit_interior && px == WHITE_BGRA {
+                            white_digit_pixels += 1;
+                        }
+                    }
+                }
+                assert!(
+                    accent_pixels > 0,
+                    "la píldora debe rellenarse en azul #2563EB BGRA (dark_mode={dark_mode}, count={count})"
+                );
+                assert!(
+                    blue_dominant_pixels > 0,
+                    "el canal azul debe predominar sobre el rojo en la píldora"
+                );
+                assert!(
+                    white_digit_pixels > 0,
+                    "el dígito debe tener píxeles blancos puros dentro de la píldora (dark_mode={dark_mode}, count={count})"
+                );
+                let Some(accent) = accent_sample else {
+                    panic!("falta la muestra de azul acento");
+                };
+                assert!(accent[0] > accent[2]);
+                let ratio = contrast_ratio(
+                    wcag_relative_luminance_bgra(accent),
+                    wcag_relative_luminance_bgra(WHITE_BGRA),
+                );
+                assert!(
+                    ratio > 4.5,
+                    "contraste insuficiente entre #2563EB y blanco puro: {ratio}"
+                );
+                for pixel in pixels.chunks_exact(4) {
+                    let packed =
+                        u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+                    assert_ne!(
+                        packed & 0x00FF_FFFF,
+                        DRAG_BADGE_COLOR_KEY,
+                        "ningún píxel de la insignia debe coincidir con la clave de color"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

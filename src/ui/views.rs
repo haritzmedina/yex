@@ -32,6 +32,79 @@ use crate::util::{format_optional_datetime, format_size, path_key};
 const ROW_HEIGHT: f32 = 27.0;
 const HEADER_HEIGHT: f32 = 30.0;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ResolvedWheelScroll {
+    pub(crate) dx: f32,
+    pub(crate) dy: f32,
+}
+
+/// Convierte el delta de rueda de `egui` (`raw_delta.y < 0` = rueda hacia abajo,
+/// `raw_delta.y > 0` = rueda hacia arriba; `raw_delta.x < 0` = scroll derecha)
+/// en desplazamiento de offset `(dx, dy)` donde `dx > 0` aumenta `scroll_x` (derecha)
+/// y `dy > 0` aumenta `scroll_y` (abajo).
+pub(crate) fn resolve_wheel_scroll_delta(
+    view_mode: ViewMode,
+    raw_delta: egui::Vec2,
+    ctrl: bool,
+    shift: bool,
+) -> ResolvedWheelScroll {
+    if ctrl {
+        return ResolvedWheelScroll { dx: 0.0, dy: 0.0 };
+    }
+
+    let has_x = raw_delta.x.abs() > 0.0;
+    let has_y = raw_delta.y.abs() > 0.0;
+
+    match view_mode {
+        ViewMode::List => {
+            let dx = if has_x {
+                -raw_delta.x
+            } else if has_y {
+                -raw_delta.y
+            } else {
+                0.0
+            };
+            ResolvedWheelScroll { dx, dy: 0.0 }
+        }
+        ViewMode::Details => {
+            if shift {
+                let dx = if has_x {
+                    -raw_delta.x
+                } else if has_y {
+                    -raw_delta.y
+                } else {
+                    0.0
+                };
+                ResolvedWheelScroll { dx, dy: 0.0 }
+            } else if has_x {
+                ResolvedWheelScroll {
+                    dx: -raw_delta.x,
+                    dy: if has_y { -raw_delta.y } else { 0.0 },
+                }
+            } else {
+                ResolvedWheelScroll {
+                    dx: 0.0,
+                    dy: if has_y { -raw_delta.y } else { 0.0 },
+                }
+            }
+        }
+        ViewMode::SmallIcons | ViewMode::LargeIcons | ViewMode::GiantIcons => ResolvedWheelScroll {
+            dx: 0.0,
+            dy: if has_y { -raw_delta.y } else { 0.0 },
+        },
+    }
+}
+
+fn clamp_scroll_offset(
+    current_offset: f32,
+    delta: f32,
+    total_content_extent: f32,
+    viewport_extent: f32,
+) -> f32 {
+    let max_offset = (total_content_extent - viewport_extent).max(0.0);
+    (current_offset + delta).clamp(0.0, max_offset)
+}
+
 /// Devuelve el desplazamiento mínimo en un eje para que `[item_start, item_end]`
 /// quede completamente visible dentro del viewport, sin mover el scroll si ya
 /// lo está y con clamp estricto al rango válido del contenido.
@@ -2323,6 +2396,7 @@ impl Tab {
         if let Some(offset) = pending_scroll {
             self.last_scroll_offset.y = offset.y;
         }
+        let current_scroll_x = self.last_scroll_offset.x;
         let current_scroll_y = self.last_scroll_offset.y;
         let entries = if search_active {
             &self.search.results
@@ -2363,6 +2437,42 @@ impl Tab {
             .max((viewport_w - other_cols_sum - 14.0).max(ColumnWidths::MIN_NAME));
         active_cols[0].1 = render_name_w;
         let total_table_w: f32 = active_cols.iter().map(|(_, w)| *w).sum::<f32>().max(viewport_w);
+        let max_scroll_x = (total_table_w - viewport_w).max(0.0);
+
+        let mut horizontal_scroll_override: Option<f32> = scroll_to_top.then_some(0.0);
+        let mut wheel_vertical_delta: Option<f32> = None;
+        let wheel_delta = ui.input(|input| input.smooth_scroll_delta);
+        let pointer_over_content = ui.input(|input| {
+            input
+                .pointer
+                .hover_pos()
+                .is_some_and(|pos| content_rect.contains(pos))
+        });
+        let has_wheel_event = wheel_delta.x.abs() > 0.0 || wheel_delta.y.abs() > 0.0;
+        if pointer_over_content && has_wheel_event {
+            let resolved = resolve_wheel_scroll_delta(
+                ViewMode::Details,
+                wheel_delta,
+                modifiers.ctrl,
+                modifiers.shift,
+            );
+            if modifiers.ctrl {
+                horizontal_scroll_override = Some(current_scroll_x);
+                wheel_vertical_delta = Some(0.0);
+            } else if modifiers.shift || resolved.dx.abs() > 0.0 {
+                horizontal_scroll_override = Some(clamp_scroll_offset(
+                    current_scroll_x,
+                    resolved.dx,
+                    total_table_w,
+                    viewport_w,
+                ));
+                wheel_vertical_delta = Some(resolved.dy);
+            } else {
+                horizontal_scroll_override = Some(current_scroll_x);
+                wheel_vertical_delta = Some(resolved.dy);
+            }
+            ui.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
+        }
 
         let visible = &self.visible;
         let selected = &self.selected;
@@ -2370,10 +2480,13 @@ impl Tab {
         let s = options.lang.strings();
         let mut measured_viewport_h = 0.0_f32;
 
-        let table_scroll = egui::ScrollArea::horizontal()
+        let mut hscroll = egui::ScrollArea::horizontal()
             .id_salt(("yex_table_hscroll", self.id, search_active))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .auto_shrink([false, false]);
+        if let Some(offset_x) = horizontal_scroll_override {
+            hscroll = hscroll.horizontal_scroll_offset(offset_x);
+        }
+        let table_scroll = hscroll.show(ui, |ui| {
                 ui.set_min_width(total_table_w);
                 ui.spacing_mut().item_spacing.y = 0.0;
 
@@ -2497,7 +2610,15 @@ impl Tab {
                 let mut vscroll = egui::ScrollArea::vertical()
                     .id_salt(("yex_table_vscroll", self.id, search_active))
                     .auto_shrink([false, false]);
-                if let Some(offset) = pending_scroll {
+                if let Some(delta_y) = wheel_vertical_delta {
+                    let next_y = clamp_scroll_offset(
+                        current_scroll_y,
+                        delta_y,
+                        total_content_h,
+                        viewport_h,
+                    );
+                    vscroll = vscroll.vertical_scroll_offset(next_y);
+                } else if let Some(offset) = pending_scroll {
                     vscroll = vscroll.vertical_scroll_offset(offset.y);
                 } else if scroll_to_top {
                     vscroll = vscroll.vertical_scroll_offset(0.0);
@@ -2750,6 +2871,12 @@ impl Tab {
             });
 
         let (scroll_y, rows_viewport) = table_scroll.inner;
+        let scroll_x = table_scroll
+            .state
+            .unclamped_offset()
+            .x
+            .clamp(0.0, max_scroll_x);
+        self.last_scroll_offset.x = scroll_x;
         self.last_scroll_offset.y = scroll_y;
         self.view_layout = ViewLayoutMetrics {
             view_mode: ViewMode::Details,
@@ -2879,6 +3006,7 @@ impl Tab {
         } else {
             None
         };
+        let max_scroll_x = (total_content_w - content_rect.width()).max(0.0);
 
         let mut scroll = egui::ScrollArea::horizontal()
             .id_salt(("yex_list_multi", self.id, search_active))
@@ -2898,6 +3026,31 @@ impl Tab {
                 col_right,
             );
             scroll = scroll.horizontal_scroll_offset(next);
+        } else {
+            let wheel_delta = ui.input(|input| input.smooth_scroll_delta);
+            let pointer_over_content = ui.input(|input| {
+                input
+                    .pointer
+                    .hover_pos()
+                    .is_some_and(|pos| content_rect.contains(pos))
+            });
+            let has_wheel_event = wheel_delta.x.abs() > 0.0 || wheel_delta.y.abs() > 0.0;
+            if pointer_over_content && has_wheel_event {
+                let resolved = resolve_wheel_scroll_delta(
+                    ViewMode::List,
+                    wheel_delta,
+                    modifiers.ctrl,
+                    modifiers.shift,
+                );
+                if modifiers.ctrl {
+                    scroll = scroll.horizontal_scroll_offset(current_scroll_x);
+                    ui.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
+                } else if resolved.dx.abs() > 0.0 {
+                    let next_x = (current_scroll_x + resolved.dx).clamp(0.0, max_scroll_x);
+                    scroll = scroll.horizontal_scroll_offset(next_x);
+                    ui.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
+                }
+            }
         }
 
         let scroll_output = scroll.show_viewport(ui, |ui, viewport| {
@@ -3056,7 +3209,11 @@ impl Tab {
             }
         });
 
-        let scroll_x = scroll_output.state.clamped_offset().x;
+        let scroll_x = scroll_output
+            .state
+            .unclamped_offset()
+            .x
+            .clamp(0.0, max_scroll_x);
         self.last_scroll_offset.x = scroll_x;
         self.scroll_to_selected = false;
         let viewport = MarqueeViewport {
@@ -5205,6 +5362,80 @@ mod tests {
             ensure_visible_offset(230.0, viewport, total, 0.0, 224.0),
             0.0
         );
+    }
+
+    #[test]
+    fn resolve_wheel_scroll_delta_list_scrolls_horizontally_and_respects_native_x_and_ctrl() {
+        let down = resolve_wheel_scroll_delta(ViewMode::List, Vec2::new(0.0, -12.0), false, false);
+        assert_eq!(down, ResolvedWheelScroll { dx: 12.0, dy: 0.0 });
+
+        let up = resolve_wheel_scroll_delta(ViewMode::List, Vec2::new(0.0, 9.0), false, false);
+        assert_eq!(up, ResolvedWheelScroll { dx: -9.0, dy: 0.0 });
+
+        let native_x_and_y =
+            resolve_wheel_scroll_delta(ViewMode::List, Vec2::new(7.0, -12.0), false, false);
+        assert_eq!(
+            native_x_and_y,
+            ResolvedWheelScroll { dx: -7.0, dy: 0.0 }
+        );
+
+        let native_x =
+            resolve_wheel_scroll_delta(ViewMode::List, Vec2::new(-4.0, 0.0), false, false);
+        assert_eq!(native_x, ResolvedWheelScroll { dx: 4.0, dy: 0.0 });
+
+        let ctrl =
+            resolve_wheel_scroll_delta(ViewMode::List, Vec2::new(7.0, -12.0), true, false);
+        assert_eq!(ctrl, ResolvedWheelScroll { dx: 0.0, dy: 0.0 });
+
+        assert_eq!(clamp_scroll_offset(10.0, 50.0, 400.0, 150.0), 60.0);
+        assert_eq!(clamp_scroll_offset(230.0, 50.0, 400.0, 150.0), 250.0);
+        assert_eq!(clamp_scroll_offset(5.0, -20.0, 400.0, 150.0), 0.0);
+        assert_eq!(clamp_scroll_offset(5.0, 20.0, 100.0, 150.0), 0.0);
+    }
+
+    #[test]
+    fn resolve_wheel_scroll_delta_details_separates_vertical_shift_horizontal_and_ctrl() {
+        let vertical =
+            resolve_wheel_scroll_delta(ViewMode::Details, Vec2::new(0.0, -15.0), false, false);
+        assert_eq!(vertical, ResolvedWheelScroll { dx: 0.0, dy: 15.0 });
+
+        let shift =
+            resolve_wheel_scroll_delta(ViewMode::Details, Vec2::new(0.0, -15.0), false, true);
+        assert_eq!(shift, ResolvedWheelScroll { dx: 15.0, dy: 0.0 });
+
+        let shift_with_x =
+            resolve_wheel_scroll_delta(ViewMode::Details, Vec2::new(-4.0, -15.0), false, true);
+        assert_eq!(shift_with_x, ResolvedWheelScroll { dx: 4.0, dy: 0.0 });
+
+        let native =
+            resolve_wheel_scroll_delta(ViewMode::Details, Vec2::new(6.0, -5.0), false, false);
+        assert_eq!(native, ResolvedWheelScroll { dx: -6.0, dy: 5.0 });
+
+        let ctrl =
+            resolve_wheel_scroll_delta(ViewMode::Details, Vec2::new(0.0, -15.0), true, false);
+        assert_eq!(ctrl, ResolvedWheelScroll { dx: 0.0, dy: 0.0 });
+    }
+
+    #[test]
+    fn resolve_wheel_scroll_delta_icons_scroll_vertically_only() {
+        for mode in [
+            ViewMode::SmallIcons,
+            ViewMode::LargeIcons,
+            ViewMode::GiantIcons,
+        ] {
+            let normal = resolve_wheel_scroll_delta(mode, Vec2::new(8.0, -15.0), false, false);
+            assert_eq!(normal, ResolvedWheelScroll { dx: 0.0, dy: 15.0 });
+
+            let ctrl = resolve_wheel_scroll_delta(mode, Vec2::new(8.0, -15.0), true, false);
+            assert_eq!(ctrl, ResolvedWheelScroll { dx: 0.0, dy: 0.0 });
+        }
+        let large = resolve_wheel_scroll_delta(
+            ViewMode::LargeIcons,
+            Vec2::new(0.0, 7.0),
+            false,
+            false,
+        );
+        assert_eq!(large, ResolvedWheelScroll { dx: 0.0, dy: -7.0 });
     }
 
     #[test]
