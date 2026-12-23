@@ -164,6 +164,25 @@ pub struct DirectoryError {
     pub auth: Option<SmbAuthRequest>,
 }
 
+/// Resultado de resolver una ruta escrita en la barra de direcciones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddressResolution {
+    Directory(PathBuf),
+    VirtualZip(PathBuf),
+    ExistingFile {
+        path: PathBuf,
+        parent: PathBuf,
+        file_name: String,
+    },
+    MissingWithExistingParent {
+        requested: PathBuf,
+        parent: PathBuf,
+    },
+    MissingWithMissingParent {
+        requested: PathBuf,
+    },
+}
+
 /// Eventos que llegan al hilo principal desde los trabajadores.
 #[derive(Debug)]
 pub enum FsMessage {
@@ -181,6 +200,11 @@ pub enum FsMessage {
         tab_id: u64,
         request_id: u64,
         result: Result<Vec<EntryInfo>, DirectoryError>,
+    },
+    AddressResolved {
+        tab_id: u64,
+        request_id: u64,
+        resolution: AddressResolution,
     },
     DrivesLoaded {
         drives: Vec<DriveInfo>,
@@ -351,6 +375,83 @@ pub fn spawn_filter_session_tabs(ctx: egui::Context, tx: Sender<FsMessage>, path
         let _ = tx.send(FsMessage::SessionTabsLoaded { paths });
         ctx.request_repaint();
     });
+}
+
+/// Resuelve una ruta de la barra de direcciones sin bloquear el hilo de la UI.
+pub fn spawn_resolve_address(
+    ctx: egui::Context,
+    tx: Sender<FsMessage>,
+    tab_id: u64,
+    request_id: u64,
+    path: PathBuf,
+) {
+    thread::spawn(move || {
+        let resolution = resolve_address_target(path);
+        let _ = tx.send(FsMessage::AddressResolved {
+            tab_id,
+            request_id,
+            resolution,
+        });
+        ctx.request_repaint();
+    });
+}
+
+fn address_error_needs_directory_flow(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    err.raw_os_error().is_some_and(|status| {
+        let status = status as u32;
+        network::is_auth_status(status) || matches!(status, 1219 | 2202)
+    })
+}
+
+/// Clasifica una ruta escrita en la barra de direcciones. Se ejecuta en el
+/// hilo worker para no hacer E/S en el hilo de la UI.
+pub fn resolve_address_target(path: PathBuf) -> AddressResolution {
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_dir() => AddressResolution::Directory(path),
+        Ok(_) => {
+            if crate::archive::is_zip_path(&path) {
+                return AddressResolution::VirtualZip(path);
+            }
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            let file_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match parent {
+                Some(parent) => AddressResolution::ExistingFile {
+                    path,
+                    parent,
+                    file_name,
+                },
+                None => AddressResolution::Directory(path),
+            }
+        }
+        Err(err) => {
+            if address_error_needs_directory_flow(&err) {
+                return AddressResolution::Directory(path);
+            }
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            if let Some(parent) = parent
+                && fs::metadata(&parent).is_ok_and(|meta| meta.is_dir())
+            {
+                AddressResolution::MissingWithExistingParent {
+                    requested: path,
+                    parent,
+                }
+            } else {
+                AddressResolution::MissingWithMissingParent { requested: path }
+            }
+        }
+    }
 }
 
 /// Lee un directorio en un hilo aparte y devuelve los metadatos ya recopilados.
@@ -2825,6 +2926,51 @@ mod tests {
 
         let missing = io::Error::from_raw_os_error(53);
         assert!(directory_error(path, &missing).auth.is_none());
+    }
+
+    #[test]
+    fn resolve_address_target_classifies_real_paths() {
+        let root = temp_dir("address_resolution");
+        let archive = root.join("paquete.zip");
+        let file = root.join("notas.md");
+        fs::write(&archive, b"zip").expect("crear zip");
+        fs::write(&file, b"notas").expect("crear archivo");
+
+        assert_eq!(
+            resolve_address_target(root.clone()),
+            AddressResolution::Directory(root.clone())
+        );
+        assert_eq!(
+            resolve_address_target(archive.clone()),
+            AddressResolution::VirtualZip(archive)
+        );
+        assert_eq!(
+            resolve_address_target(file.clone()),
+            AddressResolution::ExistingFile {
+                path: file,
+                parent: root.clone(),
+                file_name: "notas.md".to_owned(),
+            }
+        );
+
+        let missing_child = root.join("no_existe.txt");
+        assert_eq!(
+            resolve_address_target(missing_child.clone()),
+            AddressResolution::MissingWithExistingParent {
+                requested: missing_child,
+                parent: root.clone(),
+            }
+        );
+
+        let missing_deep = root.join("carpeta_inexistente").join("archivo.txt");
+        assert_eq!(
+            resolve_address_target(missing_deep.clone()),
+            AddressResolution::MissingWithMissingParent {
+                requested: missing_deep,
+            }
+        );
+
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]

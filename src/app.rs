@@ -13,8 +13,8 @@ use crate::archive::{self, ArchiveMessage};
 use crate::bulk_rename::BulkRenameSource;
 use crate::config::{Config, IntegrationEntry, ThemeMode, ViewMode};
 use crate::fs_ops::{
-    self, ConflictChoice, ConflictResponse, DriveInfo, FsMessage, OperationOutcome, TransferMode,
-    TransferRequest, VisibilityOptions,
+    self, AddressResolution, ConflictChoice, ConflictResponse, DriveInfo, FsMessage,
+    OperationOutcome, TransferMode, TransferRequest, VisibilityOptions,
 };
 use crate::i18n::Lang;
 use crate::integrations::{
@@ -165,6 +165,20 @@ impl Startup {
             system_dark: detect_system_dark(),
             system_lang: Lang::detect_system(),
         }
+    }
+}
+
+fn address_filter_hides_path(tab: &Tab, path: &Path) -> bool {
+    if tab.filter.is_empty() {
+        return false;
+    }
+    let Some(entry) = tab.entries.iter().find(|entry| same_path(&entry.path, path)) else {
+        return false;
+    };
+    if let Some(glob) = &tab.filter_glob {
+        !glob.is_match(&entry.name)
+    } else {
+        !entry.name_lower.contains(&tab.filter_lower)
     }
 }
 
@@ -516,6 +530,7 @@ impl YexApp {
             tab.search = SearchState::default();
 
             tab.pending_request = None;
+            tab.pending_address_request = None;
             tab.pending_preserve_state = false;
             if let TabLocation::Archive { inner_path, .. } = &location
                 && same_archive_file
@@ -1009,6 +1024,20 @@ impl YexApp {
                     if let Some(auth) = auth_request {
                         self.open_smb_login(tab_id, auth);
                     }
+                }
+                FsMessage::AddressResolved {
+                    tab_id,
+                    request_id,
+                    resolution,
+                } => {
+                    let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+                        continue;
+                    };
+                    if self.tabs[index].pending_address_request != Some(request_id) {
+                        continue;
+                    }
+                    self.tabs[index].pending_address_request = None;
+                    self.apply_address_resolution(index, resolution);
                 }
                 FsMessage::SmbConnectFinished {
                     tab_id,
@@ -2604,6 +2633,91 @@ impl YexApp {
             });
     }
 
+    fn prepare_existing_file_address(&mut self, tab_index: usize, path: &Path, parent: &Path) {
+        let Some(tab) = self.tabs.get_mut(tab_index) else {
+            return;
+        };
+        let in_parent = matches!(&tab.location, TabLocation::Path(current) if same_path(current, parent))
+            && !tab.loading
+            && tab.error.is_none();
+        if in_parent {
+            if tab.search.active {
+                tab.set_search_active(false);
+            }
+            if !tab.filter.is_empty() && address_filter_hides_path(tab, path) {
+                tab.filter.clear();
+                tab.filter_lower.clear();
+                tab.filter_glob = None;
+                tab.rebuild_visible();
+            }
+            tab.pending_select = Some(path.to_path_buf());
+            tab.select_pending();
+            tab.path_input = tab.location.display_input();
+        } else {
+            self.navigate_tab(tab_index, parent.to_path_buf());
+            if let Some(tab) = self.tabs.get_mut(tab_index) {
+                tab.pending_select = Some(path.to_path_buf());
+            }
+        }
+    }
+
+    pub(crate) fn apply_address_resolution(
+        &mut self,
+        tab_index: usize,
+        resolution: AddressResolution,
+    ) {
+        if tab_index >= self.tabs.len() {
+            return;
+        }
+        match resolution {
+            AddressResolution::Directory(path) => self.navigate_tab(tab_index, path),
+            AddressResolution::VirtualZip(path) => {
+                self.load_tab_location(
+                    tab_index,
+                    TabLocation::Archive {
+                        archive_path: path,
+                        inner_path: String::new(),
+                    },
+                    true,
+                );
+            }
+            AddressResolution::ExistingFile { path, parent, .. } => {
+                self.prepare_existing_file_address(tab_index, &path, &parent);
+                self.record_recent(&path, false);
+                self.notice = None;
+                fs_ops::spawn_open_path(self.ctx.clone(), self.fs_tx.clone(), path);
+            }
+            AddressResolution::MissingWithExistingParent { requested, parent } => {
+                let already_there = self.tabs.get(tab_index).is_some_and(|tab| {
+                    matches!(&tab.location, TabLocation::Path(current) if same_path(current, &parent))
+                        && !tab.loading
+                        && tab.error.is_none()
+                });
+                if already_there {
+                    let tab = &mut self.tabs[tab_index];
+                    tab.path_input = tab.location.display_input();
+                    tab.path_edit_mode = false;
+                } else {
+                    self.navigate_tab(tab_index, parent.clone());
+                }
+                self.dialog = Some(Dialog::AddressError {
+                    requested,
+                    opened_parent: Some(parent),
+                });
+            }
+            AddressResolution::MissingWithMissingParent { requested } => {
+                if let Some(tab) = self.tabs.get_mut(tab_index) {
+                    tab.path_input = tab.location.display_input();
+                    tab.path_edit_mode = false;
+                }
+                self.dialog = Some(Dialog::AddressError {
+                    requested,
+                    opened_parent: None,
+                });
+            }
+        }
+    }
+
     pub(crate) fn open_entry_in_tab(&mut self, tab_index: usize, path: PathBuf, is_dir: bool) {
         if is_dir {
             self.navigate_tab(tab_index, path);
@@ -3112,6 +3226,20 @@ impl YexApp {
             ToolbarAction::Up => self.go_up(),
             ToolbarAction::Reload => self.reload_active(),
             ToolbarAction::Navigate(path) => self.navigate_active(path),
+            ToolbarAction::SubmitAddress(path) => {
+                let request_id = self.next_request_id;
+                self.next_request_id = self.next_request_id.wrapping_add(1);
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    tab.pending_address_request = Some(request_id);
+                    fs_ops::spawn_resolve_address(
+                        self.ctx.clone(),
+                        self.fs_tx.clone(),
+                        tab.id,
+                        request_id,
+                        path,
+                    );
+                }
+            }
             ToolbarAction::NavigateArchive(archive_path, inner_path) => {
                 let index = self.active_tab;
                 self.load_tab_location(
@@ -5765,5 +5893,329 @@ mod tests {
                 .iter()
                 .any(|e| e.action == PaletteAction::ResetColumnWidths)
         );
+    }
+
+    fn test_app(tab: Tab) -> YexApp {
+        let (fs_tx, fs_rx) = mpsc::channel();
+        let (search_tx, search_rx) = mpsc::channel();
+        let (preview_tx, preview_rx) = mpsc::channel();
+        let (integration_tx, integration_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        let (trash_bin_tx, trash_bin_rx) = mpsc::channel();
+        let (archive_tx, archive_rx) = mpsc::channel();
+        YexApp {
+            #[cfg(feature = "hidden-qa")]
+            qa_snapshot: None,
+            home_dir: PathBuf::from(r"C:\"),
+            ctx: egui::Context::default(),
+            config: Config::default(),
+            tabs: vec![tab],
+            active_tab: 0,
+            next_tab_id: 2,
+            next_request_id: 1,
+            fs_tx,
+            fs_rx,
+            drives: Vec::new(),
+            remote_drives: HashSet::new(),
+            drives_loading: false,
+            file_watcher: None,
+            network_poll_last: None,
+            native_paste_down: false,
+            native_drag_active: false,
+            dragging_tab: None,
+            tab_drag_delta: 0.0,
+            quick_links: Vec::new(),
+            favorites: Vec::new(),
+            notice: None,
+            dark_mode: true,
+            system_dark: true,
+            system_lang: Lang::Es,
+            lang: Lang::Es,
+            settings_open: false,
+            settings_section: SettingsSection::default(),
+            default_explorer_enabled: false,
+            default_explorer_busy: false,
+            importing_pins: false,
+            file_clipboard: None,
+            active_operation: None,
+            next_operation_id: 1,
+            dialog: None,
+            search_tx,
+            search_rx,
+            preview_tx,
+            preview_rx,
+            preview: PreviewState::default(),
+            next_preview_request_id: 1,
+            thumbnails: ThumbnailCache::new(),
+            properties: None,
+            next_properties_request_id: 1,
+            integration_tx,
+            integration_rx,
+            detecting_integrations: false,
+            detecting_integrations_manual: false,
+            available_integrations: AvailableIntegrations::default(),
+            defender_scanning: false,
+            defender_result: None,
+            smb_login: None,
+            conflicts: VecDeque::new(),
+            close_confirmation: None,
+            window_hwnd: 0,
+            titlebar_hit_test: None,
+            app_icon: None,
+            background_close: false,
+            close_when_operation_ends: false,
+            transfer_active: Vec::new(),
+            transfer_queue: VecDeque::new(),
+            transfer_panel_minimized: false,
+            undo_stack: VecDeque::new(),
+            undo_in_progress: false,
+            restore_pending: false,
+            update_tx,
+            update_rx,
+            update_status: UpdateStatus::Idle,
+            update_info: None,
+            update_dialog_open: false,
+            update_close_allowed: false,
+            trash_busy: false,
+            trash_bin_tx,
+            trash_bin_rx,
+            archive_busy: false,
+            archive_tx,
+            archive_rx,
+            bulk_rename: None,
+            extract_archive: None,
+            palette: None,
+            recent_history: RecentHistory::default(),
+            cached_wt_exe: None,
+            cached_gdrive_roots: Vec::new(),
+            transfer_registry: Arc::new(Mutex::new(Vec::new())),
+            taskbar_monitor_running: Arc::new(AtomicBool::new(false)),
+            transfers_in_flight: Arc::new(AtomicUsize::new(0)),
+            batch_total: Arc::new(AtomicUsize::new(0)),
+            batch_failures: Arc::new(AtomicUsize::new(0)),
+            ui_suspended: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn entry_at(path: &Path) -> EntryInfo {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        EntryInfo {
+            name_lower: name.to_lowercase(),
+            name,
+            path: path.to_path_buf(),
+            is_dir: false,
+            size: 0,
+            created: None,
+            modified: None,
+            is_mpeg_ts: false,
+            relative_location: None,
+        }
+    }
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("reloj del sistema")
+            .as_nanos();
+        let path = env::temp_dir().join(format!(
+            "yex_app_test_{label}_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&path).expect("crear carpeta temporal");
+        path
+    }
+
+    fn key_event(key: Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn run_dialog_frame(app: &mut YexApp, events: Vec<egui::Event>) {
+        let ctx = app.ctx.clone();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1000.0, 650.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |_ui| {
+                app.show_dialog();
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn address_existing_file_in_same_folder_clears_filter_and_selects_file() {
+        let parent = PathBuf::from(r"C:\root");
+        let target = parent.join("notas.md");
+        let other = parent.join("otro.txt");
+        let mut tab = Tab::new(1, parent.clone());
+        tab.set_entries(vec![entry_at(&other), entry_at(&target)]);
+        tab.filter = "zzz".to_owned();
+        tab.apply_filter();
+        tab.set_search_active(true);
+        assert!(tab.visible.is_empty());
+
+        let mut app = test_app(tab);
+        app.prepare_existing_file_address(0, &target, &parent);
+
+        let tab = &app.tabs[0];
+        assert!(!tab.search.active);
+        assert!(tab.filter.is_empty());
+        assert!(tab.filter_lower.is_empty());
+        assert!(tab.filter_glob.is_none());
+        assert_eq!(tab.visible.len(), 2);
+        assert!(tab.selected.contains(&target));
+        assert!(tab.scroll_to_selected);
+        assert!(tab.pending_select.is_none());
+        assert_eq!(tab.path_input, tab.location.display_input());
+    }
+
+    #[test]
+    fn address_existing_file_missing_from_entries_keeps_selection_intact() {
+        let parent = PathBuf::from(r"C:\root");
+        let hidden = parent.join("oculto.txt");
+        let visible = parent.join("visible.txt");
+        let mut tab = Tab::new(1, parent.clone());
+        tab.set_entries(vec![entry_at(&visible)]);
+
+        let mut app = test_app(tab);
+        app.prepare_existing_file_address(0, &hidden, &parent);
+
+        let tab = &app.tabs[0];
+        assert!(!tab.selected.contains(&hidden));
+        assert!(tab.selected.is_empty());
+        assert!(tab.pending_select.is_none());
+        assert!(!tab.scroll_to_selected);
+        assert!(tab.error.is_none());
+    }
+
+    #[test]
+    fn address_existing_file_from_another_folder_selects_after_directory_loaded() {
+        let root = temp_test_dir("address_case_b");
+        let parent = root.join("parent");
+        let other = root.join("other");
+        std::fs::create_dir_all(&parent).expect("crear padre");
+        std::fs::create_dir_all(&other).expect("crear otra carpeta");
+        let target = parent.join("destino.txt");
+        std::fs::write(&target, b"hola").expect("crear archivo");
+        let tab = Tab::new(1, other);
+
+        let mut app = test_app(tab);
+        app.prepare_existing_file_address(0, &target, &parent);
+        {
+            let tab = &app.tabs[0];
+            assert!(matches!(&tab.location, TabLocation::Path(path) if path == &parent));
+            assert!(tab.loading);
+            assert_eq!(tab.pending_select.as_deref(), Some(target.as_path()));
+        }
+
+        let request_id = app.tabs[0].pending_request.expect("petición pendiente");
+        app.fs_tx
+            .send(FsMessage::DirectoryLoaded {
+                tab_id: app.tabs[0].id,
+                request_id,
+                result: Ok(vec![entry_at(&target)]),
+            })
+            .expect("simular DirectoryLoaded");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_fs_messages();
+            if !app.tabs[0].loading {
+                break;
+            }
+            assert!(Instant::now() < deadline, "carga de carpeta agotada");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let tab = &app.tabs[0];
+        assert!(tab.error.is_none());
+        assert!(tab.selected.contains(&target));
+        assert!(tab.scroll_to_selected);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn address_error_case_c_closes_with_escape_and_preserves_view() {
+        let parent = PathBuf::from(r"C:\root");
+        let requested = parent.join("no_existe.txt");
+        let mut tab = Tab::new(1, parent.clone());
+        tab.set_entries(vec![entry_at(&parent.join("a.txt")), entry_at(&parent.join("b.txt"))]);
+        let mut app = test_app(tab);
+
+        app.apply_address_resolution(
+            0,
+            AddressResolution::MissingWithExistingParent {
+                requested: requested.clone(),
+                parent: parent.clone(),
+            },
+        );
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::AddressError { requested: r, opened_parent: Some(p) })
+                if r == &requested && p == &parent
+        ));
+        let entries_before = app.tabs[0].entries.len();
+        let location_before = app.tabs[0].location.clone();
+
+        run_dialog_frame(&mut app, Vec::new());
+        assert!(app.dialog.is_some());
+        run_dialog_frame(
+            &mut app,
+            vec![key_event(Key::Escape, true), key_event(Key::Escape, false)],
+        );
+
+        assert!(app.dialog.is_none());
+        assert_eq!(app.tabs[0].entries.len(), entries_before);
+        assert_eq!(app.tabs[0].location, location_before);
+        assert!(app.tabs[0].error.is_none());
+    }
+
+    #[test]
+    fn address_error_case_d_closes_with_enter_and_preserves_view() {
+        let parent = PathBuf::from(r"C:\root");
+        let requested = PathBuf::from(r"C:\no_existe\archivo.txt");
+        let mut tab = Tab::new(1, parent);
+        tab.set_entries(vec![entry_at(Path::new(r"C:\root\a.txt"))]);
+        let mut app = test_app(tab);
+
+        app.apply_address_resolution(
+            0,
+            AddressResolution::MissingWithMissingParent {
+                requested: requested.clone(),
+            },
+        );
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::AddressError { requested: r, opened_parent: None })
+                if r == &requested
+        ));
+        let entries_before = app.tabs[0].entries.len();
+        let location_before = app.tabs[0].location.clone();
+
+        run_dialog_frame(&mut app, Vec::new());
+        assert!(app.dialog.is_some());
+        run_dialog_frame(
+            &mut app,
+            vec![key_event(Key::Enter, true), key_event(Key::Enter, false)],
+        );
+
+        assert!(app.dialog.is_none());
+        assert_eq!(app.tabs[0].entries.len(), entries_before);
+        assert_eq!(app.tabs[0].location, location_before);
+        assert!(app.tabs[0].error.is_none());
     }
 }

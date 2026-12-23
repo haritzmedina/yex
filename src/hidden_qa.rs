@@ -103,6 +103,7 @@ pub fn feed(ctx: &egui::Context, input: &mut RawInput, snapshot: &mut Option<isi
                     65 => Key::A,
                     67 => Key::C,
                     75 => Key::K,
+                    76 => Key::L,
                     90 => Key::Z,
                     113 => Key::F2,
                     _ => panic!("unknown QA key: {value}"),
@@ -229,6 +230,16 @@ pub fn publish(app: &YexApp, revision: isize) {
         Some(Dialog::NewNotepadFile { input, .. }) => Some(input),
         _ => None,
     };
+    let address_error = match &app.dialog {
+        Some(Dialog::AddressError {
+            requested,
+            opened_parent,
+        }) => Some(json!({
+            "requested": requested.display().to_string(),
+            "opened_parent": opened_parent.as_ref().map(|path| path.display().to_string()),
+        })),
+        _ => None,
+    };
     let _ = qa.report.send(json!({
         "revision": revision, "labels": labels, "palette": palette, "file_input": file_input,
         "archive": tab.archive_location().map(|(_, path)| path), "trash": tab.is_recycle_bin(),
@@ -236,6 +247,10 @@ pub fn publish(app: &YexApp, revision: isize) {
         "selected_names": tab.selected.iter().filter_map(|path| path.file_name()).map(|name| name.to_string_lossy()).collect::<Vec<_>>(),
         "ctrl": ctx.input(|input| input.modifiers.ctrl),
         "properties": app.properties.as_ref().and_then(|state| state.multi.as_ref()).is_some(),
+        "address_error": address_error,
+        "tab_error": tab.error,
+        "entries_count": tab.entries.len(),
+        "current_dir": tab.current_dir().map(|path| path.display().to_string()),
     }));
 }
 

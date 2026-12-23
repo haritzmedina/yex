@@ -184,6 +184,10 @@ pub(crate) enum Dialog {
         count: usize,
     },
     ConfirmDefaultExplorer,
+    AddressError {
+        requested: PathBuf,
+        opened_parent: Option<PathBuf>,
+    },
 }
 
 pub(crate) enum DialogSubmit {
@@ -262,6 +266,7 @@ impl YexApp {
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
+        let is_address_error = matches!(dialog, Dialog::AddressError { .. });
 
         let mut submit: Option<DialogSubmit> = None;
         let mut cancel = false;
@@ -644,6 +649,39 @@ impl YexApp {
                             }
                         });
                     }
+                    Dialog::AddressError {
+                        requested,
+                        opened_parent,
+                    } => {
+                        ui.heading(s.dlg_address_error_title);
+                        ui.add_space(6.0);
+                        let message = if opened_parent.is_some() {
+                            s.dlg_address_missing_opened_parent
+                        } else {
+                            s.dlg_address_missing_all
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(message).size(13.0))
+                                .wrap_mode(TextWrapMode::Wrap),
+                        );
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(requested.display().to_string())
+                                    .monospace()
+                                    .size(12.5)
+                                    .weak(),
+                            )
+                            .wrap_mode(TextWrapMode::Wrap),
+                        );
+                        ui.add_space(12.0);
+                        let enter = ui.input(|input| input.key_pressed(Key::Enter));
+                        let ok_button = ui.button(s.ok);
+                        modal_focus.set_first(&ok_button);
+                        if ok_button.clicked() || enter {
+                            cancel = true;
+                        }
+                    }
                     Dialog::ConfirmDefaultExplorer => {
                         ui.heading(s.dlg_default_explorer_title);
                         ui.add_space(6.0);
@@ -695,6 +733,8 @@ impl YexApp {
             }
         } else if !cancel {
             self.dialog = Some(dialog);
+        } else if is_address_error {
+            self.restore_view_focus();
         }
     }
 

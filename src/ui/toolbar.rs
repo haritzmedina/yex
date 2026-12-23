@@ -43,6 +43,7 @@ pub(crate) enum ToolbarAction {
     Up,
     Reload,
     Navigate(PathBuf),
+    SubmitAddress(PathBuf),
     NavigateArchive(PathBuf, String),
     OpenSettings,
     ToggleSearch,
@@ -482,7 +483,8 @@ impl YexApp {
                                         if let Some(path) =
                                             resolve_input_path(&tab.path_input, &base_dir)
                                         {
-                                            toolbar_action = Some(ToolbarAction::Navigate(path));
+                                            toolbar_action =
+                                                Some(ToolbarAction::SubmitAddress(path));
                                         }
                                         tab.path_edit_mode = false;
                                         tab.path_input = tab.location.display_input();
@@ -1383,7 +1385,12 @@ fn select_all_text(ui: &egui::Ui, response: &egui::Response, text: &str) {
 }
 
 fn resolve_input_path(input: &str, current_dir: &Path) -> Option<PathBuf> {
-    let trimmed = input.trim().trim_matches('"');
+    let trimmed = input.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    let trimmed = unquoted.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -1454,6 +1461,26 @@ mod tests {
         assert_eq!(segments[0].1, PathBuf::from(r"\\servidor"));
         assert_eq!(segments[1].1, PathBuf::from(r"\\servidor\recurso"));
         assert_eq!(segments[2].1, PathBuf::from(r"\\servidor\recurso\carpeta"));
+    }
+
+    #[test]
+    fn address_input_trims_spaces_and_outer_quotes() {
+        assert_eq!(
+            resolve_input_path(r#"  "E:\ruta\archivo.md"  "#, Path::new(r"C:\Users")),
+            Some(PathBuf::from(r"E:\ruta\archivo.md"))
+        );
+        assert_eq!(
+            resolve_input_path(r#"  "  E:\ruta\archivo.md  "  "#, Path::new(r"C:\Users")),
+            Some(PathBuf::from(r"E:\ruta\archivo.md"))
+        );
+        assert_eq!(
+            resolve_input_path("  \"notas\"  ", Path::new(r"C:\Users")),
+            Some(PathBuf::from(r"C:\Users\notas"))
+        );
+        assert_eq!(
+            resolve_input_path("   \"   \"   ", Path::new(r"C:\Users")),
+            None
+        );
     }
 
     #[test]

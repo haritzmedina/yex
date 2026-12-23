@@ -611,6 +611,77 @@ fn end_to_end_hidden_desktop() {
         f["trash"] == true && f["loading"] == false
     });
 
+    // Resolución inteligente de rutas: Caso C (elemento inexistente con padre
+    // existente) y Caso D (ruta y padre inexistentes) con modal limpio.
+    ui.key(76, true);
+    ui.frame();
+    ui.replace_text(&files.display().to_string());
+    ui.frame();
+    ui.key(13, false);
+    ui.until("back to files via address bar", |f| {
+        f["current_dir"] == serde_json::json!(files.display().to_string())
+            && f["loading"] == false
+            && label(f, "archivo.zip")
+    });
+
+    let parent = files.join("Proyecto con espacios");
+    let missing_with_parent = parent.join("archivo_inexistente_qa.txt");
+    ui.key(76, true);
+    ui.frame();
+    ui.replace_text(&missing_with_parent.display().to_string());
+    ui.frame();
+    ui.key(13, false);
+    let case_c = ui.until("Case C opens parent and address error modal", |f| {
+        !f["address_error"].is_null()
+            && f["address_error"]["requested"]
+                == serde_json::json!(missing_with_parent.display().to_string())
+            && f["address_error"]["opened_parent"]
+                == serde_json::json!(parent.display().to_string())
+            && f["current_dir"] == serde_json::json!(parent.display().to_string())
+            && f["loading"] == false
+            && f["tab_error"].is_null()
+    });
+    assert!(label(&case_c, "Ruta no encontrada"));
+    assert!(label(&case_c, "Aceptar"));
+    let case_c_entries = case_c["entries_count"].as_u64().unwrap();
+    ui.key(27, false);
+    let case_c_closed = ui.until("Case C closes address error with Esc", |f| {
+        f["address_error"].is_null()
+            && !label(f, "Ruta no encontrada")
+            && f["current_dir"] == serde_json::json!(parent.display().to_string())
+            && f["entries_count"] == case_c_entries
+            && f["tab_error"].is_null()
+    });
+    assert!(!label(&case_c_closed, "Ruta no encontrada"));
+
+    let missing_everywhere = files
+        .join("carpeta_inexistente_qa")
+        .join("archivo_inexistente_qa.txt");
+    ui.key(76, true);
+    ui.frame();
+    ui.replace_text(&missing_everywhere.display().to_string());
+    ui.frame();
+    ui.key(13, false);
+    let case_d = ui.until("Case D keeps view and shows address error modal", |f| {
+        !f["address_error"].is_null()
+            && f["address_error"]["requested"]
+                == serde_json::json!(missing_everywhere.display().to_string())
+            && f["address_error"]["opened_parent"].is_null()
+            && f["current_dir"] == serde_json::json!(parent.display().to_string())
+            && f["entries_count"] == case_c_entries
+            && f["tab_error"].is_null()
+    });
+    assert!(label(&case_d, "Ruta no encontrada"));
+    ui.key(13, false);
+    let case_d_closed = ui.until("Case D closes address error with Enter", |f| {
+        f["address_error"].is_null()
+            && !label(f, "Ruta no encontrada")
+            && f["current_dir"] == serde_json::json!(parent.display().to_string())
+            && f["entries_count"] == case_c_entries
+            && f["tab_error"].is_null()
+    });
+    assert!(!label(&case_d_closed, "Ruta no encontrada"));
+
     assert_ne!(unsafe { PostMessageW(window, WM_CLOSE, 0, 0) }, 0);
     assert_eq!(
         unsafe { WaitForSingleObject(process.handle, 5000) },
@@ -1069,4 +1140,126 @@ fn v140_visual_qa() {
     drop(desktop);
     drop(sandbox);
     println!("v1.4.0 visual QA passed. Screenshots in {}", report.display());
+}
+
+#[test]
+#[ignore = "QA visual en escritorio oculto para resolución de barra de direcciones"]
+fn address_bar_resolution_hidden_qa() {
+    let sandbox = Sandbox::create();
+    let files = sandbox.0.join("files");
+    let exe = std::env::var_os("YEX_QA_EXE").map_or_else(release_exe_path, PathBuf::from);
+    let mut desktop = HiddenDesktop::create("yex_qa_hidden");
+    let process = LaunchedProcess::spawn_with_args(
+        &exe,
+        &[
+            OsStr::new("--qa-hidden"),
+            sandbox.0.as_os_str(),
+            files.as_os_str(),
+        ],
+        &mut desktop,
+    );
+    let desktop_thread = DesktopThread::attach(desktop.handle);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let window = loop {
+        if let Some(window) = desktop.visible_window(process.pid) {
+            break window;
+        }
+        assert!(Instant::now() < deadline, "hidden yex failed to start");
+        thread::sleep(Duration::from_millis(30));
+    };
+
+    let mut ui = UiDriver {
+        window,
+        root: &sandbox.0,
+        revision: 0,
+    };
+    ui.until("initial folder loaded", |f| {
+        f["current_dir"] == serde_json::json!(files.display().to_string())
+            && f["loading"] == false
+            && label(f, "notas.txt")
+    });
+
+    // Caso C: ruta inexistente con carpeta padre existente -> navega al padre,
+    // muestra modal limpio sin destruir la vista de archivos, y cierra con Esc.
+    let parent = files.join("Proyecto con espacios");
+    let missing_with_parent = parent.join("archivo_inexistente_qa.txt");
+    ui.key(76, true);
+    ui.frame();
+    ui.replace_text(&missing_with_parent.display().to_string());
+    ui.frame();
+    ui.key(13, false);
+    let case_c = ui.until("Case C opens parent and address error modal", |f| {
+        !f["address_error"].is_null()
+            && f["address_error"]["requested"]
+                == serde_json::json!(missing_with_parent.display().to_string())
+            && f["address_error"]["opened_parent"]
+                == serde_json::json!(parent.display().to_string())
+            && f["current_dir"] == serde_json::json!(parent.display().to_string())
+            && f["loading"] == false
+            && f["tab_error"].is_null()
+    });
+    assert!(label(&case_c, "Ruta no encontrada"));
+    assert!(label(&case_c, "Aceptar"));
+    let case_c_entries = case_c["entries_count"].as_u64().unwrap();
+    ui.key(27, false);
+    let case_c_closed = ui.until("Case C closes address error with Esc", |f| {
+        f["address_error"].is_null()
+            && !label(f, "Ruta no encontrada")
+            && f["current_dir"] == serde_json::json!(parent.display().to_string())
+            && f["entries_count"] == case_c_entries
+            && f["tab_error"].is_null()
+    });
+    assert!(!label(&case_c_closed, "Ruta no encontrada"));
+
+    // Caso D: ruta y carpeta padre inexistentes -> mantiene carpeta y vista
+    // intactas, muestra modal limpio y cierra con Enter.
+    let missing_everywhere = files
+        .join("carpeta_inexistente_qa")
+        .join("archivo_inexistente_qa.txt");
+    ui.key(76, true);
+    ui.frame();
+    ui.replace_text(&missing_everywhere.display().to_string());
+    ui.frame();
+    ui.key(13, false);
+    let case_d = ui.until("Case D keeps view and shows address error modal", |f| {
+        !f["address_error"].is_null()
+            && f["address_error"]["requested"]
+                == serde_json::json!(missing_everywhere.display().to_string())
+            && f["address_error"]["opened_parent"].is_null()
+            && f["current_dir"] == serde_json::json!(parent.display().to_string())
+            && f["entries_count"] == case_c_entries
+            && f["tab_error"].is_null()
+    });
+    assert!(label(&case_d, "Ruta no encontrada"));
+    ui.key(13, false);
+    let case_d_closed = ui.until("Case D closes address error with Enter", |f| {
+        f["address_error"].is_null()
+            && !label(f, "Ruta no encontrada")
+            && f["current_dir"] == serde_json::json!(parent.display().to_string())
+            && f["entries_count"] == case_c_entries
+            && f["tab_error"].is_null()
+    });
+    assert!(!label(&case_d_closed, "Ruta no encontrada"));
+
+    // Confirmar 0.000% CPU en reposo tras resolver y cerrar ambos modales.
+    thread::sleep(Duration::from_secs(1));
+    let idle_started = Instant::now();
+    let cpu_before = process.cpu_time_100ns();
+    thread::sleep(Duration::from_secs(3));
+    let cpu_after = process.cpu_time_100ns();
+    let idle_cpu_pct = ((cpu_after.saturating_sub(cpu_before) as f64 / 10_000_000.0)
+        / idle_started.elapsed().as_secs_f64())
+        * 100.0;
+    println!("Address bar QA post-modal idle CPU (3s): {idle_cpu_pct:.3}%");
+    assert!(
+        idle_cpu_pct < 0.1,
+        "post-modal idle CPU too high: {idle_cpu_pct:.3}%"
+    );
+
+    assert_ne!(unsafe { PostMessageW(window, WM_CLOSE, 0, 0) }, 0);
+    assert_eq!(unsafe { WaitForSingleObject(process.handle, 5000) }, 0);
+    drop(process);
+    drop(desktop_thread);
+    drop(desktop);
+    drop(sandbox);
 }
