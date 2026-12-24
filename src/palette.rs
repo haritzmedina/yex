@@ -36,6 +36,8 @@ pub(crate) enum PaletteAction {
     NewWindow,
     OpenTerminal(TerminalShell),
     ConnectNetwork,
+    Undo,
+    Redo,
     Reload,
     ReloadConfig,
     OpenConfigToml,

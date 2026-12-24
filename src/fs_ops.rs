@@ -17,7 +17,7 @@ use walkdir::WalkDir;
 
 use crate::network::{self, SmbAuthRequest};
 use crate::taskbar::TransferTelemetry;
-use crate::undo::{UndoAction, unix_now};
+use crate::undo::{CreateEntry, UndoAction, unix_now};
 use crate::util::{same_path, same_volume};
 
 #[cfg(windows)]
@@ -194,7 +194,7 @@ pub enum FsMessage {
     },
     VirtualFilesPasted {
         target_dir: PathBuf,
-        result: Result<usize, String>,
+        result: Result<Vec<PathBuf>, String>,
     },
     DirectoryLoaded {
         tab_id: u64,
@@ -1241,7 +1241,7 @@ fn run_transfer(
     let mut successes = 0usize;
     let mut skipped = 0usize;
     let mut cancelled = false;
-    let mut copied_paths = Vec::new();
+    let mut copied_entries: Vec<(Option<PathBuf>, PathBuf)> = Vec::new();
     let mut moved_pairs = Vec::new();
 
     for (source, items, bytes, is_dir) in source_info {
@@ -1324,7 +1324,9 @@ fn run_transfer(
                         && let Some(destination) = record.destination
                     {
                         match mode {
-                            TransferMode::Copy => copied_paths.push(destination),
+                            TransferMode::Copy => {
+                                copied_entries.push((Some(source.clone()), destination));
+                            }
                             TransferMode::Move => {
                                 moved_pairs.push((source.clone(), destination));
                             }
@@ -1384,11 +1386,11 @@ fn run_transfer(
     }
 
     let undo = match mode {
-        TransferMode::Copy if !copied_paths.is_empty() => Some(UndoAction::Copy {
-            created: copied_paths,
+        TransferMode::Copy if !copied_entries.is_empty() => Some(UndoAction::CopyBatch {
+            entries: copied_entries,
         }),
         TransferMode::Move if !moved_pairs.is_empty() => {
-            Some(UndoAction::Move { pairs: moved_pairs })
+            Some(UndoAction::MoveBatch { pairs: moved_pairs })
         }
         _ => None,
     };
@@ -1414,70 +1416,45 @@ fn cancelled_outcome(refresh_dirs: Vec<PathBuf>, errors: Vec<String>) -> Operati
     }
 }
 
-/// Deshace un movimiento usando el mismo motor de copia/movimiento, pero en
-/// un hilo de trabajo y sin mostrar progreso en la UI.
+/// Deshace un movimiento: las parejas son `(original_src, actual_dst)` y se
+/// mueven de vuelta de `actual_dst` a `original_src` sin sobrescribir.
+#[allow(dead_code)]
 pub(crate) fn undo_move_pairs(
     pairs: Vec<(PathBuf, PathBuf)>,
 ) -> Result<(usize, Vec<String>, Vec<PathBuf>), String> {
-    let ctx = egui::Context::default();
-    let (tx, _rx) = mpsc::channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let pause = Arc::new(AtomicBool::new(false));
-    let telemetry = Arc::new(TransferTelemetry::new(pause.clone()));
-    let ui_suspended = Arc::new(AtomicBool::new(true));
-    let mut session = TransferContext::new(&ctx, &tx, 0, cancel, pause, telemetry, ui_suspended);
-    session.auto_conflict = Some(ConflictChoice::Skip);
-
     let mut moved = 0usize;
     let mut errors = Vec::new();
     let mut refresh_dirs = Vec::new();
 
-    for (from, to) in pairs {
-        if let Some(parent) = from.parent() {
-            push_unique_path(&mut refresh_dirs, parent.to_path_buf());
-        }
-        if let Some(parent) = to.parent() {
-            push_unique_path(&mut refresh_dirs, parent.to_path_buf());
+    for (original_src, actual_dst) in pairs.into_iter().rev() {
+        for path in [&original_src, &actual_dst] {
+            if let Some(parent) = path.parent() {
+                push_unique_path(&mut refresh_dirs, parent.to_path_buf());
+            }
         }
 
-        if !from.exists() {
-            push_error(&mut errors, format!("«{}» ya no existe.", from.display()));
+        if fs::symlink_metadata(&actual_dst).is_err() {
+            push_error(
+                &mut errors,
+                format!("«{}» ya no existe.", actual_dst.display()),
+            );
             continue;
         }
-        if to.exists() && !same_path(&from, &to) {
+        if !same_path(&actual_dst, &original_src) && fs::symlink_metadata(&original_src).is_ok() {
             push_error(
                 &mut errors,
                 format!(
                     "No se puede restaurar «{}»: «{}» ya existe.",
-                    from.display(),
-                    to.display()
+                    original_src.display(),
+                    actual_dst.display()
                 ),
             );
             continue;
         }
 
-        let metadata = match fs::symlink_metadata(&from) {
-            Ok(metadata) => metadata,
-            Err(err) => {
-                push_error(
-                    &mut errors,
-                    format!(
-                        "No se pudo leer «{}»: {}",
-                        from.display(),
-                        friendly_reason(&err)
-                    ),
-                );
-                continue;
-            }
-        };
-        let Some((items, bytes)) = scan_tree(&from, &metadata, &session.cancel) else {
-            break;
-        };
-
-        let errors_before = errors.len();
-        let result = move_tree(&mut session, &from, &to, items, bytes, &mut errors, None);
-        if result == TreeResult::Completed && errors.len() == errors_before {
-            moved += 1;
+        match move_path_no_overwrite(&actual_dst, &original_src) {
+            Ok(()) => moved += 1,
+            Err(error) => push_error(&mut errors, error),
         }
     }
 
@@ -1545,7 +1522,7 @@ fn run_trash(
                 errors,
                 refresh_dirs,
                 cancelled: false,
-                undo: Some(UndoAction::Trash {
+                undo: Some(UndoAction::TrashBatch {
                     paths: existing,
                     deleted_at: unix_now(),
                 }),
@@ -1678,9 +1655,8 @@ fn run_rename(source: &Path, new_name: String) -> OperationOutcome {
         Ok(()) => {
             let mut outcome =
                 OperationOutcome::success(format!("Renombrado a «{new_name}»."), refresh_dirs);
-            outcome.undo = Some(UndoAction::Rename {
-                from: source.to_path_buf(),
-                to: destination,
+            outcome.undo = Some(UndoAction::RenameBatch {
+                pairs: vec![(source.to_path_buf(), destination)],
             });
             outcome
         }
@@ -1714,8 +1690,11 @@ fn run_create_folder(parent: &Path, name: String) -> OperationOutcome {
         Ok(()) => {
             let mut outcome =
                 OperationOutcome::success(format!("Carpeta «{name}» creada."), refresh_dirs);
-            outcome.undo = Some(UndoAction::Create {
-                created: vec![destination],
+            outcome.undo = Some(UndoAction::CreateBatch {
+                entries: vec![CreateEntry {
+                    path: destination,
+                    is_dir: true,
+                }],
             });
             outcome
         }
@@ -2284,11 +2263,14 @@ fn move_tree(
     }
 
     let destination_existed = destination.exists();
-    if same_volume(source, destination) && fs::rename(source, destination).is_ok() {
+    if !destination_existed
+        && same_volume(source, destination)
+        && fs::rename(source, destination).is_ok()
+    {
         if let Some(record) = record.as_deref_mut() {
             record.destination = Some(destination.to_path_buf());
             record.created = true;
-            record.overwrote = destination_existed;
+            record.overwrote = false;
         }
         session.advance_items(items);
         session.add_bytes(bytes);
@@ -2342,6 +2324,138 @@ fn remove_any(path: &Path) -> io::Result<()> {
     } else {
         fs::remove_file(path)
     }
+}
+
+/// Elimina un archivo o una carpeta completa (incluido su contenido) creada
+/// por una operación reversible.
+pub(crate) fn remove_any_path(path: &Path) -> io::Result<()> {
+    remove_any(path)
+}
+
+/// Copia un archivo o carpeta recursivamente sin sobrescribir el destino.
+pub(crate) fn copy_path_no_overwrite(source: &Path, destination: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(destination).is_ok() {
+        return Err(format!(
+            "No se puede copiar «{}»: «{}» ya existe.",
+            source.display(),
+            destination.display()
+        ));
+    }
+    copy_path_no_overwrite_inner(source, destination)
+}
+
+fn copy_path_no_overwrite_inner(source: &Path, destination: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(source).map_err(|error| {
+        format!(
+            "No se pudo leer «{}»: {}",
+            source.display(),
+            friendly_reason(&error)
+        )
+    })?;
+
+    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        fs::create_dir(destination).map_err(|error| {
+            format!(
+                "No se pudo crear la carpeta «{}»: {error}",
+                destination.display()
+            )
+        })?;
+        let entries = match fs::read_dir(source) {
+            Ok(entries) => entries,
+            Err(error) => {
+                let _ = remove_any(destination);
+                return Err(format!(
+                    "No se pudo leer la carpeta «{}»: {error}",
+                    source.display()
+                ));
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    let _ = remove_any(destination);
+                    return Err(format!(
+                        "No se pudo recorrer la carpeta «{}»: {error}",
+                        source.display()
+                    ));
+                }
+            };
+            let child_source = entry.path();
+            let child_destination = destination.join(entry.file_name());
+            if let Err(error) = copy_path_no_overwrite_inner(&child_source, &child_destination) {
+                let _ = remove_any(destination);
+                return Err(error);
+            }
+        }
+        Ok(())
+    } else {
+        let mut reader = fs::File::open(source).map_err(|error| {
+            format!(
+                "No se pudo abrir «{}»: {}",
+                source.display(),
+                friendly_reason(&error)
+            )
+        })?;
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)
+            .map_err(|error| {
+                format!(
+                    "No se pudo crear «{}»: {error}",
+                    destination.display()
+                )
+            })?;
+        if let Err(error) = io::copy(&mut reader, &mut writer) {
+            drop(writer);
+            let _ = fs::remove_file(destination);
+            return Err(format!(
+                "No se pudo copiar «{}» a «{}»: {error}",
+                source.display(),
+                destination.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Mueve un archivo o carpeta sin sobrescribir nunca el destino. En el mismo
+/// volumen usa `fs::rename` solo si el destino no existe; entre volúmenes (o
+/// si el renombrado falla) copia y elimina el origen.
+pub(crate) fn move_path_no_overwrite(source: &Path, destination: &Path) -> Result<(), String> {
+    fs::symlink_metadata(source).map_err(|error| {
+        format!(
+            "«{}» ya no existe: {}",
+            source.display(),
+            friendly_reason(&error)
+        )
+    })?;
+    let destination_exists = fs::symlink_metadata(destination).is_ok();
+    if same_path(source, destination) {
+        return Ok(());
+    }
+    if destination_exists {
+        return Err(format!(
+            "No se puede mover «{}»: «{}» ya existe.",
+            source.display(),
+            destination.display()
+        ));
+    }
+    if same_volume(source, destination) && fs::rename(source, destination).is_ok() {
+        return Ok(());
+    }
+
+    copy_path_no_overwrite(source, destination)?;
+    if let Err(error) = remove_any(source) {
+        let _ = remove_any(destination);
+        return Err(format!(
+            "Se copió «{}», pero no se pudo eliminar el origen «{}»: {error}",
+            source.display(),
+            source.display()
+        ));
+    }
+    Ok(())
 }
 
 fn copy_file_chunked<F>(
@@ -3004,7 +3118,7 @@ mod tests {
             &ctx,
             &tx,
             1,
-            vec![source],
+            vec![source.clone()],
             destination.clone(),
             TransferMode::Copy,
             ConflictChoice::Replace,
@@ -3013,8 +3127,11 @@ mod tests {
         assert!(outcome.errors.is_empty());
         assert!(!outcome.cancelled);
         match &outcome.undo {
-            Some(UndoAction::Copy { created }) => {
-                assert_eq!(created, &vec![destination.join("origen")]);
+            Some(UndoAction::CopyBatch { entries }) => {
+                assert_eq!(
+                    entries,
+                    &vec![(Some(source.clone()), destination.join("origen"))]
+                );
             }
             other => panic!("undo de copia inesperado: {other:?}"),
         }
@@ -3303,7 +3420,7 @@ mod tests {
         assert!(!source.exists());
         assert_eq!(fs::read(destination.join("mover.txt")).unwrap(), b"mover");
         match &moved.undo {
-            Some(UndoAction::Move { pairs }) => {
+            Some(UndoAction::MoveBatch { pairs }) => {
                 assert_eq!(pairs, &vec![(source, destination.join("mover.txt"))]);
             }
             other => panic!("undo de movimiento inesperado: {other:?}"),
@@ -3324,7 +3441,12 @@ mod tests {
         assert!(original.is_dir());
         assert!(matches!(
             created.undo,
-            Some(UndoAction::Create { ref created }) if created == &vec![original.clone()]
+            Some(UndoAction::CreateBatch { ref entries })
+                if entries
+                    == &vec![CreateEntry {
+                        path: original.clone(),
+                        is_dir: true,
+                    }]
         ));
 
         let renamed = run_rename(&original, "carpeta nueva".to_owned());
@@ -3333,8 +3455,8 @@ mod tests {
         assert!(renamed_path.is_dir());
         assert!(matches!(
             renamed.undo,
-            Some(UndoAction::Rename { ref from, ref to })
-                if from == &original && to == &renamed_path
+            Some(UndoAction::RenameBatch { ref pairs })
+                if pairs == &vec![(original.clone(), renamed_path.clone())]
         ));
         fs::write(renamed_path.join("archivo.txt"), b"x").expect("crear archivo");
 
@@ -3403,7 +3525,7 @@ mod tests {
         fs::write(&destination, b"datos").expect("crear destino");
 
         let (moved, errors, _) =
-            undo_move_pairs(vec![(destination.clone(), source.clone())]).expect("deshacer");
+            undo_move_pairs(vec![(source.clone(), destination.clone())]).expect("deshacer");
         assert_eq!(moved, 1);
         assert!(errors.is_empty());
         assert!(!destination.exists());
@@ -3510,6 +3632,179 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         let aborted = compute_sha256_streaming(&file, &cancelled).expect("cancelado sin error");
         assert_eq!(aborted, None);
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn drag_drop_move_single_and_multi_undo_and_redo() {
+        let dir = temp_dir("drag_drop_move");
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+
+        // Un archivo movido a una subcarpeta.
+        let single_origin = dir.join("origen_single");
+        fs::create_dir_all(&single_origin).expect("origen single");
+        let single_src = single_origin.join("uno.txt");
+        fs::write(&single_src, b"uno").expect("archivo single");
+        let sub_target = dir.join("destino").join("sub");
+        fs::create_dir_all(&sub_target).expect("subcarpeta destino");
+
+        let moved_single = run_transfer_auto(
+            &ctx,
+            &tx,
+            1,
+            vec![single_src.clone()],
+            sub_target.clone(),
+            TransferMode::Move,
+            ConflictChoice::KeepBoth,
+        );
+        assert!(moved_single.error.is_none());
+        assert!(moved_single.errors.is_empty());
+        let single_dst = sub_target.join("uno.txt");
+        assert!(!single_src.exists());
+        assert_eq!(fs::read(&single_dst).unwrap(), b"uno");
+        let action = moved_single.undo.expect("undo single");
+        assert_eq!(
+            action,
+            UndoAction::MoveBatch {
+                pairs: vec![(single_src.clone(), single_dst.clone())],
+            }
+        );
+
+        let undo = crate::undo::execute_undo_for_test(action);
+        assert!(undo.error.is_none(), "{:?}", undo.error);
+        assert_eq!(undo.affected_count, 1);
+        assert!(single_src.exists());
+        assert!(!single_dst.exists());
+        assert_eq!(fs::read(&single_src).unwrap(), b"uno");
+        assert!(
+            undo.focus_paths
+                .iter()
+                .any(|path| same_path(path, &single_src))
+        );
+
+        let redo = crate::undo::execute_redo_for_test(
+            undo.next_action.expect("accion para rehacer single"),
+        );
+        assert!(redo.error.is_none(), "{:?}", redo.error);
+        assert_eq!(redo.affected_count, 1);
+        assert!(!single_src.exists());
+        assert_eq!(fs::read(&single_dst).unwrap(), b"uno");
+
+        // Varios archivos movidos a otra carpeta.
+        let multi_origin = dir.join("origen_multi");
+        fs::create_dir_all(&multi_origin).expect("origen multi");
+        let file_a = multi_origin.join("a.txt");
+        let file_b = multi_origin.join("b.txt");
+        fs::write(&file_a, b"a").expect("archivo a");
+        fs::write(&file_b, b"b").expect("archivo b");
+        let other_target = dir.join("otra");
+        fs::create_dir_all(&other_target).expect("otra carpeta");
+
+        let moved_multi = run_transfer_auto(
+            &ctx,
+            &tx,
+            2,
+            vec![file_a.clone(), file_b.clone()],
+            other_target.clone(),
+            TransferMode::Move,
+            ConflictChoice::KeepBoth,
+        );
+        assert!(moved_multi.error.is_none());
+        assert!(moved_multi.errors.is_empty());
+        let dest_a = other_target.join("a.txt");
+        let dest_b = other_target.join("b.txt");
+        assert!(!file_a.exists());
+        assert!(!file_b.exists());
+        assert_eq!(fs::read(&dest_a).unwrap(), b"a");
+        assert_eq!(fs::read(&dest_b).unwrap(), b"b");
+        let action = moved_multi.undo.expect("undo multi");
+        assert_eq!(
+            action,
+            UndoAction::MoveBatch {
+                pairs: vec![
+                    (file_a.clone(), dest_a.clone()),
+                    (file_b.clone(), dest_b.clone()),
+                ],
+            }
+        );
+
+        let undo = crate::undo::execute_undo_for_test(action);
+        assert!(undo.error.is_none(), "{:?}", undo.error);
+        assert_eq!(undo.affected_count, 2);
+        assert_eq!(fs::read(&file_a).unwrap(), b"a");
+        assert_eq!(fs::read(&file_b).unwrap(), b"b");
+        assert!(!dest_a.exists());
+        assert!(!dest_b.exists());
+
+        let redo = crate::undo::execute_redo_for_test(
+            undo.next_action.expect("accion para rehacer multi"),
+        );
+        assert!(redo.error.is_none(), "{:?}", redo.error);
+        assert_eq!(redo.affected_count, 2);
+        assert!(!file_a.exists());
+        assert!(!file_b.exists());
+        assert_eq!(fs::read(&dest_a).unwrap(), b"a");
+        assert_eq!(fs::read(&dest_b).unwrap(), b"b");
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn move_with_keep_both_collision_undo_and_redo() {
+        let dir = temp_dir("move_keep_both");
+        let origin = dir.join("origen");
+        let destination = dir.join("destino");
+        fs::create_dir_all(&origin).expect("origen");
+        fs::create_dir_all(&destination).expect("destino");
+        let src = origin.join("archivo.txt");
+        let existing = destination.join("archivo.txt");
+        fs::write(&src, b"nuevo").expect("archivo origen");
+        fs::write(&existing, b"viejo").expect("archivo existente");
+
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let moved = run_transfer_auto(
+            &ctx,
+            &tx,
+            1,
+            vec![src.clone()],
+            destination.clone(),
+            TransferMode::Move,
+            ConflictChoice::KeepBoth,
+        );
+        assert!(moved.error.is_none());
+        assert!(moved.errors.is_empty());
+        assert!(!src.exists());
+        assert_eq!(fs::read(&existing).unwrap(), b"viejo");
+        let kept = destination.join("archivo (2).txt");
+        assert_eq!(fs::read(&kept).unwrap(), b"nuevo");
+
+        let action = moved.undo.expect("undo keep both");
+        match &action {
+            UndoAction::MoveBatch { pairs } => {
+                assert_eq!(pairs, &vec![(src.clone(), kept.clone())]);
+            }
+            other => panic!("undo de movimiento inesperado: {other:?}"),
+        }
+
+        let undo = crate::undo::execute_undo_for_test(action);
+        assert!(undo.error.is_none(), "{:?}", undo.error);
+        assert_eq!(undo.affected_count, 1);
+        assert!(src.exists());
+        assert_eq!(fs::read(&src).unwrap(), b"nuevo");
+        assert_eq!(fs::read(&existing).unwrap(), b"viejo");
+        assert!(!kept.exists());
+
+        let redo = crate::undo::execute_redo_for_test(
+            undo.next_action.expect("accion para rehacer keep both"),
+        );
+        assert!(redo.error.is_none(), "{:?}", redo.error);
+        assert_eq!(redo.affected_count, 1);
+        assert!(!src.exists());
+        assert_eq!(fs::read(&existing).unwrap(), b"viejo");
+        assert_eq!(fs::read(&kept).unwrap(), b"nuevo");
 
         fs::remove_dir_all(dir).ok();
     }

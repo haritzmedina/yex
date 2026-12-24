@@ -1491,7 +1491,7 @@ pub(crate) fn install_drop_target(
 fn extract_virtual_drop_worker(
     marshaled: &mut MarshaledDataObject,
     target_dir: &Path,
-) -> Result<usize, String> {
+) -> Result<Vec<PathBuf>, String> {
     let _com = ComInitGuard::new()?;
     let Some(stream) = marshaled.stream.take() else {
         return Err("El flujo COM del arrastre virtual ya fue consumido.".to_owned());

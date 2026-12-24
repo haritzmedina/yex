@@ -818,7 +818,7 @@ pub(crate) fn notify_optimized_move_data_object(data_object: &IDataObject) {
     );
 }
 
-fn extract_virtual_clipboard(target_dir: &Path) -> Result<usize, String> {
+fn extract_virtual_clipboard(target_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let _ole_guard = OleGuard::new()?;
     // SAFETY: OLE está inicializado en este hilo worker STA dedicado.
     let data_object = unsafe { OleGetClipboard() }
@@ -1195,7 +1195,7 @@ fn write_virtual_file_contents(
 pub(crate) fn extract_virtual_files_from_data_object(
     data_object: &IDataObject,
     target_dir: &Path,
-) -> Result<usize, String> {
+) -> Result<Vec<PathBuf>, String> {
     fs::create_dir_all(target_dir).map_err(|err| {
         format!(
             "No se pudo preparar la carpeta destino «{}»: {err}",
@@ -1223,19 +1223,22 @@ pub(crate) fn extract_virtual_files_from_data_object(
     }
 
     let contents_format = file_contents_format();
-    let mut extracted = 0usize;
+    let mut created = Vec::with_capacity(validated.len());
     for (entry, destination) in validated {
         let is_directory = entry.attributes
             & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0
             != 0;
         if is_directory {
+            let existed = fs::symlink_metadata(&destination).is_ok();
             fs::create_dir_all(&destination).map_err(|err| {
                 format!(
                     "No se pudo crear la carpeta «{}»: {err}",
                     destination.display()
                 )
             })?;
-            extracted += 1;
+            if !existed {
+                created.push(destination);
+            }
             continue;
         }
 
@@ -1265,7 +1268,7 @@ pub(crate) fn extract_virtual_files_from_data_object(
             return Err(error);
         }
         drop(file);
-        extracted += 1;
+        created.push(file_path);
     }
 
     if (preferred_effect & DROPEFFECT_MOVE) != 0 {
@@ -1287,7 +1290,7 @@ pub(crate) fn extract_virtual_files_from_data_object(
         );
     }
 
-    Ok(extracted)
+    Ok(created)
 }
 
 #[cfg(test)]
@@ -1748,7 +1751,9 @@ mod tests {
 
         let extracted = extract_virtual_files_from_data_object(&data_object, &root)
             .expect("extraer archivos virtuales");
-        assert_eq!(extracted, 2);
+        assert_eq!(extracted.len(), 2);
+        assert!(extracted.contains(&root.join("sub")));
+        assert!(extracted.contains(&root.join("sub/datos/grande.bin")));
         assert!(root.join("sub").is_dir());
         let file = root.join("sub/datos/grande.bin");
         assert_eq!(fs::read(&file).expect("leer archivo extraído"), content);
@@ -1774,7 +1779,7 @@ mod tests {
 
         let extracted = extract_virtual_files_from_data_object(&data_object, &root)
             .expect("extraer archivos virtuales en movimiento");
-        assert_eq!(extracted, 1);
+        assert_eq!(extracted, vec![root.join("archivo.txt")]);
         assert_eq!(
             fs::read(root.join("archivo.txt")).expect("leer archivo extraído"),
             b"contenido"
@@ -1827,7 +1832,7 @@ mod tests {
 
         let extracted = extract_virtual_files_from_data_object(&data_object, &root)
             .expect("la extracción debe ignorar E_NOTIMPL en SetData");
-        assert_eq!(extracted, 1);
+        assert_eq!(extracted, vec![root.join("archivo.txt")]);
         let calls = set_data_calls
             .lock()
             .expect("candado de llamadas SetData")

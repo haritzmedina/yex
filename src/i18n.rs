@@ -985,6 +985,78 @@ impl Lang {
             Self::It => format!("{total} trasferimenti completati."),
         }
     }
+
+    pub fn undo_action_description(
+        self,
+        kind: crate::undo::UndoActionKind,
+        count: usize,
+    ) -> String {
+        use crate::undo::UndoActionKind;
+        let verb = match (self, kind) {
+            (Self::En, UndoActionKind::Move) => "Move",
+            (Self::En, UndoActionKind::Copy) => "Copy",
+            (Self::En, UndoActionKind::Rename) => "Rename",
+            (Self::En, UndoActionKind::Create) => "Create",
+            (Self::En, UndoActionKind::Trash) => "Delete",
+            (Self::Es, UndoActionKind::Move) => "Mover",
+            (Self::Es, UndoActionKind::Copy) => "Copiar",
+            (Self::Es, UndoActionKind::Rename) => "Renombrar",
+            (Self::Es, UndoActionKind::Create) => "Crear",
+            (Self::Es, UndoActionKind::Trash) => "Eliminar",
+            (Self::Eu, UndoActionKind::Move) => "Mugitu",
+            (Self::Eu, UndoActionKind::Copy) => "Kopiatu",
+            (Self::Eu, UndoActionKind::Rename) => "Berrizendatu",
+            (Self::Eu, UndoActionKind::Create) => "Sortu",
+            (Self::Eu, UndoActionKind::Trash) => "Ezabatu",
+            (Self::Fr, UndoActionKind::Move) => "Déplacer",
+            (Self::Fr, UndoActionKind::Copy) => "Copier",
+            (Self::Fr, UndoActionKind::Rename) => "Renommer",
+            (Self::Fr, UndoActionKind::Create) => "Créer",
+            (Self::Fr, UndoActionKind::Trash) => "Supprimer",
+            (Self::De, UndoActionKind::Move) => "Verschieben",
+            (Self::De, UndoActionKind::Copy) => "Kopieren",
+            (Self::De, UndoActionKind::Rename) => "Umbenennen",
+            (Self::De, UndoActionKind::Create) => "Erstellen",
+            (Self::De, UndoActionKind::Trash) => "Löschen",
+            (Self::Pt, UndoActionKind::Move) => "Mover",
+            (Self::Pt, UndoActionKind::Copy) => "Copiar",
+            (Self::Pt, UndoActionKind::Rename) => "Renomear",
+            (Self::Pt, UndoActionKind::Create) => "Criar",
+            (Self::Pt, UndoActionKind::Trash) => "Eliminar",
+            (Self::It, UndoActionKind::Move) => "Spostare",
+            (Self::It, UndoActionKind::Copy) => "Copiare",
+            (Self::It, UndoActionKind::Rename) => "Rinominare",
+            (Self::It, UndoActionKind::Create) => "Creare",
+            (Self::It, UndoActionKind::Trash) => "Eliminare",
+        };
+        format!("{verb} {}", self.count_elements(count))
+    }
+
+    pub fn undo_redo_notice(
+        self,
+        direction: crate::undo::UndoDirection,
+        kind: crate::undo::UndoActionKind,
+        count: usize,
+    ) -> String {
+        use crate::undo::UndoDirection;
+        let prefix = match (self, direction) {
+            (Self::En, UndoDirection::Undo) => "Undone",
+            (Self::En, UndoDirection::Redo) => "Redone",
+            (Self::Es, UndoDirection::Undo) => "Deshecho",
+            (Self::Es, UndoDirection::Redo) => "Rehecho",
+            (Self::Eu, UndoDirection::Undo) => "Deseginda",
+            (Self::Eu, UndoDirection::Redo) => "Berreginda",
+            (Self::Fr, UndoDirection::Undo) => "Annulé",
+            (Self::Fr, UndoDirection::Redo) => "Rétabli",
+            (Self::De, UndoDirection::Undo) => "Rückgängig gemacht",
+            (Self::De, UndoDirection::Redo) => "Wiederholt",
+            (Self::Pt, UndoDirection::Undo) => "Anulado",
+            (Self::Pt, UndoDirection::Redo) => "Refeito",
+            (Self::It, UndoDirection::Undo) => "Annullato",
+            (Self::It, UndoDirection::Redo) => "Ripetuto",
+        };
+        format!("{prefix}: {}", self.undo_action_description(kind, count))
+    }
 }
 
 #[cfg(windows)]
@@ -1444,6 +1516,11 @@ pub struct Strings {
     pub notice_undo_wait: &'static str,
     pub notice_undo_empty: &'static str,
     pub notice_undoing: &'static str,
+    pub notice_redo_empty: &'static str,
+    pub notice_redoing: &'static str,
+    pub notice_redo_unavailable: &'static str,
+    pub palette_act_undo: &'static str,
+    pub palette_act_redo: &'static str,
     pub notice_op_in_progress: &'static str,
     pub notice_op_wait: &'static str,
     pub notice_trashing: &'static str,
@@ -1920,6 +1997,11 @@ pub const EN: Strings = Strings {
     notice_undo_wait: "Wait for the last undo action to finish.",
     notice_undo_empty: "There are no actions to undo.",
     notice_undoing: "Undoing…",
+    notice_redo_empty: "There are no actions to redo.",
+    notice_redoing: "Redoing…",
+    notice_redo_unavailable: "This action cannot be redone.",
+    palette_act_undo: "Undo",
+    palette_act_redo: "Redo",
     notice_op_in_progress: "An operation is in progress. Wait for it to finish.",
     notice_op_wait: "Wait for the current operation to finish.",
     notice_trashing: "Sending to Recycle Bin…",
@@ -2393,6 +2475,11 @@ pub const ES: Strings = Strings {
     notice_undo_wait: "Espera a que termine de deshacerse la última acción.",
     notice_undo_empty: "No hay acciones que deshacer.",
     notice_undoing: "Deshaciendo…",
+    notice_redo_empty: "No hay acciones que rehacer.",
+    notice_redoing: "Rehaciendo…",
+    notice_redo_unavailable: "Esta acción no se puede rehacer.",
+    palette_act_undo: "Deshacer",
+    palette_act_redo: "Rehacer",
     notice_op_in_progress: "Hay una operación en curso. Espera a que termine.",
     notice_op_wait: "Espera a que termine la operación en curso.",
     notice_trashing: "Enviando a la papelera…",
@@ -2866,6 +2953,11 @@ pub const EU: Strings = Strings {
     notice_undo_wait: "Itxaron azken desegitea amaitu arte.",
     notice_undo_empty: "Ez dago desegiteko ekintzarik.",
     notice_undoing: "Desegiten…",
+    notice_redo_empty: "Ez dago berregiteko ekintzarik.",
+    notice_redoing: "Berregiten…",
+    notice_redo_unavailable: "Ekintza hau ezin da berregin.",
+    palette_act_undo: "Desegin",
+    palette_act_redo: "Berregin",
     notice_op_in_progress: "Eragiketa bat martxan dago. Itxaron amaitu arte.",
     notice_op_wait: "Itxaron uneko eragiketa amaitu arte.",
     notice_trashing: "Zakarrontzira bidaltzen…",
@@ -3339,6 +3431,11 @@ pub const FR: Strings = Strings {
     notice_undo_wait: "Attendez la fin de l'annulation en cours.",
     notice_undo_empty: "Aucune action à annuler.",
     notice_undoing: "Annulation…",
+    notice_redo_empty: "Aucune action à rétablir.",
+    notice_redoing: "Rétablissement…",
+    notice_redo_unavailable: "Cette action ne peut pas être rétablie.",
+    palette_act_undo: "Annuler",
+    palette_act_redo: "Rétablir",
     notice_op_in_progress: "Une opération est en cours. Veuillez patienter.",
     notice_op_wait: "Attendez la fin de l'opération en cours.",
     notice_trashing: "Envoi vers la Corbeille…",
@@ -3812,6 +3909,11 @@ pub const DE: Strings = Strings {
     notice_undo_wait: "Warte, bis das letzte Rückgängigmachen abgeschlossen ist.",
     notice_undo_empty: "Keine Aktionen zum Rückgängigmachen.",
     notice_undoing: "Wird rückgängig gemacht…",
+    notice_redo_empty: "Keine Aktionen zum Wiederholen.",
+    notice_redoing: "Wird wiederholt…",
+    notice_redo_unavailable: "Diese Aktion kann nicht wiederholt werden.",
+    palette_act_undo: "Rückgängig",
+    palette_act_redo: "Wiederholen",
     notice_op_in_progress: "Ein Vorgang läuft bereits. Bitte warten.",
     notice_op_wait: "Bitte warte, bis der aktuelle Vorgang abgeschlossen ist.",
     notice_trashing: "In den Papierkorb verschieben…",
@@ -4285,6 +4387,11 @@ pub const PT: Strings = Strings {
     notice_undo_wait: "Aguarde que a última ação de anular termine.",
     notice_undo_empty: "Não há ações para anular.",
     notice_undoing: "A anular…",
+    notice_redo_empty: "Não há ações para refazer.",
+    notice_redoing: "A refazer…",
+    notice_redo_unavailable: "Esta ação não pode ser refeita.",
+    palette_act_undo: "Anular",
+    palette_act_redo: "Refazer",
     notice_op_in_progress: "Existe uma operação em curso. Aguarde que termine.",
     notice_op_wait: "Aguarde que a operação em curso termine.",
     notice_trashing: "A enviar para a Reciclagem…",
@@ -4758,6 +4865,11 @@ pub const IT: Strings = Strings {
     notice_undo_wait: "Attendi il completamento dell'ultimo annullamento.",
     notice_undo_empty: "Nessuna azione da annullare.",
     notice_undoing: "Annullamento…",
+    notice_redo_empty: "Nessuna azione da ripetere.",
+    notice_redoing: "Ripetizione…",
+    notice_redo_unavailable: "Questa azione non può essere ripetuta.",
+    palette_act_undo: "Annulla",
+    palette_act_redo: "Ripeti",
     notice_op_in_progress: "Un'operazione è in corso. Attendi il completamento.",
     notice_op_wait: "Attendi il completamento dell'operazione in corso.",
     notice_trashing: "Invio al Cestino…",
@@ -4904,5 +5016,77 @@ mod tests {
             let parsed: Config = toml::from_str(&serialized).expect("deserialize config");
             assert_eq!(parsed.language, pref);
         }
+    }
+
+    #[test]
+    fn undo_redo_i18n_covers_all_seven_languages() {
+        use crate::undo::{UndoActionKind, UndoDirection};
+
+        const KINDS: [UndoActionKind; 5] = [
+            UndoActionKind::Move,
+            UndoActionKind::Copy,
+            UndoActionKind::Rename,
+            UndoActionKind::Create,
+            UndoActionKind::Trash,
+        ];
+
+        for lang in Lang::ALL {
+            let strings = lang.strings();
+            assert!(!strings.notice_redo_empty.trim().is_empty());
+            assert!(!strings.notice_redoing.trim().is_empty());
+            assert!(!strings.notice_redo_unavailable.trim().is_empty());
+            assert!(!strings.palette_act_undo.trim().is_empty());
+            assert!(!strings.palette_act_redo.trim().is_empty());
+
+            for kind in KINDS {
+                let one = lang.undo_action_description(kind, 1);
+                let many = lang.undo_action_description(kind, 7);
+                assert!(one.contains('1'), "{lang:?} {kind:?}: {one}");
+                assert!(many.contains('7'), "{lang:?} {kind:?}: {many}");
+                assert_ne!(one, many, "{lang:?} {kind:?}");
+
+                let description = lang.undo_action_description(kind, 2);
+                let undone = lang.undo_redo_notice(UndoDirection::Undo, kind, 2);
+                let redone = lang.undo_redo_notice(UndoDirection::Redo, kind, 2);
+                assert!(undone.contains(&description), "{lang:?} {kind:?}: {undone}");
+                assert!(redone.contains(&description), "{lang:?} {kind:?}: {redone}");
+                assert_ne!(undone, redone, "{lang:?} {kind:?}");
+            }
+        }
+
+        assert_eq!(
+            Lang::En.undo_action_description(UndoActionKind::Move, 1),
+            "Move 1 item"
+        );
+        assert_eq!(
+            Lang::En.undo_action_description(UndoActionKind::Move, 2),
+            "Move 2 items"
+        );
+        assert_eq!(
+            Lang::Es.undo_action_description(UndoActionKind::Move, 1),
+            "Mover 1 elemento"
+        );
+        assert_eq!(
+            Lang::Es.undo_action_description(UndoActionKind::Move, 2),
+            "Mover 2 elementos"
+        );
+        assert_eq!(
+            Lang::En.undo_redo_notice(UndoDirection::Undo, UndoActionKind::Move, 2),
+            "Undone: Move 2 items"
+        );
+        assert_eq!(
+            Lang::En.undo_redo_notice(UndoDirection::Redo, UndoActionKind::Rename, 1),
+            "Redone: Rename 1 item"
+        );
+        assert_eq!(
+            Lang::Es.undo_redo_notice(UndoDirection::Undo, UndoActionKind::Move, 2),
+            "Deshecho: Mover 2 elementos"
+        );
+        assert_eq!(
+            Lang::Es.undo_redo_notice(UndoDirection::Redo, UndoActionKind::Rename, 1),
+            "Rehecho: Renombrar 1 elemento"
+        );
+        assert_eq!(Lang::Es.strings().palette_act_undo, "Deshacer");
+        assert_eq!(Lang::Es.strings().palette_act_redo, "Rehacer");
     }
 }

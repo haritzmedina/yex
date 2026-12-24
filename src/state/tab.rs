@@ -380,6 +380,7 @@ pub(crate) struct Tab {
     pub(crate) type_ahead: String,
     pub(crate) type_ahead_at: Option<Instant>,
     pub(crate) pending_select: Option<PathBuf>,
+    pub(crate) pending_select_many: Vec<PathBuf>,
     pub(crate) marquee: Option<Marquee>,
     pub(crate) pending_marquee_scroll: Option<egui::Vec2>,
     pub(crate) search: SearchState,
@@ -435,6 +436,7 @@ impl Tab {
             type_ahead: String::new(),
             type_ahead_at: None,
             pending_select: None,
+            pending_select_many: Vec::new(),
             marquee: None,
             pending_marquee_scroll: None,
             search: SearchState::default(),
@@ -580,22 +582,47 @@ impl Tab {
 
     /// Selecciona y hace visible el archivo solicitado al abrir la pestaña.
     pub(crate) fn select_pending(&mut self) {
-        let Some(path) = self.pending_select.take() else {
+        if let Some(path) = self.pending_select.take() {
+            let entries = if self.search.active {
+                &self.search.results
+            } else {
+                &self.entries
+            };
+            let Some(entry) = entries.iter().find(|entry| same_path(&entry.path, &path)) else {
+                return;
+            };
+            let entry_path = entry.path.clone();
+            self.selected.clear();
+            self.selected.insert(entry_path.clone());
+            self.anchor = Some(entry_path.clone());
+            if let Some(position) = self.visible_position_for_key(&entry_path) {
+                self.sync_nav_to_position(position);
+            } else {
+                self.focus_index = None;
+                self.selection_anchor = None;
+            }
+            self.scroll_to_selected = true;
             return;
-        };
-        let entries = if self.search.active {
-            &self.search.results
-        } else {
-            &self.entries
-        };
-        let Some(entry) = entries.iter().find(|entry| same_path(&entry.path, &path)) else {
+        }
+
+        if self.pending_select_many.is_empty() {
             return;
-        };
-        let entry_path = entry.path.clone();
+        }
+        let paths = std::mem::take(&mut self.pending_select_many);
+        let matching: Vec<PathBuf> = self
+            .active_entries()
+            .iter()
+            .filter(|entry| paths.iter().any(|path| same_path(&entry.path, path)))
+            .map(|entry| entry.path.clone())
+            .collect();
+        if matching.is_empty() {
+            return;
+        }
         self.selected.clear();
-        self.selected.insert(entry_path.clone());
-        self.anchor = Some(entry_path.clone());
-        if let Some(position) = self.visible_position_for_key(&entry_path) {
+        self.selected.extend(matching.iter().cloned());
+        let anchor = matching[0].clone();
+        self.anchor = Some(anchor.clone());
+        if let Some(position) = self.visible_position_for_key(&anchor) {
             self.sync_nav_to_position(position);
         } else {
             self.focus_index = None;
@@ -2128,5 +2155,40 @@ mod tests {
             tab.single_selection_path(),
             Some(PathBuf::from(r"C:\root\bravo.txt"))
         );
+    }
+
+    #[test]
+    fn pending_select_many_selects_all_restored_items_and_updates_focus_anchor_and_scroll() {
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        tab.set_entries(vec![
+            entry("a.txt"),
+            entry("b.txt"),
+            entry("c.txt"),
+            entry("d.txt"),
+        ]);
+        // Orden descendente: la posición visible no coincide con el índice en entries.
+        tab.sort_column = SortColumn::Name;
+        tab.sort_ascending = false;
+        tab.rebuild_order();
+        tab.rebuild_visible();
+        tab.select_row(0, Modifiers::NONE);
+        tab.scroll_to_selected = false;
+
+        tab.pending_select_many = vec![
+            PathBuf::from(r"C:\root\a.txt"),
+            PathBuf::from(r"C:\root\c.txt"),
+        ];
+        tab.pending_select = None;
+        tab.select_pending();
+
+        assert_eq!(tab.selected.len(), 2);
+        assert!(tab.selected.contains(Path::new(r"C:\root\a.txt")));
+        assert!(tab.selected.contains(Path::new(r"C:\root\c.txt")));
+        assert!(!tab.selected.contains(Path::new(r"C:\root\d.txt")));
+        assert_eq!(tab.anchor.as_deref(), Some(Path::new(r"C:\root\a.txt")));
+        assert_eq!(tab.focus_index, Some(3));
+        assert_eq!(tab.selection_anchor, Some(3));
+        assert!(tab.scroll_to_selected);
+        assert!(tab.pending_select_many.is_empty());
     }
 }

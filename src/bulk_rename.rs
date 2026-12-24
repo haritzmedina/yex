@@ -354,7 +354,7 @@ pub(crate) fn spawn_batch_rename(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::undo::{UndoAction, execute_for_test};
+    use crate::undo::{UndoAction, execute_undo_for_test};
 
     fn src(dir: &Path, name: &str) -> BulkRenameSource {
         BulkRenameSource {
@@ -490,7 +490,7 @@ mod tests {
         assert_eq!(fs::read(&b).expect("read b"), b"A");
         assert_eq!(fs::read(&c).expect("read c"), b"B");
 
-        let outcome = execute_for_test(UndoAction::BatchRename { pairs: done });
+        let outcome = execute_undo_for_test(UndoAction::RenameBatch { pairs: done });
         assert!(outcome.error.is_none(), "{:?}", outcome.error);
         assert_eq!(fs::read(&a).expect("read a"), b"A");
         assert_eq!(fs::read(&b).expect("read b"), b"B");

@@ -47,7 +47,7 @@ use crate::ui::theme::{
 };
 use crate::ui::toolbar::ToolbarAction;
 use crate::ui::views::{NativeDragCandidate, pinned_key};
-use crate::undo::{self, UndoAction};
+use crate::undo::{self, CreateEntry, UndoAction, UndoDirection, UndoHistory};
 use crate::updater::{self, UpdateInfo, UpdateMessage, UpdateStatus};
 use crate::util::{format_modified, format_size, path_is_within, same_path, user_home};
 use crate::watcher::FileWatcher;
@@ -127,7 +127,7 @@ pub struct YexApp {
     pub(crate) transfer_active: Vec<OperationState>,
     pub(crate) transfer_queue: VecDeque<QueuedTransfer>,
     pub(crate) transfer_panel_minimized: bool,
-    pub(crate) undo_stack: VecDeque<UndoAction>,
+    pub(crate) undo_history: UndoHistory,
     pub(crate) undo_in_progress: bool,
     pub(crate) restore_pending: bool,
     pub(crate) update_tx: Sender<UpdateMessage>,
@@ -188,6 +188,22 @@ fn address_filter_hides_path(tab: &Tab, path: &Path) -> bool {
     } else {
         !entry.name_lower.contains(&tab.filter_lower)
     }
+}
+
+pub(crate) fn file_undo_redo_allowed(
+    text_focus: bool,
+    popup_open: bool,
+    path_edit_mode: bool,
+    focus_path_input: bool,
+    filter_focus_input: bool,
+    overlay_open: bool,
+) -> bool {
+    !text_focus
+        && !popup_open
+        && !path_edit_mode
+        && !focus_path_input
+        && !filter_focus_input
+        && !overlay_open
 }
 
 impl YexApp {
@@ -311,7 +327,7 @@ impl YexApp {
             transfer_active: Vec::new(),
             transfer_queue: VecDeque::new(),
             transfer_panel_minimized: false,
-            undo_stack: VecDeque::new(),
+            undo_history: UndoHistory::new(),
             undo_in_progress: false,
             restore_pending: restore_session,
             update_tx,
@@ -403,7 +419,9 @@ impl YexApp {
         self.next_tab_id = self.next_tab_id.wrapping_add(1);
 
         self.tabs.push(Tab::new_location(tab_id, location.clone()));
-        self.tabs.last_mut().expect("tab").folders_first = self.config.folders_first;
+        if let Some(tab) = self.tabs.last_mut() {
+            tab.folders_first = self.config.folders_first;
+        }
         self.active_tab = self.tabs.len() - 1;
         let tab_index = self.active_tab;
         self.load_tab_location(tab_index, location, false);
@@ -531,6 +549,7 @@ impl YexApp {
             tab.type_ahead.clear();
             tab.type_ahead_at = None;
             tab.pending_select = None;
+            tab.pending_select_many.clear();
             tab.entries.clear();
             tab.trash_entries.clear();
             tab.order.clear();
@@ -1127,8 +1146,11 @@ impl YexApp {
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string());
                         self.set_notice(self.lang.file_created_notice(&name), false);
-                        self.record_undo(Some(UndoAction::Create {
-                            created: vec![path.clone()],
+                        self.record_undo(Some(UndoAction::CreateBatch {
+                            entries: vec![CreateEntry {
+                                path: path.clone(),
+                                is_dir: false,
+                            }],
                         }));
                         if let Some(parent) = path.parent() {
                             self.refresh_tabs_for_dirs(&[parent.to_path_buf()]);
@@ -1225,11 +1247,12 @@ impl YexApp {
                     let mut index = 0;
                     while index < self.conflicts.len() {
                         if self.conflicts[index].op_id == op_id {
-                            let conflict = self.conflicts.remove(index).expect("conflicto");
-                            let _ = conflict.response.send(ConflictResponse {
-                                choice: ConflictChoice::Cancel,
-                                apply_to_all: false,
-                            });
+                            if let Some(conflict) = self.conflicts.remove(index) {
+                                let _ = conflict.response.send(ConflictResponse {
+                                    choice: ConflictChoice::Cancel,
+                                    apply_to_all: false,
+                                });
+                            }
                         } else {
                             index += 1;
                         }
@@ -1314,12 +1337,74 @@ impl YexApp {
                     self.show_operation_outcome(&outcome);
                 }
                 FsMessage::UndoFinished { outcome } => {
+                    let crate::undo::UndoOutcome {
+                        direction,
+                        kind,
+                        affected_count,
+                        action,
+                        next_action,
+                        focus_paths,
+                        refresh_dirs,
+                        touches_trash,
+                        error,
+                        partial_errors,
+                        summary,
+                    } = outcome;
+                    // El resumen legado se conserva en UndoOutcome; el aviso visible usa i18n.
+                    let _ = summary;
                     self.undo_in_progress = false;
-                    self.refresh_tabs_for_dirs(&outcome.refresh_dirs);
-                    if let Some(error) = outcome.error {
-                        self.set_error(error);
+                    if touches_trash {
+                        self.reload_recycle_bin_tabs();
+                    }
+                    if !focus_paths.is_empty() {
+                        let active_dir = self
+                            .tabs
+                            .get(self.active_tab)
+                            .and_then(Tab::current_dir)
+                            .map(Path::to_path_buf);
+                        if let Some(active_dir) = active_dir {
+                            let matching: Vec<PathBuf> = focus_paths
+                                .into_iter()
+                                .filter(|path| {
+                                    path.parent()
+                                        .is_some_and(|parent| same_path(parent, &active_dir))
+                                })
+                                .collect();
+                            if !matching.is_empty()
+                                && let Some(tab) = self.tabs.get_mut(self.active_tab)
+                            {
+                                tab.pending_select_many = matching;
+                                tab.pending_select = None;
+                            }
+                        }
+                    }
+                    self.refresh_tabs_for_dirs(&refresh_dirs);
+                    if affected_count == 0 {
+                        match direction {
+                            UndoDirection::Undo => self.undo_history.push_undo_restored(action),
+                            UndoDirection::Redo => self.undo_history.push_redo(action),
+                        }
+                        if let Some(error) = error {
+                            self.set_error(error);
+                        }
                     } else {
-                        self.set_notice(outcome.summary, false);
+                        if let Some(next) = next_action {
+                            match direction {
+                                UndoDirection::Undo => self.undo_history.push_redo(next),
+                                UndoDirection::Redo => {
+                                    self.undo_history.push_undo_restored(next);
+                                }
+                            }
+                        }
+                        let mut text = self.lang.undo_redo_notice(direction, kind, affected_count);
+                        if !partial_errors.is_empty() {
+                            text.push_str(" · ");
+                            text.push_str(&self.lang.operation_errors_suffix(
+                                partial_errors.len(),
+                                &partial_errors[0],
+                            ));
+                        }
+                        self.set_notice(text, false);
                     }
                 }
                 FsMessage::BatchRenamed {
@@ -1330,7 +1415,7 @@ impl YexApp {
                         Ok(pairs) => {
                             let count = pairs.len();
                             if count > 0 {
-                                self.record_undo(Some(UndoAction::BatchRename { pairs }));
+                                self.record_undo(Some(UndoAction::RenameBatch { pairs }));
                                 self.set_notice(self.lang.bulk_rename_summary(count), false);
                             }
                         }
@@ -1359,7 +1444,13 @@ impl YexApp {
                 FsMessage::VirtualFilesPasted { target_dir, result } => {
                     self.refresh_tabs_for_dirs(&[target_dir]);
                     match result {
-                        Ok(count) => {
+                        Ok(created) => {
+                            let count = created.len();
+                            if !created.is_empty() {
+                                self.record_undo(Some(UndoAction::CopyBatch {
+                                    entries: created.into_iter().map(|p| (None, p)).collect(),
+                                }));
+                            }
                             let notice = self.lang.count_elements(count);
                             self.set_notice(notice, false);
                         }
@@ -1641,14 +1732,9 @@ impl YexApp {
     }
 
     fn record_undo(&mut self, undo: Option<UndoAction>) {
-        const UNDO_LIMIT: usize = 30;
-        let Some(action) = undo else {
-            return;
-        };
-        if self.undo_stack.len() >= UNDO_LIMIT {
-            self.undo_stack.pop_front();
+        if let Some(action) = undo {
+            self.undo_history.record(action);
         }
-        self.undo_stack.push_back(action);
     }
 
     pub(crate) fn undo_last(&mut self) {
@@ -1657,7 +1743,7 @@ impl YexApp {
             self.set_notice(s.notice_undo_wait, false);
             return;
         }
-        let Some(action) = self.undo_stack.pop_back() else {
+        let Some(action) = self.undo_history.pop_undo() else {
             self.set_notice(s.notice_undo_empty, false);
             return;
         };
@@ -1665,6 +1751,25 @@ impl YexApp {
         self.undo_in_progress = true;
         self.set_notice(s.notice_undoing, false);
         undo::spawn_undo(self.ctx.clone(), self.fs_tx.clone(), action);
+    }
+
+    pub(crate) fn redo_last(&mut self) {
+        let s = self.lang.strings();
+        if self.undo_in_progress {
+            self.set_notice(s.notice_undo_wait, false);
+            return;
+        }
+        let Some(action) = self.undo_history.pop_redo() else {
+            self.set_notice(s.notice_redo_empty, false);
+            return;
+        };
+        if !action.can_redo() {
+            self.set_notice(s.notice_redo_unavailable, false);
+            return;
+        }
+        self.undo_in_progress = true;
+        self.set_notice(s.notice_redoing, false);
+        undo::spawn_redo(self.ctx.clone(), self.fs_tx.clone(), action);
     }
 
     pub(crate) fn show_operation_outcome(&mut self, outcome: &OperationOutcome) {
@@ -3050,10 +3155,49 @@ impl YexApp {
         }
 
         if !text_focus && !popup_open {
-            let undo = ctx.input(|input| !input.modifiers.shift)
-                && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Z));
-            if undo {
-                self.undo_last();
+            let undo_redo_allowed = {
+                let tab = self.active();
+                file_undo_redo_allowed(
+                    text_focus,
+                    popup_open,
+                    tab.path_edit_mode,
+                    tab.focus_path_input,
+                    tab.filter_focus_input,
+                    self.overlay_open(),
+                )
+            };
+            if undo_redo_allowed {
+                let ctrl_key = |key: Key, shift: bool| {
+                    ctx.input(|input| {
+                        input.events.iter().any(|event| {
+                            matches!(
+                                event,
+                                egui::Event::Key {
+                                    key: ev_key,
+                                    pressed: true,
+                                    modifiers,
+                                    ..
+                                } if *ev_key == key
+                                    && modifiers.ctrl
+                                    && modifiers.shift == shift
+                                    && !modifiers.alt
+                            )
+                        })
+                    })
+                };
+                let undo = ctrl_key(Key::Z, false)
+                    && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Z));
+                let redo = (ctrl_key(Key::Y, false)
+                    && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Y)))
+                    || (ctrl_key(Key::Z, true)
+                        && ctx.input_mut(|input| {
+                            input.consume_key(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::Z)
+                        }));
+                if undo {
+                    self.undo_last();
+                } else if redo {
+                    self.redo_last();
+                }
             }
 
             let active_tab = self.active_tab;
@@ -4708,6 +4852,31 @@ impl YexApp {
             PaletteAction::EmptyTrash,
         ));
 
+        if let Some(action) = self.undo_history.peek_undo() {
+            entries.push(PaletteEntry::with_keywords(
+                s.palette_act_undo,
+                self.lang
+                    .undo_action_description(action.kind(), action.item_count()),
+                "deshacer undo revertir ctrl+z",
+                "Ctrl+Z",
+                PaletteCategory::Action,
+                PaletteAction::Undo,
+            ));
+        }
+        if let Some(action) = self.undo_history.peek_redo()
+            && action.can_redo()
+        {
+            entries.push(PaletteEntry::with_keywords(
+                s.palette_act_redo,
+                self.lang
+                    .undo_action_description(action.kind(), action.item_count()),
+                "rehacer redo repetir ctrl+y",
+                "Ctrl+Y",
+                PaletteCategory::Action,
+                PaletteAction::Redo,
+            ));
+        }
+
         self.palette = Some(PaletteState::new(entries));
     }
 
@@ -4865,6 +5034,8 @@ impl YexApp {
             }
             PaletteAction::RunIntegration(action) => self.run_integration_action(action),
             PaletteAction::ConnectNetwork => self.open_network_dialog(),
+            PaletteAction::Undo => self.undo_last(),
+            PaletteAction::Redo => self.redo_last(),
             PaletteAction::Reload => self.reload_active(),
             PaletteAction::ReloadConfig => self.spawn_reload_config(),
             PaletteAction::OpenConfigToml => self.spawn_open_config_toml(),
@@ -6111,7 +6282,7 @@ mod tests {
             transfer_active: Vec::new(),
             transfer_queue: VecDeque::new(),
             transfer_panel_minimized: false,
-            undo_stack: VecDeque::new(),
+            undo_history: UndoHistory::new(),
             undo_in_progress: false,
             restore_pending: false,
             update_tx,
@@ -6180,6 +6351,16 @@ mod tests {
             pressed,
             repeat: false,
             modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn key_event_with_modifiers(key: Key, pressed: bool, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
         }
     }
 
@@ -6361,5 +6542,185 @@ mod tests {
         assert_eq!(app.tabs[0].entries.len(), entries_before);
         assert_eq!(app.tabs[0].location, location_before);
         assert!(app.tabs[0].error.is_none());
+    }
+
+    #[test]
+    fn undo_redo_shortcuts_blocked_when_text_or_modal_focused() {
+        assert!(file_undo_redo_allowed(
+            false, false, false, false, false, false
+        ));
+
+        let blocked_states = [
+            (true, false, false, false, false, false),
+            (false, true, false, false, false, false),
+            (false, false, true, false, false, false),
+            (false, false, false, true, false, false),
+            (false, false, false, false, true, false),
+            (false, false, false, false, false, true),
+        ];
+        for (
+            text_focus,
+            popup_open,
+            path_edit_mode,
+            focus_path_input,
+            filter_focus_input,
+            overlay_open,
+        ) in blocked_states
+        {
+            assert!(
+                !file_undo_redo_allowed(
+                    text_focus,
+                    popup_open,
+                    path_edit_mode,
+                    focus_path_input,
+                    filter_focus_input,
+                    overlay_open,
+                ),
+                "should block undo/redo for ({text_focus}, {popup_open}, {path_edit_mode}, {focus_path_input}, {filter_focus_input}, {overlay_open})"
+            );
+        }
+
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        tab.set_entries(vec![entry_at(Path::new(r"C:\root\a.txt"))]);
+        let mut app = test_app(tab);
+        app.undo_history.record(UndoAction::CreateBatch {
+            entries: vec![CreateEntry {
+                path: PathBuf::from(r"C:\root\a.txt"),
+                is_dir: false,
+            }],
+        });
+        let ctx = app.ctx.clone();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 300.0));
+
+        // Con un modal abierto, Ctrl+Z no se consume ni modifica el historial.
+        app.dialog = Some(Dialog::ConfirmDefaultExplorer);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![key_event_with_modifiers(Key::Z, true, Modifiers::CTRL)],
+                ..Default::default()
+            },
+            |_ui| app.handle_shortcuts(),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.undo_history.undo_len(), 1);
+        assert!(!app.undo_in_progress);
+        assert!(ctx.input(|input| {
+            input.events.iter().any(|event| matches!(
+                event,
+                egui::Event::Key {
+                    key: Key::Z,
+                    pressed: true,
+                    ..
+                }
+            ))
+        }));
+
+        // Con un campo de texto enfocado, Ctrl+Z queda para el TextEdit de egui.
+        app.dialog = None;
+        let mut text = "hola".to_owned();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let response = ui.add(egui::TextEdit::singleline(&mut text));
+                response.request_focus();
+            },
+        );
+        output.textures_delta.clear();
+        assert!(ctx.text_edit_focused());
+
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![key_event_with_modifiers(Key::Z, true, Modifiers::CTRL)],
+                ..Default::default()
+            },
+            |_ui| app.handle_shortcuts(),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.undo_history.undo_len(), 1);
+        assert!(!app.undo_in_progress);
+        assert!(ctx.input(|input| {
+            input.events.iter().any(|event| matches!(
+                event,
+                egui::Event::Key {
+                    key: Key::Z,
+                    pressed: true,
+                    ..
+                }
+            ))
+        }));
+    }
+
+    #[test]
+    fn palette_includes_undo_and_redo_only_when_available_with_action_subtitles() {
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        tab.set_entries(vec![entry_at(Path::new(r"C:\root\a.txt"))]);
+        let mut app = test_app(tab);
+        app.lang = Lang::Es;
+
+        app.open_palette();
+        {
+            let entries = &app.palette.as_ref().expect("paleta").entries;
+            assert!(!entries.iter().any(|entry| entry.action == PaletteAction::Undo));
+            assert!(!entries.iter().any(|entry| entry.action == PaletteAction::Redo));
+        }
+
+        app.undo_history.record(UndoAction::RenameBatch {
+            pairs: vec![
+                (
+                    PathBuf::from(r"C:\root\a.txt"),
+                    PathBuf::from(r"C:\root\b.txt"),
+                ),
+                (
+                    PathBuf::from(r"C:\root\c.txt"),
+                    PathBuf::from(r"C:\root\d.txt"),
+                ),
+            ],
+        });
+        app.open_palette();
+        {
+            let entries = &app.palette.as_ref().expect("paleta").entries;
+            let undo = entries
+                .iter()
+                .find(|entry| entry.action == PaletteAction::Undo)
+                .expect("entrada Deshacer");
+            assert_eq!(undo.title, "Deshacer");
+            assert_eq!(undo.subtitle, "Renombrar 2 elementos");
+            assert_eq!(undo.shortcut, "Ctrl+Z");
+            assert_eq!(undo.category, PaletteCategory::Action);
+            assert!(!entries.iter().any(|entry| entry.action == PaletteAction::Redo));
+        }
+
+        app.undo_history.push_redo(UndoAction::CopyBatch {
+            entries: vec![(
+                Some(PathBuf::from(r"C:\root\origen.txt")),
+                PathBuf::from(r"C:\root\copia.txt"),
+            )],
+        });
+        app.open_palette();
+        {
+            let entries = &app.palette.as_ref().expect("paleta").entries;
+            let redo = entries
+                .iter()
+                .find(|entry| entry.action == PaletteAction::Redo)
+                .expect("entrada Rehacer");
+            assert_eq!(redo.title, "Rehacer");
+            assert_eq!(redo.subtitle, "Copiar 1 elemento");
+            assert_eq!(redo.shortcut, "Ctrl+Y");
+            assert_eq!(redo.category, PaletteCategory::Action);
+        }
+
+        let mut non_redoable = UndoHistory::new();
+        non_redoable.push_redo(UndoAction::CopyBatch {
+            entries: vec![(None, PathBuf::from(r"C:\root\virtual.txt"))],
+        });
+        app.undo_history = non_redoable;
+        app.open_palette();
+        let entries = &app.palette.as_ref().expect("paleta").entries;
+        assert!(!entries.iter().any(|entry| entry.action == PaletteAction::Redo));
     }
 }
