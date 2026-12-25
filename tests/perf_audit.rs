@@ -6,7 +6,7 @@
 #![cfg(windows)]
 #![allow(clippy::undocumented_unsafe_blocks)]
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -42,6 +42,7 @@ const GENERIC_ALL_DESKTOP: u32 = DESKTOP_CREATEWINDOW
 const GR_GDIOBJECTS: u32 = 0;
 const GR_USEROBJECTS: u32 = 1;
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
 const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
 
 #[repr(C)]
@@ -168,6 +169,7 @@ unsafe extern "system" {
     fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
     fn Thread32First(h_snapshot: Handle, lpte: *mut ThreadEntry32) -> Bool;
     fn Thread32Next(h_snapshot: Handle, lpte: *mut ThreadEntry32) -> Bool;
+    fn GetProcessHandleCount(h_process: Handle, lpdw_handle_count: *mut u32) -> Bool;
 }
 
 fn wide_null(value: impl AsRef<OsStr>) -> Vec<u16> {
@@ -176,6 +178,28 @@ fn wide_null(value: impl AsRef<OsStr>) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+fn environment_block(overrides: &[(&str, &str)]) -> Vec<u16> {
+    let mut entries: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    for (key, value) in overrides {
+        entries.retain(|(existing, _)| !existing.to_string_lossy().eq_ignore_ascii_case(key));
+        entries.push((OsString::from(key), OsString::from(value)));
+    }
+    entries.sort_by(|a, b| {
+        a.0.to_string_lossy()
+            .to_ascii_lowercase()
+            .cmp(&b.0.to_string_lossy().to_ascii_lowercase())
+    });
+    let mut block = Vec::new();
+    for (key, value) in entries {
+        block.extend(key.as_os_str().encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.as_os_str().encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
 }
 
 struct EnumState<'a> {
@@ -294,11 +318,29 @@ struct LaunchedProcess {
 }
 
 impl LaunchedProcess {
-    fn spawn_in_desktop(exe: &Path, folder: &Path, desktop: &mut HiddenDesktop) -> Self {
-        Self::spawn_with_args(exe, &[folder.as_os_str()], desktop)
+    fn spawn_in_desktop(
+        exe: &Path,
+        folder: &Path,
+        desktop: &mut HiddenDesktop,
+        env: &[(&str, &str)],
+    ) -> Self {
+        if env.is_empty() {
+            Self::spawn_with_args(exe, &[folder.as_os_str()], desktop)
+        } else {
+            Self::spawn_with_args_env(exe, &[folder.as_os_str()], desktop, env)
+        }
     }
 
     fn spawn_with_args(exe: &Path, args: &[&OsStr], desktop: &mut HiddenDesktop) -> Self {
+        Self::spawn_with_args_env(exe, args, desktop, &[])
+    }
+
+    fn spawn_with_args_env(
+        exe: &Path,
+        args: &[&OsStr],
+        desktop: &mut HiddenDesktop,
+        env: &[(&str, &str)],
+    ) -> Self {
         // The arguments are fixed switches or Windows file paths with no final separator.
         let mut cmd = std::ffi::OsString::new();
         for arg in std::iter::once(exe.as_os_str()).chain(args.iter().copied()) {
@@ -337,6 +379,21 @@ impl LaunchedProcess {
             dw_process_id: 0,
             dw_thread_id: 0,
         };
+        let mut env_block = if env.is_empty() {
+            Vec::new()
+        } else {
+            environment_block(env)
+        };
+        let creation_flags = if env_block.is_empty() {
+            0
+        } else {
+            CREATE_UNICODE_ENVIRONMENT
+        };
+        let env_ptr = if env_block.is_empty() {
+            ptr::null_mut()
+        } else {
+            env_block.as_mut_ptr().cast()
+        };
         let ok = unsafe {
             CreateProcessW(
                 exe_wide.as_ptr(),
@@ -344,8 +401,8 @@ impl LaunchedProcess {
                 ptr::null_mut(),
                 ptr::null_mut(),
                 0,
-                0,
-                ptr::null_mut(),
+                creation_flags,
+                env_ptr,
                 ptr::null(),
                 &si,
                 &mut pi,
@@ -396,6 +453,16 @@ impl LaunchedProcess {
                 GetGuiResources(self.handle, GR_USEROBJECTS),
             )
         }
+    }
+
+    fn handle_count(&self) -> u32 {
+        let mut count = 0u32;
+        // SAFETY: `self.handle` es un handle de proceso válido mientras vive
+        // `LaunchedProcess` y `count` es un `u32` escribible en la pila.
+        unsafe {
+            GetProcessHandleCount(self.handle, &mut count);
+        }
+        count
     }
 }
 
@@ -527,9 +594,16 @@ fn perf_audit_hidden_desktop_and_benchmarks() {
     // --- 1. Arranque en frío y huella en reposo en escritorio oculto ---
     let desktop_name = format!("yex_perf_audit_{}", std::process::id());
     let mut desktop = HiddenDesktop::create(&desktop_name);
+    let profile_path = dataset.root.join("startup_profile.json");
+    let profile_path_text = profile_path.to_string_lossy().into_owned();
 
     let startup_t0 = Instant::now();
-    let proc = LaunchedProcess::spawn_in_desktop(&exe, &dataset.flat_dir, &mut desktop);
+    let proc = LaunchedProcess::spawn_in_desktop(
+        &exe,
+        &dataset.flat_dir,
+        &mut desktop,
+        &[("YEX_STARTUP_PROFILE_PATH", profile_path_text.as_str())],
+    );
 
     let mut ready_ms = None;
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -553,6 +627,7 @@ fn perf_audit_hidden_desktop_and_benchmarks() {
     let cpu_after = proc.cpu_time_100ns();
     let (working_mb, private_mb) = proc.memory_mb();
     let (gdi_after, user_after) = proc.gui_objects();
+    let handles = proc.handle_count();
     let threads = count_process_threads(proc.pid);
 
     let cpu_secs = (cpu_after.saturating_sub(cpu_before)) as f64 / 10_000_000.0;
@@ -562,15 +637,48 @@ fn perf_audit_hidden_desktop_and_benchmarks() {
     let idle_cpu_total_pct = (cpu_secs / (wall_elapsed * logical_cpus)) * 100.0;
     let idle_cpu_one_core_pct = (cpu_secs / wall_elapsed) * 100.0;
 
+    let profile = {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(bytes) = fs::read(&profile_path)
+                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                break Some(value);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
     drop(proc);
     drop(desktop);
 
     println!("[GUI Escritorio Oculto - 10.500 elementos]");
     println!("  Cold Startup:         {cold_startup_ms:.1} ms");
+    if let Some(profile) = &profile {
+        let ms = |key: &str| {
+            profile[key]
+                .as_f64()
+                .map_or_else(|| "n/d".to_owned(), |value| format!("{value:.1}"))
+        };
+        println!(
+            "  Perfil de arranque:   fonts {} ms | config/startup {} ms | app_new {} ms | first_frame {} ms | first_dir_loaded {} ms",
+            ms("fonts_loaded_ms"),
+            ms("startup_load_ms"),
+            ms("app_new_done_ms"),
+            ms("first_frame_ms"),
+            ms("first_dir_loaded_ms"),
+        );
+    } else {
+        println!("  Perfil de arranque:   no disponible");
+    }
     println!("  Idle WorkingSet:      {working_mb:.2} MB");
     println!("  Idle PrivateUsage:    {private_mb:.2} MB");
     println!("  Idle CPU (sistema):   {idle_cpu_total_pct:.3}% ({idle_cpu_one_core_pct:.3}% de 1 hilo)");
     println!("  Hilos activos:        {threads}");
+    println!("  Handles:              {handles}");
     println!("  GDI Objects:          {gdi_after} (delta 3s: {:+})", i64::from(gdi_after) - i64::from(gdi_before));
     println!("  USER Objects:         {user_after} (delta 3s: {:+})", i64::from(user_after) - i64::from(user_before));
 

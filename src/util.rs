@@ -13,6 +13,81 @@ pub fn path_key(path: &Path) -> String {
         .to_owned()
 }
 
+/// Elimina el prefijo extendido `\\?\` o `\\?\UNC\` para mostrar rutas limpias
+/// en la interfaz, independientemente de su longitud.
+pub fn strip_extended_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return path.to_path_buf();
+    };
+
+    if rest
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC\\"))
+    {
+        return PathBuf::from(format!(r"\\{}", &rest[4..]));
+    }
+
+    if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+        return PathBuf::from(rest);
+    }
+
+    path.to_path_buf()
+}
+
+/// Convierte una ruta para las API del sistema de archivos. En Windows añade
+/// el prefijo extendido `\\?\` (o `\\?\UNC\`) a las rutas absolutas largas que
+/// aún no lo tengan.
+#[cfg(windows)]
+pub fn to_fs_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    use std::borrow::Cow;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const LONG_PATH_THRESHOLD: usize = 248;
+    const BACKSLASH: u16 = b'\\' as u16;
+    const SLASH: u16 = b'/' as u16;
+    const BACKSLASH_BACKSLASH: [u16; 2] = [BACKSLASH, BACKSLASH];
+
+    if !path.is_absolute() {
+        return Cow::Borrowed(path);
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let is_extended = wide.starts_with(&[BACKSLASH, BACKSLASH, u16::from(b'?'), BACKSLASH])
+        || wide.starts_with(&[BACKSLASH, BACKSLASH, u16::from(b'.'), BACKSLASH]);
+    if is_extended || wide.len() < LONG_PATH_THRESHOLD {
+        return Cow::Borrowed(path);
+    }
+
+    let normalized: Vec<u16> = wide
+        .into_iter()
+        .map(|unit| if unit == SLASH { BACKSLASH } else { unit })
+        .collect();
+    let is_unc = normalized.starts_with(&BACKSLASH_BACKSLASH);
+    let prefix: Vec<u16> = if is_unc {
+        r"\\?\UNC\".encode_utf16().collect()
+    } else {
+        r"\\?\".encode_utf16().collect()
+    };
+    let body = if is_unc {
+        &normalized[2..]
+    } else {
+        &normalized[..]
+    };
+
+    let mut out = Vec::with_capacity(prefix.len() + body.len());
+    out.extend_from_slice(&prefix);
+    out.extend_from_slice(body);
+    Cow::Owned(PathBuf::from(OsString::from_wide(&out)))
+}
+
+#[cfg(not(windows))]
+pub fn to_fs_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    std::borrow::Cow::Borrowed(path)
+}
+
 /// Compara rutas sin distinguir mayúsculas ni separadores finales.
 pub fn same_path(left: &Path, right: &Path) -> bool {
     path_key(left).eq_ignore_ascii_case(&path_key(right))
@@ -183,6 +258,64 @@ mod tests {
         ));
         assert!(!same_volume(Path::new(r"C:\a"), Path::new(r"D:\b")));
         assert!(!same_volume(Path::new(r"relativo\a"), Path::new(r"C:\b")));
+    }
+
+    #[test]
+    fn strip_extended_prefix_cleans_local_and_unc_paths() {
+        assert_eq!(
+            strip_extended_prefix(Path::new(r"\\?\C:\Users\Demo\a.txt")),
+            PathBuf::from(r"C:\Users\Demo\a.txt")
+        );
+        assert_eq!(
+            strip_extended_prefix(Path::new(r"\\?\UNC\servidor\share\a.txt")),
+            PathBuf::from(r"\\servidor\share\a.txt")
+        );
+        assert_eq!(
+            strip_extended_prefix(Path::new(r"C:\Users\Demo\normal.txt")),
+            PathBuf::from(r"C:\Users\Demo\normal.txt")
+        );
+
+        let long_clean = PathBuf::from(format!(r"C:\{}", "x".repeat(300)));
+        let long_extended = PathBuf::from(format!(r"\\?\{}", long_clean.display()));
+        assert_eq!(strip_extended_prefix(&long_extended), long_clean);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn to_fs_path_prefixes_only_long_absolute_paths() {
+        use std::borrow::Cow;
+
+        let short = Path::new(r"C:\Users\Demo\a.txt");
+        assert!(matches!(to_fs_path(short), Cow::Borrowed(_)));
+
+        let long_relative = PathBuf::from("a".repeat(300));
+        assert!(matches!(to_fs_path(&long_relative), Cow::Borrowed(_)));
+
+        let long_local = PathBuf::from(format!(r"C:\{}", "a".repeat(260)));
+        let extended = to_fs_path(&long_local);
+        assert!(matches!(&extended, Cow::Owned(_)));
+        assert_eq!(
+            extended.as_ref(),
+            Path::new(&format!(r"\\?\{}", long_local.display()))
+        );
+
+        let long_slash = PathBuf::from(format!("C:/{}", "b".repeat(260)));
+        assert_eq!(
+            to_fs_path(&long_slash).as_ref(),
+            Path::new(&format!(r"\\?\C:\{}", "b".repeat(260)))
+        );
+
+        let long_unc = PathBuf::from(format!(r"\\server\share\{}", "c".repeat(260)));
+        assert_eq!(
+            to_fs_path(&long_unc).as_ref(),
+            Path::new(&format!(r"\\?\UNC\server\share\{}", "c".repeat(260)))
+        );
+
+        let already_extended = PathBuf::from(format!(r"\\?\C:\{}", "d".repeat(260)));
+        assert!(matches!(to_fs_path(&already_extended), Cow::Borrowed(_)));
+
+        let device = PathBuf::from(format!(r"\\.\C:\{}", "e".repeat(260)));
+        assert!(matches!(to_fs_path(&device), Cow::Borrowed(_)));
     }
 
     #[test]

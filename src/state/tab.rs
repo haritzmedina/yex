@@ -756,7 +756,7 @@ impl Tab {
 
             order.clear();
             order.extend(0..entries.len());
-            order.sort_by(|&left, &right| {
+            order.sort_unstable_by(|&left, &right| {
                 compare_trash_entries(
                     &entries[left],
                     &entries[right],
@@ -777,7 +777,7 @@ impl Tab {
 
             order.clear();
             order.extend(0..entries.len());
-            order.sort_by(|&left, &right| {
+            order.sort_unstable_by(|&left, &right| {
                 compare_archive_entries(
                     &entries[left],
                     &entries[right],
@@ -801,7 +801,7 @@ impl Tab {
 
         order.clear();
         order.extend(0..entries.len());
-        order.sort_by(|&left, &right| {
+        order.sort_unstable_by(|&left, &right| {
             compare_entries(
                 &entries[left],
                 &entries[right],
@@ -1124,20 +1124,45 @@ impl Tab {
             return;
         }
 
-        let keys: Vec<PathBuf> = self
-            .visible
-            .iter()
-            .filter_map(|&index| self.item_key_at(index).cloned())
-            .collect();
         self.selected.clear();
-        self.selected.extend(keys.iter().cloned());
+        self.selected.reserve(self.visible.len());
+        if self.is_recycle_bin() {
+            for &index in &self.visible {
+                if let Some(entry) = self.trash_entries.get(index) {
+                    self.selected.insert(entry.id_key.clone());
+                }
+            }
+        } else if self.is_archive() {
+            for &index in &self.visible {
+                if let Some(entry) = self.archive_entries.get(index) {
+                    self.selected.insert(entry.virtual_path.clone());
+                }
+            }
+        } else if self.search.active {
+            for &index in &self.visible {
+                if let Some(entry) = self.search.results.get(index) {
+                    self.selected.insert(entry.path.clone());
+                }
+            }
+        } else {
+            for &index in &self.visible {
+                if let Some(entry) = self.entries.get(index) {
+                    self.selected.insert(entry.path.clone());
+                }
+            }
+        }
 
         let anchor_key = self
             .anchor
             .as_ref()
             .filter(|anchor| self.selected.contains(*anchor))
             .cloned()
-            .or_else(|| keys.first().cloned());
+            .or_else(|| {
+                self.visible
+                    .first()
+                    .and_then(|&index| self.item_key_at(index))
+                    .cloned()
+            });
         self.anchor = anchor_key.clone();
         let anchor_position = anchor_key
             .as_deref()
@@ -1529,7 +1554,7 @@ fn compare_entries(
         SortColumn::Size => left.size.cmp(&right.size),
         SortColumn::Modified => compare_modified(left.modified, right.modified),
         SortColumn::Created => compare_modified(left.created, right.created),
-        SortColumn::Kind => entry_kind_key(left).cmp(&entry_kind_key(right)),
+        SortColumn::Kind => entry_kind_key(left).cmp(entry_kind_key(right)),
     }
     .then_with(|| left.name_lower.cmp(&right.name_lower));
 
@@ -1549,16 +1574,18 @@ fn compare_modified(left: Option<SystemTime>, right: Option<SystemTime>) -> Orde
     }
 }
 
-fn entry_kind_key(entry: &EntryInfo) -> String {
+fn entry_kind_key(entry: &EntryInfo) -> &str {
     if entry.is_dir {
-        return "carpeta".to_owned();
+        return "carpeta";
     }
 
-    entry
-        .path
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_lowercase())
-        .unwrap_or_default()
+    let Some((stem, extension)) = entry.name_lower.rsplit_once('.') else {
+        return "";
+    };
+    if stem.is_empty() {
+        return "";
+    }
+    extension
 }
 
 #[cfg(test)]
@@ -2190,5 +2217,233 @@ mod tests {
         assert_eq!(tab.selection_anchor, Some(3));
         assert!(tab.scroll_to_selected);
         assert!(tab.pending_select_many.is_empty());
+    }
+
+    #[test]
+    fn entry_kind_key_uses_lowercased_name_and_extension_semantics() {
+        let mut folder = entry("Carpeta");
+        folder.is_dir = true;
+        assert_eq!(entry_kind_key(&folder), "carpeta");
+
+        assert_eq!(entry_kind_key(&entry("foto.JPG")), "jpg");
+        assert_eq!(entry_kind_key(&entry("archivo.tar.gz")), "gz");
+        assert_eq!(entry_kind_key(&entry(".gitignore")), "");
+        assert_eq!(entry_kind_key(&entry(".env.local")), "local");
+        assert_eq!(entry_kind_key(&entry("README")), "");
+        assert_eq!(entry_kind_key(&entry("nota.")), "");
+    }
+
+    fn assert_order_ascending(entries: &[EntryInfo], order: &[usize], column: SortColumn) {
+        for pair in order.windows(2) {
+            let left = &entries[pair[0]];
+            let right = &entries[pair[1]];
+            if !matches!(column, SortColumn::Modified) && left.is_dir != right.is_dir {
+                assert!(
+                    left.is_dir,
+                    "{column:?}: las carpetas deben ir primero ({} antes que {})",
+                    left.name, right.name
+                );
+                continue;
+            }
+            let ordering = match column {
+                SortColumn::Name => left.name_lower.cmp(&right.name_lower),
+                SortColumn::Size => left
+                    .size
+                    .cmp(&right.size)
+                    .then_with(|| left.name_lower.cmp(&right.name_lower)),
+                SortColumn::Modified => compare_modified(left.modified, right.modified)
+                    .then_with(|| left.name_lower.cmp(&right.name_lower)),
+                SortColumn::Kind => entry_kind_key(left)
+                    .cmp(entry_kind_key(right))
+                    .then_with(|| left.name_lower.cmp(&right.name_lower)),
+                SortColumn::Created => panic!("columna no esperada en el benchmark"),
+            };
+            assert!(
+                ordering != Ordering::Greater,
+                "{column:?}: orden incorrecto entre {} y {}",
+                left.name,
+                right.name
+            );
+        }
+    }
+
+    #[test]
+    fn scalability_20k_sort_filter_and_select_all() {
+        const COUNT: usize = 20_000;
+        const LIMIT: Duration = Duration::from_secs(2);
+        const EXTENSIONS: [&str; 6] = ["txt", "rs", "png", "mp4", "pdf", "log"];
+
+        let entries: Vec<EntryInfo> = (0..COUNT)
+            .map(|index| {
+                let is_dir = index % 10 == 0;
+                let name = if is_dir {
+                    format!("item_{index:05}")
+                } else {
+                    let extension = EXTENSIONS[index % EXTENSIONS.len()];
+                    format!("item_{index:05}.{extension}")
+                };
+                EntryInfo {
+                    name_lower: name.to_lowercase(),
+                    name,
+                    path: PathBuf::from(format!(r"C:\root\item_{index:05}")),
+                    is_dir,
+                    size: if is_dir {
+                        0
+                    } else {
+                        (index as u64 * 37) % 100_000
+                    },
+                    created: Some(
+                        SystemTime::UNIX_EPOCH
+                            + Duration::from_secs(((index * 104_729) % 100_000) as u64),
+                    ),
+                    modified: Some(
+                        SystemTime::UNIX_EPOCH
+                            + Duration::from_secs(((index * 7_919) % 100_000) as u64),
+                    ),
+                    is_mpeg_ts: false,
+                    relative_location: None,
+                }
+            })
+            .collect();
+
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        tab.set_entries(entries);
+        assert_eq!(tab.visible.len(), COUNT);
+
+        for column in [
+            SortColumn::Name,
+            SortColumn::Size,
+            SortColumn::Modified,
+            SortColumn::Kind,
+        ] {
+            tab.sort_column = column;
+            tab.sort_ascending = true;
+            let started = Instant::now();
+            tab.rebuild_order();
+            let elapsed = started.elapsed();
+            eprintln!("20k rebuild_order({column:?}): {elapsed:?}");
+
+            assert_eq!(tab.order.len(), COUNT);
+            let mut seen = vec![false; COUNT];
+            for &index in &tab.order {
+                assert!(index < COUNT);
+                assert!(!seen[index], "índice duplicado en order: {index}");
+                seen[index] = true;
+            }
+            assert!(seen.into_iter().all(|value| value));
+            assert_order_ascending(&tab.entries, &tab.order, column);
+            assert!(
+                elapsed < LIMIT,
+                "rebuild_order({column:?}) tardó {elapsed:?}, límite {LIMIT:?}"
+            );
+        }
+        tab.rebuild_visible();
+        assert_eq!(tab.visible.len(), COUNT);
+
+        tab.filter = "item_12".to_owned();
+        let started = Instant::now();
+        tab.apply_filter();
+        let substring_elapsed = started.elapsed();
+        eprintln!(
+            "20k apply_filter(substring \"item_12\"): {substring_elapsed:?} ({} coincidencias)",
+            tab.visible.len()
+        );
+        assert_eq!(tab.visible.len(), 1_000);
+        assert!(tab.visible.iter().all(|&index| {
+            tab.entries
+                .get(index)
+                .is_some_and(|entry| entry.name_lower.contains("item_12"))
+        }));
+        assert!(
+            substring_elapsed < LIMIT,
+            "apply_filter(substring) tardó {substring_elapsed:?}, límite {LIMIT:?}"
+        );
+
+        tab.filter = "*item_1*".to_owned();
+        let started = Instant::now();
+        tab.apply_filter();
+        let glob_elapsed = started.elapsed();
+        eprintln!(
+            "20k apply_filter(glob \"*item_1*\"): {glob_elapsed:?} ({} coincidencias)",
+            tab.visible.len()
+        );
+        assert_eq!(tab.visible.len(), 10_000);
+        assert!(tab.visible.iter().all(|&index| {
+            tab.entries
+                .get(index)
+                .is_some_and(|entry| entry.name_lower.contains("item_1"))
+        }));
+        assert!(
+            glob_elapsed < LIMIT,
+            "apply_filter(glob) tardó {glob_elapsed:?}, límite {LIMIT:?}"
+        );
+
+        tab.filter.clear();
+        tab.apply_filter();
+        assert_eq!(tab.visible.len(), COUNT);
+        assert!(tab.selected.is_empty());
+
+        let started = Instant::now();
+        tab.select_all_visible();
+        let select_elapsed = started.elapsed();
+        eprintln!(
+            "20k select_all_visible: {select_elapsed:?} ({} seleccionados)",
+            tab.selected.len()
+        );
+        assert_eq!(tab.selected.len(), COUNT);
+        assert!(tab.visible.iter().all(|&index| {
+            tab.item_key_at(index)
+                .is_some_and(|key| tab.selected.contains(key))
+        }));
+        assert_eq!(tab.anchor.as_ref(), tab.item_key_at(tab.visible[0]));
+        assert_eq!(tab.focus_index, Some(0));
+        assert_eq!(tab.selection_anchor, Some(0));
+        assert!(
+            select_elapsed < LIMIT,
+            "select_all_visible tardó {select_elapsed:?}, límite {LIMIT:?}"
+        );
+    }
+
+    #[test]
+    fn watcher_refresh_preserves_surviving_selection_and_scroll() {
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        tab.set_entries(vec![
+            entry("sobrevive_a.txt"),
+            entry("desaparece.txt"),
+            entry("sobrevive_b.txt"),
+        ]);
+        tab.selected = HashSet::from([
+            PathBuf::from(r"C:\root\sobrevive_a.txt"),
+            PathBuf::from(r"C:\root\desaparece.txt"),
+            PathBuf::from(r"C:\root\sobrevive_b.txt"),
+        ]);
+        tab.anchor = Some(PathBuf::from(r"C:\root\sobrevive_a.txt"));
+        tab.pending_preserve_state = true;
+        tab.last_scroll_offset = egui::vec2(0.0, 420.0);
+
+        let preserve_state = std::mem::take(&mut tab.pending_preserve_state);
+        assert!(preserve_state);
+        tab.set_entries(vec![
+            entry("nuevo.txt"),
+            entry("sobrevive_a.txt"),
+            entry("sobrevive_b.txt"),
+        ]);
+        if preserve_state {
+            tab.prune_selection_to_visible();
+        }
+
+        assert_eq!(
+            tab.selected,
+            HashSet::from([
+                PathBuf::from(r"C:\root\sobrevive_a.txt"),
+                PathBuf::from(r"C:\root\sobrevive_b.txt"),
+            ])
+        );
+        assert_eq!(
+            tab.anchor,
+            Some(PathBuf::from(r"C:\root\sobrevive_a.txt"))
+        );
+        assert!(!tab.scroll_to_top);
+        assert_eq!(tab.last_scroll_offset, egui::vec2(0.0, 420.0));
     }
 }

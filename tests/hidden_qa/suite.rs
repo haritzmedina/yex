@@ -1471,3 +1471,317 @@ fn explorer_interactions_hidden_qa() {
     assert!(!std::env::temp_dir().join("yex_qa_sandbox").exists());
     println!("Explorer interactions QA completed cleanly.");
 }
+
+fn soak_palette_command(ui: &mut UiDriver, command: &str) {
+    ui.key(75, true); // Ctrl+K
+    ui.until("soak palette open", |f| f["palette"]["focus"] == true);
+    ui.text(command);
+    ui.until("soak palette match", |f| {
+        f["palette"]["query"] == command && f["palette"]["count"].as_u64().unwrap_or(0) > 0
+    });
+    ui.key(13, false);
+    ui.until("soak palette closed", |f| f["palette"].is_null());
+}
+
+fn soak_navigate_to(ui: &mut UiDriver, path: &Path, expected_label: &str) {
+    ui.key(76, true); // Ctrl+L
+    ui.frame();
+    ui.replace_text(&path.display().to_string());
+    ui.frame();
+    ui.key(13, false);
+    soak_wait_loaded(ui, path, expected_label);
+}
+
+fn soak_wait_loaded(ui: &mut UiDriver, path: &Path, expected_label: &str) {
+    let expected = serde_json::json!(path.display().to_string());
+    let marker = expected_label.to_owned();
+    ui.until("soak folder loaded", move |f| {
+        f["current_dir"] == expected
+            && f["loading"] == false
+            && label(f, &marker)
+    });
+}
+
+fn soak_open_new_tab(ui: &mut UiDriver, expected_dir: &Path) {
+    // El harness hidden-qa actual no mapea VK_T/VK_W; se crea la pestaña con la
+    // paleta de comandos (Ctrl+K → «Nueva pestaña» → Enter) y se cierra con el
+    // menú contextual de la pestaña activa.
+    soak_palette_command(ui, "Nueva pestaña");
+    let expected = serde_json::json!(expected_dir.display().to_string());
+    ui.until("soak new tab active", move |f| {
+        f["current_dir"] == expected && f["loading"] == false
+    });
+}
+
+fn soak_close_active_tab(ui: &mut UiDriver, active_title: &str, expected_dir_after: &Path) {
+    let frame = ui.frame();
+    let position = frame["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry[0] == active_title)
+        .filter_map(|entry| {
+            let x = entry[1].as_f64()?;
+            let y = entry[2].as_f64()?;
+            (y < 42.0).then_some((x as f32, y as f32))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    let (x, y) = position.unwrap_or_else(|| {
+        panic!(
+            "missing active tab title «{active_title}»: {}",
+            frame["labels"]
+        )
+    });
+    ui.post(4, pointer_position(x, y));
+    let menu = ui.until("soak tab context menu open", |f| {
+        label(f, "Cerrar esta pestaña")
+    });
+    ui.click(&menu, "Cerrar esta pestaña", 3);
+    let expected = serde_json::json!(expected_dir_after.display().to_string());
+    ui.until("soak tab closed", move |f| {
+        f["current_dir"] == expected
+            && f["loading"] == false
+            && !label(f, "Cerrar esta pestaña")
+    });
+}
+
+#[test]
+#[ignore = "hidden desktop soak test"]
+fn hidden_qa_soak_25_tabs_and_leak_check() {
+    let sandbox = Sandbox::create();
+    let files = sandbox.0.join("files");
+    let gallery = files.join("galeria");
+    fs::create_dir(&gallery).unwrap();
+    let albums: Vec<PathBuf> = (0..25)
+        .map(|album_index| {
+            let album = gallery.join(format!("album_{album_index:02}"));
+            fs::create_dir(&album).unwrap();
+            for image_index in 0..8 {
+                let color = image::Rgb([
+                    ((37 + album_index * 29 + image_index * 11) % 256) as u8,
+                    ((73 + album_index * 17 + image_index * 23) % 256) as u8,
+                    ((109 + album_index * 13 + image_index * 31) % 256) as u8,
+                ]);
+                image::RgbImage::from_pixel(160, 120, color)
+                    .save(album.join(format!("foto_{image_index:02}.png")))
+                    .unwrap();
+            }
+            album
+        })
+        .collect();
+
+    let exe = std::env::var_os("YEX_QA_EXE").map_or_else(release_exe_path, PathBuf::from);
+    let mut desktop = HiddenDesktop::create("yex_qa_hidden");
+    let process = LaunchedProcess::spawn_with_args(
+        &exe,
+        &[
+            OsStr::new("--qa-hidden"),
+            sandbox.0.as_os_str(),
+            files.as_os_str(),
+        ],
+        &mut desktop,
+    );
+    let desktop_thread = DesktopThread::attach(desktop.handle);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let window = loop {
+        if let Some(window) = desktop.visible_window(process.pid) {
+            break window;
+        }
+        assert!(Instant::now() < deadline, "hidden yex failed to start");
+        thread::sleep(Duration::from_millis(30));
+    };
+
+    let mut ui = UiDriver {
+        window,
+        root: &sandbox.0,
+        revision: 0,
+    };
+    let files_json = serde_json::json!(files.display().to_string());
+    ui.until("soak initial folder loaded", |f| {
+        f["current_dir"] == files_json
+            && f["loading"] == false
+            && label(f, "Proyecto con espacios")
+            && label(f, "notas.txt")
+    });
+    // Deja terminar el arranque diferido (unidades, integraciones, pins) antes
+    // de fijar la línea base estable.
+    thread::sleep(Duration::from_millis(1500));
+
+    let (baseline_gdi, baseline_user) = process.gui_objects();
+    let baseline_handles = process.handle_count();
+    let baseline_threads = count_process_threads(process.pid);
+    let (_, baseline_private_mb) = process.memory_mb();
+
+    for album in albums.iter().take(25) {
+        soak_open_new_tab(&mut ui, &files);
+        soak_navigate_to(&mut ui, album, "foto_00.png");
+        let album_json = serde_json::json!(album.display().to_string());
+        ui.until("soak album listed", move |f| {
+            f["current_dir"] == album_json
+                && f["loading"] == false
+                && label(f, "foto_00.png")
+                && label(f, "foto_07.png")
+        });
+        for view_command in ["Vista: Iconos grandes", "Vista: Iconos gigantes"] {
+            soak_palette_command(&mut ui, view_command);
+            ui.until("soak thumbnails requested", |f| {
+                label(f, "foto_00.png") && label(f, "foto_07.png")
+            });
+            thread::sleep(Duration::from_millis(220));
+            ui.frame();
+        }
+        // Vuelve a Detalles antes de cerrar para que la pestaña inicial no
+        // dispare la miniatura Shell de video.mp4 en Iconos grandes/gigantes.
+        soak_palette_command(&mut ui, "Vista: Detalles");
+        let album_title = album
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        soak_close_active_tab(&mut ui, &album_title, &files);
+    }
+
+    soak_palette_command(&mut ui, "Vista: Detalles");
+    soak_wait_loaded(&mut ui, &files, "notas.txt");
+
+    let cycle_files = ["notas.txt", "main.rs", "lote-a.txt", "lote-b.txt", "foto.png"];
+    for file_name in cycle_files {
+        let frame = ui.frame();
+        ui.click(&frame, file_name, 3);
+        let expected_selection = serde_json::json!([file_name]);
+        ui.until("soak cycle file selected", |f| {
+            f["selected_names"] == expected_selection
+        });
+        ui.key(67, true); // Ctrl+C (portapapeles OLE)
+        thread::sleep(Duration::from_millis(200));
+        ui.frame();
+
+        ui.key(75, true); // Ctrl+K
+        ui.until("soak cycle palette open", |f| {
+            f["palette"]["focus"] == true
+        });
+        ui.key(27, false);
+        ui.until("soak cycle palette closed", |f| f["palette"].is_null());
+
+        let frame = ui.frame();
+        ui.click(&frame, file_name, 4);
+        ui.until("soak cycle context menu open", |f| {
+            label(f, "Propiedades")
+        });
+        ui.key(27, false);
+        ui.until("soak cycle context menu closed", |f| {
+            !label(f, "Propiedades")
+        });
+    }
+
+    soak_palette_command(&mut ui, "Vista: Detalles");
+    soak_wait_loaded(&mut ui, &files, "notas.txt");
+    thread::sleep(Duration::from_millis(1500));
+
+    let idle_started = Instant::now();
+    let cpu_before = process.cpu_time_100ns();
+    thread::sleep(Duration::from_secs(3));
+    let cpu_after = process.cpu_time_100ns();
+    let idle_cpu_pct = ((cpu_after.saturating_sub(cpu_before) as f64 / 10_000_000.0)
+        / idle_started.elapsed().as_secs_f64())
+        * 100.0;
+
+    let (after_gdi, after_user) = process.gui_objects();
+    let after_handles = process.handle_count();
+    let after_threads = count_process_threads(process.pid);
+    let (_, after_private_mb) = process.memory_mb();
+
+    let gdi_delta = i64::from(after_gdi) - i64::from(baseline_gdi);
+    let user_delta = i64::from(after_user) - i64::from(baseline_user);
+    let handles_delta = i64::from(after_handles) - i64::from(baseline_handles);
+    let threads_delta = after_threads as i64 - baseline_threads as i64;
+    let private_delta = after_private_mb - baseline_private_mb;
+
+    println!("=== YEX SOAK TEST: 25 PESTAÑAS Y FUGAS ===");
+    println!(
+        "{:<22} {:>12} {:>12} {:>12}",
+        "Métrica", "Baseline", "After", "Delta"
+    );
+    println!("{}", "-".repeat(62));
+    println!(
+        "{:<22} {:>12} {:>12} {:+12}",
+        "GDI Objects", baseline_gdi, after_gdi, gdi_delta
+    );
+    println!(
+        "{:<22} {:>12} {:>12} {:+12}",
+        "USER Objects", baseline_user, after_user, user_delta
+    );
+    println!(
+        "{:<22} {:>12} {:>12} {:+12}",
+        "Handles", baseline_handles, after_handles, handles_delta
+    );
+    println!(
+        "{:<22} {:>12} {:>12} {:+12}",
+        "Threads", baseline_threads, after_threads, threads_delta
+    );
+    println!(
+        "{:<22} {:>12.2} {:>12.2} {:+12.2}",
+        "PrivateUsage (MiB)",
+        baseline_private_mb,
+        after_private_mb,
+        private_delta
+    );
+    println!(
+        "{:<22} {:>12} {:>12} {:>12}",
+        "Idle CPU (3s)",
+        "n/a",
+        format!("{idle_cpu_pct:.3}%"),
+        "objetivo <0.1%"
+    );
+    println!(
+        "Ciclos: 25 pestañas abiertas/cerradas, 5 ciclos de selección+Ctrl+C, paleta y menú contextual."
+    );
+
+    assert!(
+        idle_cpu_pct < 0.1,
+        "soak idle CPU too high: {idle_cpu_pct:.3}%"
+    );
+    assert!(
+        gdi_delta <= 25,
+        "GDI Objects leak after 25 tabs: delta {gdi_delta}"
+    );
+    assert!(
+        user_delta <= 25,
+        "USER Objects leak after 25 tabs: delta {user_delta}"
+    );
+    assert!(
+        handles_delta <= 80,
+        "handle leak after 25 tabs: delta {handles_delta}"
+    );
+    assert!(
+        threads_delta <= 6,
+        "thread leak after 25 tabs: delta {threads_delta}"
+    );
+    assert!(
+        after_private_mb < 350.0,
+        "PrivateUsage too high after soak: {after_private_mb:.2} MiB"
+    );
+    assert!(
+        private_delta <= 75.0,
+        "PrivateUsage grew too much after soak: {private_delta:+.2} MiB"
+    );
+
+    // SAFETY: `window` es el HWND vivo de yex en el escritorio oculto y `WM_CLOSE`
+    // no transporta punteros en wparam/lparam.
+    assert_ne!(unsafe { PostMessageW(window, WM_CLOSE, 0, 0) }, 0);
+    // SAFETY: `process.handle` es un handle de proceso válido mantenido vivo por
+    // `LaunchedProcess` hasta después de esta espera.
+    let wait_result = unsafe { WaitForSingleObject(process.handle, 5000) };
+    assert_eq!(wait_result, 0, "soak graceful exit");
+    let mut exit_code = 1;
+    // SAFETY: `process.handle` es un handle de proceso vivo y `exit_code` es un
+    // `u32` escribible en la pila.
+    let got_exit_code = unsafe { GetExitCodeProcess(process.handle, &mut exit_code) };
+    assert_ne!(got_exit_code, 0);
+    assert_eq!(exit_code, 0, "soak yex exit code");
+    drop(process);
+    drop(desktop_thread);
+    drop(desktop);
+    drop(sandbox);
+    assert!(!std::env::temp_dir().join("yex_qa_sandbox").exists());
+    println!("Soak test completed cleanly.");
+}

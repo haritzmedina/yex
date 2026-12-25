@@ -1335,6 +1335,35 @@ mod tests {
     }
 
     #[test]
+    fn normalize_shell_path_and_util_prefix_contract() {
+        use crate::util::strip_extended_prefix;
+
+        let short_extended = Path::new(r"\\?\C:\Users\Demo\foto.png");
+        let short_clean = PathBuf::from(r"C:\Users\Demo\foto.png");
+        assert_eq!(normalize_shell_path(short_extended), short_clean);
+        assert_eq!(strip_extended_prefix(short_extended), short_clean);
+
+        let long_clean = PathBuf::from(format!(r"C:\{}", "a".repeat(260)));
+        let long_extended = PathBuf::from(format!(r"\\?\{}", long_clean.display()));
+        assert_eq!(normalize_shell_path(&long_extended), long_extended);
+        assert_eq!(strip_extended_prefix(&long_extended), long_clean);
+        assert_eq!(normalize_shell_path(&long_clean), long_clean);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_shell_path_preserves_long_paths_built_by_to_fs_path() {
+        use crate::util::{strip_extended_prefix, to_fs_path};
+
+        let long_clean = PathBuf::from(format!(r"C:\{}", "b".repeat(260)));
+        let extended = to_fs_path(&long_clean);
+        assert!(extended.to_string_lossy().starts_with(r"\\?\"));
+        let normalized = normalize_shell_path(&extended);
+        assert_eq!(normalized, extended.as_ref());
+        assert_eq!(strip_extended_prefix(&normalized), long_clean);
+    }
+
+    #[test]
     fn merge_windows_pins_excludes_standard_and_deduplicates_case_insensitively() {
         let mut existing = vec![PathBuf::from(r"E:\DevelopProjects\yex")];
         let excluded = vec![

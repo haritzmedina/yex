@@ -3847,7 +3847,7 @@ impl Tab {
             return Vec::new();
         }
         let total_cols = self.visible.len().div_ceil(rows_per_col).max(1);
-        if selection_rect.max.x < 0.0 {
+        if selection_rect.max.x < 0.0 || selection_rect.max.y < 0.0 {
             return Vec::new();
         }
         let start_col = ((selection_rect.min.x.max(0.0) / col_stride).floor() as usize)
@@ -3856,9 +3856,15 @@ impl Tab {
         let end_col = (((selection_rect.max.x.max(0.0) / col_stride).ceil() as usize)
             .saturating_add(1))
         .min(total_cols);
+        let start_row = ((selection_rect.min.y.max(0.0) / row_height).floor() as usize)
+            .saturating_sub(1)
+            .min(rows_per_col);
+        let end_row = (((selection_rect.max.y.max(0.0) / row_height).ceil() as usize)
+            .saturating_add(1))
+        .min(rows_per_col);
         let mut items = Vec::new();
         for col in start_col..end_col {
-            for row in 0..rows_per_col {
+            for row in start_row..end_row {
                 let position = col * rows_per_col + row;
                 if position >= self.visible.len() {
                     break;
@@ -5828,6 +5834,100 @@ mod tests {
                 PathBuf::from(r"C:\root\b"),
                 PathBuf::from(r"C:\root\c"),
             ])
+        );
+    }
+
+    #[test]
+    fn marquee_geometry_20k_items_all_views() {
+        use std::time::{Duration, Instant};
+
+        const COUNT: usize = 20_000;
+        const MIDDLE: usize = 10_000;
+        const LIMIT: Duration = Duration::from_millis(5);
+
+        let mut tab = Tab::new(1, PathBuf::from(r"C:\root"));
+        tab.set_entries(
+            (0..COUNT)
+                .map(|index| fake_entry(&format!(r"C:\root\item_{index:05}.txt"), false))
+                .collect(),
+        );
+        assert_eq!(tab.visible.len(), COUNT);
+        let expected_path = PathBuf::from(r"C:\root\item_10000.txt");
+
+        let row_height = ROW_HEIGHT;
+        let row_top = MIDDLE as f32 * row_height;
+        let row_selection = egui::Rect::from_min_max(
+            egui::pos2(0.0, row_top + 2.0),
+            egui::pos2(400.0, row_top + row_height - 2.0),
+        );
+        let started = Instant::now();
+        let row_items = tab.row_marquee_items_content(row_height, 400.0, row_selection);
+        let row_elapsed = started.elapsed();
+        assert_eq!(row_items.len(), 1);
+        assert_eq!(row_items[0].0, expected_path);
+
+        // Una sola columna con 20.000 filas: el recuadro solo debe recorrer las
+        // filas geométricamente cercanas, no las 20.000.
+        let list_rows_per_col = COUNT;
+        let list_col_width = 180.0;
+        let list_col_stride = 190.0;
+        let list_row_height = ROW_HEIGHT;
+        let list_top = MIDDLE as f32 * list_row_height;
+        let list_selection = egui::Rect::from_min_max(
+            egui::pos2(2.0, list_top + 2.0),
+            egui::pos2(100.0, list_top + 20.0),
+        );
+        let started = Instant::now();
+        let list_items = tab.list_marquee_items_content(
+            list_rows_per_col,
+            list_col_width,
+            list_col_stride,
+            list_row_height,
+            list_selection,
+        );
+        let list_elapsed = started.elapsed();
+        assert_eq!(list_items.len(), 1);
+        assert_eq!(list_items[0].0, expected_path);
+
+        let icon_columns = 8;
+        let cell_width = 112.0;
+        let cell_height = 122.0;
+        let spacing = 16.0;
+        let row_stride = cell_height + spacing;
+        let target_row = MIDDLE / icon_columns;
+        let target_col = MIDDLE % icon_columns;
+        let icon_x = target_col as f32 * (cell_width + spacing);
+        let icon_y = target_row as f32 * row_stride;
+        let icon_selection = egui::Rect::from_min_max(
+            egui::pos2(icon_x + 2.0, icon_y + 2.0),
+            egui::pos2(icon_x + 80.0, icon_y + 20.0),
+        );
+        let started = Instant::now();
+        let icon_items = tab.icon_marquee_items_content(
+            icon_columns,
+            cell_width,
+            cell_height,
+            spacing,
+            icon_selection,
+        );
+        let icon_elapsed = started.elapsed();
+        assert_eq!(icon_items.len(), 1);
+        assert_eq!(icon_items[0].0, expected_path);
+
+        eprintln!(
+            "marquee geométrico 20k: row={row_elapsed:?}, list={list_elapsed:?}, icons={icon_elapsed:?}"
+        );
+        assert!(
+            row_elapsed < LIMIT,
+            "row_marquee_items_content tardó {row_elapsed:?}, límite {LIMIT:?}"
+        );
+        assert!(
+            list_elapsed < LIMIT,
+            "list_marquee_items_content tardó {list_elapsed:?}, límite {LIMIT:?}"
+        );
+        assert!(
+            icon_elapsed < LIMIT,
+            "icon_marquee_items_content tardó {icon_elapsed:?}, límite {LIMIT:?}"
         );
     }
 }

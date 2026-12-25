@@ -1,4 +1,4 @@
-//! Observador de directorios visibles con debounce de 300 ms.
+//! Observador de directorios visibles con debounce de 160 ms.
 //!
 //! La UI solo envía la lista deseada por un canal. El hilo dedicado es quien
 //! comprueba `is_dir`, registra y retira las rutas del sistema de notificación.
@@ -16,7 +16,7 @@ use notify_debouncer_mini::{
 use crate::network;
 use crate::util::{path_is_within, same_path};
 
-const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(160);
 
 pub struct FileWatcher {
     path_tx: Sender<(Vec<PathBuf>, HashSet<char>)>,
@@ -223,6 +223,54 @@ mod tests {
         assert!(
             watcher.poll().is_empty(),
             "virtual view should not receive local folder events"
+        );
+
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_coalesces_burst_of_200_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "yex-watcher-burst-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let ctx = eframe::egui::Context::default();
+        let mut watcher = FileWatcher::new(&ctx).expect("create file watcher");
+        watcher.update_paths(std::slice::from_ref(&dir));
+        // Da margen al hilo worker para registrar el directorio.
+        std::thread::sleep(Duration::from_millis(120));
+
+        for index in 0..200 {
+            let path = dir.join(format!("burst_{index:03}.txt"));
+            std::fs::write(&path, b"x").expect("write burst file");
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(700);
+        let mut notified_directory = false;
+        let mut batch_count = 0usize;
+        while std::time::Instant::now() < deadline {
+            let affected = watcher.poll();
+            if !affected.is_empty() {
+                batch_count += 1;
+                if affected.iter().any(|path| same_path(path, &dir)) {
+                    notified_directory = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            notified_directory,
+            "expected at least one notification for watched directory"
+        );
+        assert!(batch_count >= 1, "expected at least one notification batch");
+        assert!(
+            batch_count <= 15,
+            "expected coalesced notification batches, got {batch_count}"
         );
 
         drop(watcher);

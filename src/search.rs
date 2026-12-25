@@ -162,6 +162,7 @@ fn run_search_inner(
     builder
         .standard_filters(false)
         .hidden(false)
+        .follow_links(false)
         .threads(threads);
 
     let collected = Mutex::new(Vec::<EntryInfo>::new());
@@ -224,6 +225,12 @@ fn run_search_inner(
                 }
             };
 
+            if fs_ops::is_dir_reparse_point(&metadata) {
+                return WalkState::Skip;
+            }
+
+            let path = entry.path();
+
             if check_visibility && !fs_ops::metadata_visible(&metadata, visibility) {
                 return if metadata.is_dir() {
                     WalkState::Skip
@@ -232,7 +239,6 @@ fn run_search_inner(
                 };
             }
 
-            let path = entry.path();
             let Some(file_name) = path.file_name() else {
                 return WalkState::Continue;
             };
@@ -376,6 +382,40 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         assert!(run_search(&ctx, &tx, &task(root.clone(), "nota", cancel)).is_none());
 
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_cycles_are_skipped_during_recursive_search() {
+        let root = temp_dir("junction_cycle");
+        let dir_a = root.join("dir_a");
+        let sub = dir_a.join("sub");
+        fs::create_dir_all(&sub).expect("crear sub");
+        fs::write(dir_a.join("real.txt"), b"real").expect("escribir real");
+
+        let loop_link = sub.join("loop");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&loop_link)
+            .arg(&dir_a)
+            .status()
+            .expect("lanzar mklink");
+        assert!(status.success(), "no se pudo crear la junction de ciclo");
+
+        let started = Instant::now();
+        let outcome = search_blocking(&dir_a, "real", VisibilityOptions::default(), 100)
+            .expect("búsqueda válida");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "la búsqueda tardó demasiado con un ciclo de junctions"
+        );
+        assert!(!outcome.truncated);
+        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(outcome.entries[0].name, "real.txt");
+        assert!(!outcome.entries[0].path.to_string_lossy().contains(r"\\?\"));
+
+        fs_ops::remove_any_path(&loop_link).ok();
         fs::remove_dir_all(root).ok();
     }
 

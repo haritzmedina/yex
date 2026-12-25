@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::fs_ops::{self, FsMessage};
-use crate::util::same_path;
+use crate::util::{same_path, to_fs_path};
 
 pub const HISTORY_LIMIT: usize = 50;
 
@@ -311,11 +311,13 @@ fn undo_move_batch(action: UndoAction, pairs: &[(PathBuf, PathBuf)]) -> UndoOutc
     let mut partial_errors = Vec::new();
     for index in (0..pairs.len()).rev() {
         let (original_src, actual_dst) = &pairs[index];
-        if fs::symlink_metadata(actual_dst).is_err() {
+        if fs::symlink_metadata(to_fs_path(actual_dst)).is_err() {
             partial_errors.push(format!("«{}» ya no existe.", actual_dst.display()));
             continue;
         }
-        if !same_path(actual_dst, original_src) && fs::symlink_metadata(original_src).is_ok() {
+        if !same_path(actual_dst, original_src)
+            && fs::symlink_metadata(to_fs_path(original_src)).is_ok()
+        {
             partial_errors.push(format!(
                 "No se puede restaurar «{}»: «{}» ya existe.",
                 original_src.display(),
@@ -368,11 +370,13 @@ fn redo_move_batch(action: UndoAction, pairs: &[(PathBuf, PathBuf)]) -> UndoOutc
     let mut succeeded = vec![false; pairs.len()];
     let mut partial_errors = Vec::new();
     for (index, (original_src, actual_dst)) in pairs.iter().enumerate() {
-        if fs::symlink_metadata(original_src).is_err() {
+        if fs::symlink_metadata(to_fs_path(original_src)).is_err() {
             partial_errors.push(format!("«{}» ya no existe.", original_src.display()));
             continue;
         }
-        if !same_path(original_src, actual_dst) && fs::symlink_metadata(actual_dst).is_ok() {
+        if !same_path(original_src, actual_dst)
+            && fs::symlink_metadata(to_fs_path(actual_dst)).is_ok()
+        {
             partial_errors.push(format!(
                 "No se puede mover «{}» a «{}»: el destino ya existe.",
                 original_src.display(),
@@ -427,14 +431,14 @@ fn undo_copy_batch(action: UndoAction, entries: &[(Option<PathBuf>, PathBuf)]) -
     let mut touches_trash = false;
 
     for (optional_source, destination) in entries {
-        if fs::symlink_metadata(destination).is_err() {
+        if fs::symlink_metadata(to_fs_path(destination)).is_err() {
             partial_errors.push(format!("«{}» ya no existe.", destination.display()));
             continue;
         }
 
         let remove_without_trash = optional_source
             .as_ref()
-            .is_some_and(|source| source.exists());
+            .is_some_and(|source| fs::symlink_metadata(to_fs_path(source)).is_ok());
         let result = if remove_without_trash {
             fs_ops::remove_any_path(destination).map_err(|error| {
                 format!(
@@ -499,11 +503,11 @@ fn redo_copy_batch(action: UndoAction, entries: &[(Option<PathBuf>, PathBuf)]) -
         let Some(source) = optional_source else {
             continue;
         };
-        if fs::symlink_metadata(source).is_err() {
+        if fs::symlink_metadata(to_fs_path(source)).is_err() {
             partial_errors.push(format!("«{}» ya no existe.", source.display()));
             continue;
         }
-        if fs::symlink_metadata(destination).is_ok() {
+        if fs::symlink_metadata(to_fs_path(destination)).is_ok() {
             partial_errors.push(format!(
                 "No se puede copiar «{}»: «{}» ya existe.",
                 source.display(),
@@ -563,15 +567,15 @@ fn undo_rename_batch(action: UndoAction, pairs: &[(PathBuf, PathBuf)]) -> UndoOu
     if pairs.len() == 1 {
         let (from, to) = &pairs[0];
         let mut partial_errors = Vec::new();
-        if !to.exists() {
+        if fs::symlink_metadata(to_fs_path(to)).is_err() {
             partial_errors.push(format!("«{}» ya no existe.", to.display()));
-        } else if from.exists() && !same_path(from, to) {
+        } else if fs::symlink_metadata(to_fs_path(from)).is_ok() && !same_path(from, to) {
             partial_errors.push(format!(
                 "No se puede restaurar «{}»: ya existe.",
                 from.display()
             ));
         } else {
-            match fs::rename(to, from) {
+            match fs::rename(to_fs_path(to), to_fs_path(from)) {
                 Ok(()) => {
                     let next = Some(UndoAction::RenameBatch {
                         pairs: pairs.to_vec(),
@@ -670,16 +674,16 @@ fn redo_rename_batch(action: UndoAction, pairs: &[(PathBuf, PathBuf)]) -> UndoOu
     if pairs.len() == 1 {
         let (from, to) = &pairs[0];
         let mut partial_errors = Vec::new();
-        if !from.exists() {
+        if fs::symlink_metadata(to_fs_path(from)).is_err() {
             partial_errors.push(format!("«{}» ya no existe.", from.display()));
-        } else if to.exists() && !same_path(from, to) {
+        } else if fs::symlink_metadata(to_fs_path(to)).is_ok() && !same_path(from, to) {
             partial_errors.push(format!(
                 "No se puede renombrar «{}»: «{}» ya existe.",
                 from.display(),
                 to.display()
             ));
         } else {
-            match fs::rename(from, to) {
+            match fs::rename(to_fs_path(from), to_fs_path(to)) {
                 Ok(()) => {
                     let next = Some(UndoAction::RenameBatch {
                         pairs: pairs.to_vec(),
@@ -758,13 +762,14 @@ fn undo_create_batch(action: UndoAction, entries: &[CreateEntry]) -> UndoOutcome
 
     for entry in entries {
         let path = &entry.path;
-        if fs::symlink_metadata(path).is_err() {
+        let fs_path = to_fs_path(path);
+        if fs::symlink_metadata(&fs_path).is_err() {
             partial_errors.push(format!("«{}» ya no existe.", path.display()));
             continue;
         }
 
         if entry.is_dir {
-            match fs::read_dir(path) {
+            match fs::read_dir(&fs_path) {
                 Ok(mut children) => {
                     if children.next().is_some() {
                         partial_errors.push(format!(
@@ -782,7 +787,7 @@ fn undo_create_batch(action: UndoAction, entries: &[CreateEntry]) -> UndoOutcome
                     continue;
                 }
             }
-            match fs::remove_dir(path) {
+            match fs::remove_dir(&fs_path) {
                 Ok(()) => {
                     affected_count += 1;
                     next_entries.push(entry.clone());
@@ -793,7 +798,7 @@ fn undo_create_batch(action: UndoAction, entries: &[CreateEntry]) -> UndoOutcome
                 )),
             }
         } else {
-            match fs::symlink_metadata(path) {
+            match fs::symlink_metadata(&fs_path) {
                 Ok(metadata) if metadata.len() > 0 => {
                     partial_errors.push(format!(
                         "No se eliminó el archivo «{}» porque fue modificado y contiene datos; se conserva para evitar pérdida de datos.",
@@ -810,7 +815,7 @@ fn undo_create_batch(action: UndoAction, entries: &[CreateEntry]) -> UndoOutcome
                     continue;
                 }
             }
-            match fs::remove_file(path) {
+            match fs::remove_file(&fs_path) {
                 Ok(()) => {
                     affected_count += 1;
                     next_entries.push(entry.clone());
@@ -854,20 +859,21 @@ fn redo_create_batch(action: UndoAction, entries: &[CreateEntry]) -> UndoOutcome
 
     for entry in entries {
         let path = &entry.path;
-        if fs::symlink_metadata(path).is_ok() {
+        let fs_path = to_fs_path(path);
+        if fs::symlink_metadata(&fs_path).is_ok() {
             partial_errors.push(format!("No se puede crear «{}»: ya existe.", path.display()));
             continue;
         }
 
         let result = if entry.is_dir {
-            fs::create_dir(path).map_err(|error| {
+            fs::create_dir(&fs_path).map_err(|error| {
                 format!("No se pudo crear la carpeta «{}»: {error}", path.display())
             })
         } else {
             fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(path)
+                .open(&fs_path)
                 .map(|_| ())
                 .map_err(|error| {
                     format!("No se pudo crear el archivo «{}»: {error}", path.display())
@@ -1010,7 +1016,7 @@ fn redo_trash_batch(action: UndoAction, paths: &[PathBuf]) -> UndoOutcome {
     let mut existing = Vec::new();
     let mut partial_errors = Vec::new();
     for path in paths {
-        if fs::symlink_metadata(path).is_ok() {
+        if fs::symlink_metadata(to_fs_path(path)).is_ok() {
             existing.push(path.clone());
         } else {
             partial_errors.push(format!("«{}» ya no existe.", path.display()));

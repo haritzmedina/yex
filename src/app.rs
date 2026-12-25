@@ -78,6 +78,9 @@ pub struct YexApp {
     pub(crate) native_drag_active: bool,
     pub(crate) drop_target_state: Arc<Mutex<native_dnd::DropTargetState>>,
     _drop_target_guard: Option<native_dnd::NativeDropTargetGuard>,
+    deferred_startup_done: bool,
+    startup_initial_tab_id: Option<u64>,
+    startup_profiler: StartupProfiler,
     pub(crate) native_drag_candidate: Option<NativeDragCandidate>,
     pub(crate) pending_native_drag: Option<Vec<PathBuf>>,
     pub(crate) resync_pointer_release: bool,
@@ -176,6 +179,128 @@ impl Startup {
     }
 }
 
+/// Trazador ligero del arranque en frío. Solo se activa cuando
+/// `YEX_STARTUP_PROFILE_PATH` está definida; si no, todas las marcas son no-op
+/// y no se reserva memoria ni se realiza E/S en el hilo de UI.
+pub(crate) struct StartupProfiler {
+    state: Option<StartupProfileState>,
+}
+
+struct StartupProfileState {
+    started: Instant,
+    path: PathBuf,
+    fonts_loaded_ms: Option<f64>,
+    startup_load_ms: Option<f64>,
+    app_new_done_ms: Option<f64>,
+    first_frame_ms: Option<f64>,
+    first_dir_loaded_ms: Option<f64>,
+    written: bool,
+}
+
+impl StartupProfiler {
+    pub(crate) fn from_env() -> Self {
+        let state = env::var_os("YEX_STARTUP_PROFILE_PATH")
+            .filter(|path| !path.is_empty())
+            .map(|path| StartupProfileState {
+                started: Instant::now(),
+                path: PathBuf::from(path),
+                fonts_loaded_ms: None,
+                startup_load_ms: None,
+                app_new_done_ms: None,
+                first_frame_ms: None,
+                first_dir_loaded_ms: None,
+                written: false,
+            });
+        Self { state }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disabled() -> Self {
+        Self { state: None }
+    }
+
+    pub(crate) fn mark_fonts_loaded(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            let elapsed = state.elapsed_ms();
+            state.fonts_loaded_ms = Some(elapsed);
+        }
+    }
+
+    pub(crate) fn mark_startup_load(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            let elapsed = state.elapsed_ms();
+            state.startup_load_ms = Some(elapsed);
+        }
+    }
+
+    pub(crate) fn mark_app_new_done(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            let elapsed = state.elapsed_ms();
+            state.app_new_done_ms = Some(elapsed);
+        }
+    }
+
+    pub(crate) fn mark_first_frame(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            if state.first_frame_ms.is_some() {
+                return;
+            }
+            let elapsed = state.elapsed_ms();
+            state.first_frame_ms = Some(elapsed);
+            state.maybe_write();
+        }
+    }
+
+    pub(crate) fn mark_first_dir_loaded(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            if state.first_dir_loaded_ms.is_some() {
+                return;
+            }
+            let elapsed = state.elapsed_ms();
+            state.first_dir_loaded_ms = Some(elapsed);
+            state.maybe_write();
+        }
+    }
+}
+
+impl StartupProfileState {
+    fn elapsed_ms(&self) -> f64 {
+        (self.started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
+    }
+
+    fn maybe_write(&mut self) {
+        if self.written {
+            return;
+        }
+        let (Some(first_frame_ms), Some(first_dir_loaded_ms)) =
+            (self.first_frame_ms, self.first_dir_loaded_ms)
+        else {
+            return;
+        };
+        self.written = true;
+        let path = self.path.clone();
+        let payload = serde_json::json!({
+            "pid": std::process::id(),
+            "fonts_loaded_ms": self.fonts_loaded_ms,
+            "startup_load_ms": self.startup_load_ms,
+            "app_new_done_ms": self.app_new_done_ms,
+            "first_frame_ms": first_frame_ms,
+            "first_dir_loaded_ms": first_dir_loaded_ms,
+        })
+        .to_string();
+        let _ = std::thread::Builder::new()
+            .name("yex-startup-profile".to_owned())
+            .spawn(move || {
+                if let Err(error) = std::fs::write(&path, payload) {
+                    eprintln!(
+                        "yex: no se pudo escribir el perfil de arranque en {}: {error}",
+                        path.display()
+                    );
+                }
+            });
+    }
+}
+
 fn address_filter_hides_path(tab: &Tab, path: &Path) -> bool {
     if tab.filter.is_empty() {
         return false;
@@ -213,6 +338,7 @@ impl YexApp {
         initial_select: Option<PathBuf>,
         system_fonts: crate::ui::fonts::SystemFonts,
         startup: Startup,
+        startup_profiler: StartupProfiler,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
         // Desactiva el zoom global de interfaz de egui (Ctrl+ / Ctrl-) para usarlo
@@ -277,6 +403,9 @@ impl YexApp {
             native_drag_active: false,
             drop_target_state,
             _drop_target_guard: drop_target_guard,
+            deferred_startup_done: false,
+            startup_initial_tab_id: None,
+            startup_profiler,
             native_drag_candidate: None,
             pending_native_drag: None,
             resync_pointer_release: false,
@@ -358,6 +487,7 @@ impl YexApp {
 
         let initial = initial_path.unwrap_or_else(|| app.home_dir.clone());
         app.open_new_tab(initial);
+        app.startup_initial_tab_id = app.tabs.first().map(|tab| tab.id);
         if let Some(select) = initial_select
             && let Some(tab) = app.tabs.first_mut()
         {
@@ -366,16 +496,18 @@ impl YexApp {
         if restore_session {
             fs_ops::spawn_filter_session_tabs(app.ctx.clone(), app.fs_tx.clone(), session_tabs);
         }
-        if app.config.persist_recent {
-            recent::spawn_load_recent(
-                app.ctx.clone(),
-                app.fs_tx.clone(),
-                app.config.recent_retention,
-            );
-        }
-        app.request_drives();
         #[cfg(feature = "hidden-qa")]
         if let Some(config) = crate::hidden_qa::config_path() {
+            // El harness hidden-qa conserva su arranque original: carga reciente,
+            // unidades y unidades/integraciones demo antes de retornar.
+            if app.config.persist_recent {
+                recent::spawn_load_recent(
+                    app.ctx.clone(),
+                    app.fs_tx.clone(),
+                    app.config.recent_retention,
+                );
+            }
+            app.request_drives();
             let missing = config.with_file_name("qa-only-missing-integrations");
             app.available_integrations = AvailableIntegrations {
                 seven_zip_fm: Some(missing.join("7zFM.exe")),
@@ -391,15 +523,32 @@ impl YexApp {
                 google_drive_roots: Vec::new(),
                 custom: Vec::new(),
             };
+            app.deferred_startup_done = true;
+            app.startup_profiler.mark_app_new_done();
             return app;
         }
-        app.refresh_available_integrations();
-        app.start_integration_detection(false);
-        app.import_windows_pins(true);
-        if app.config.auto_check_updates && !updater::is_packaged_msix() {
-            app.start_update_check(true);
-        }
+        // Los trabajos pesados (unidades, integraciones, pins, actualizaciones y
+        // recientes) se lanzan al terminar el primer frame para no competir con la
+        // creación de ventana, el primer frame ni el primer listado de carpeta.
+        app.startup_profiler.mark_app_new_done();
         app
+    }
+
+    fn run_deferred_startup(&mut self) {
+        if self.config.persist_recent {
+            recent::spawn_load_recent(
+                self.ctx.clone(),
+                self.fs_tx.clone(),
+                self.config.recent_retention,
+            );
+        }
+        self.request_drives();
+        self.refresh_available_integrations();
+        self.start_integration_detection(false);
+        self.import_windows_pins(true);
+        if self.config.auto_check_updates && !updater::is_packaged_msix() {
+            self.start_update_check(true);
+        }
     }
 
     pub(crate) fn active(&self) -> &Tab {
@@ -1027,6 +1176,10 @@ impl YexApp {
                     request_id,
                     result,
                 } => {
+                    if self.startup_initial_tab_id == Some(tab_id) {
+                        self.startup_profiler.mark_first_dir_loaded();
+                        self.startup_initial_tab_id = None;
+                    }
                     let mut auth_request = None;
                     {
                         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
@@ -5398,6 +5551,11 @@ impl eframe::App for YexApp {
         if let Some(revision) = self.qa_snapshot.take() {
             crate::hidden_qa::publish(self, revision);
         }
+        self.startup_profiler.mark_first_frame();
+        if !self.deferred_startup_done {
+            self.deferred_startup_done = true;
+            self.run_deferred_startup();
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -6233,6 +6391,9 @@ mod tests {
             native_drag_active: false,
             drop_target_state: Arc::new(Mutex::new(native_dnd::DropTargetState::new())),
             _drop_target_guard: None,
+            deferred_startup_done: true,
+            startup_initial_tab_id: None,
+            startup_profiler: StartupProfiler::disabled(),
             native_drag_candidate: None,
             pending_native_drag: None,
             resync_pointer_release: false,

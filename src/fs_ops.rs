@@ -18,7 +18,7 @@ use walkdir::WalkDir;
 use crate::network::{self, SmbAuthRequest};
 use crate::taskbar::TransferTelemetry;
 use crate::undo::{CreateEntry, UndoAction, unix_now};
-use crate::util::{same_path, same_volume};
+use crate::util::{same_path, same_volume, strip_extended_prefix, to_fs_path};
 
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
@@ -40,6 +40,34 @@ const MAX_ERRORS: usize = 25;
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Indica si los metadatos corresponden a un enlace simbólico o punto de unión.
+#[cfg(windows)]
+pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.file_type().is_symlink()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+/// Indica si los metadatos corresponden a un punto de reanálisis de carpeta.
+#[cfg(windows)]
+pub(crate) fn is_dir_reparse_point(metadata: &fs::Metadata) -> bool {
+    is_reparse_point(metadata)
+        && (metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 || metadata.is_dir())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_dir_reparse_point(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink() && metadata.is_dir()
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VisibilityOptions {
@@ -409,7 +437,8 @@ fn address_error_needs_directory_flow(err: &io::Error) -> bool {
 /// Clasifica una ruta escrita en la barra de direcciones. Se ejecuta en el
 /// hilo worker para no hacer E/S en el hilo de la UI.
 pub fn resolve_address_target(path: PathBuf) -> AddressResolution {
-    match fs::metadata(&path) {
+    let fs_path = to_fs_path(&path);
+    match fs::metadata(&fs_path) {
         Ok(meta) if meta.is_dir() => AddressResolution::Directory(path),
         Ok(_) => {
             if crate::archive::is_zip_path(&path) {
@@ -441,7 +470,7 @@ pub fn resolve_address_target(path: PathBuf) -> AddressResolution {
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .map(Path::to_path_buf);
             if let Some(parent) = parent
-                && fs::metadata(&parent).is_ok_and(|meta| meta.is_dir())
+                && fs::metadata(to_fs_path(&parent)).is_ok_and(|meta| meta.is_dir())
             {
                 AddressResolution::MissingWithExistingParent {
                     requested: path,
@@ -759,7 +788,8 @@ fn file_size_on_disk(path: &Path, logical_size: u64, cluster_size: u64) -> u64 {
     if logical_size == 0 {
         return 0;
     }
-    let wide: Vec<u16> = path
+    let fs_path = to_fs_path(path);
+    let wide: Vec<u16> = fs_path
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -810,12 +840,18 @@ fn load_multi_properties_streaming(
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        match fs::metadata(path) {
+        let fs_path = to_fs_path(path);
+        let root_is_dir_reparse = fs::symlink_metadata(&fs_path)
+            .map(|metadata| is_dir_reparse_point(&metadata))
+            .unwrap_or(false);
+        match fs::metadata(&fs_path) {
             Ok(meta) if meta.is_dir() => {
                 selected_folders = selected_folders.saturating_add(1);
                 total_folders = total_folders.saturating_add(1);
                 items.push((path.clone(), true));
-                dirs_to_walk.push(path.clone());
+                if !root_is_dir_reparse {
+                    dirs_to_walk.push(path.clone());
+                }
             }
             Ok(meta) => {
                 selected_files = selected_files.saturating_add(1);
@@ -853,7 +889,18 @@ fn load_multi_properties_streaming(
 
     let mut last_emit = Instant::now();
     for dir in dirs_to_walk {
-        for entry in WalkDir::new(&dir).follow_links(false) {
+        let fs_dir = to_fs_path(&dir);
+        for entry in WalkDir::new(fs_dir.as_ref())
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || !entry
+                        .metadata()
+                        .map(|metadata| is_reparse_point(&metadata))
+                        .unwrap_or(false)
+            })
+        {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
@@ -928,7 +975,11 @@ fn load_properties(path: &Path, cancel: &AtomicBool) -> Option<Result<Properties
         return None;
     }
 
-    let metadata = match fs::metadata(path) {
+    let fs_path = to_fs_path(path);
+    let root_is_dir_reparse = fs::symlink_metadata(&fs_path)
+        .map(|metadata| is_dir_reparse_point(&metadata))
+        .unwrap_or(false);
+    let metadata = match fs::metadata(&fs_path) {
         Ok(metadata) => metadata,
         Err(err) => {
             return Some(Err(format!(
@@ -959,8 +1010,18 @@ fn load_properties(path: &Path, cancel: &AtomicBool) -> Option<Result<Properties
 
     if let Some(disk) = data.disk {
         data.size = disk.used();
-    } else if is_dir && !volume {
-        for entry in WalkDir::new(path).follow_links(false) {
+    } else if is_dir && !volume && !root_is_dir_reparse {
+        for entry in WalkDir::new(fs_path.as_ref())
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || !entry
+                        .metadata()
+                        .map(|metadata| is_reparse_point(&metadata))
+                        .unwrap_or(false)
+            })
+        {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
@@ -1098,7 +1159,12 @@ pub fn spawn_create_file(ctx: egui::Context, tx: Sender<FsMessage>, request_id: 
 
 fn create_empty_file(parent: &Path, name: &str) -> std::io::Result<()> {
     validate_entry_name(name).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    fs::OpenOptions::new().write(true).create_new(true).open(parent.join(name)).map(|_| ())
+    let path = parent.join(name);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to_fs_path(&path))
+        .map(|_| ())
 }
 
 /// Copia texto (normalmente rutas) al portapapeles del sistema.
@@ -1176,7 +1242,7 @@ fn run_transfer(
         return OperationOutcome::success("No se seleccionó nada.", refresh_dirs);
     }
 
-    let target_metadata = match fs::metadata(&target_dir) {
+    let target_metadata = match fs::metadata(to_fs_path(&target_dir)) {
         Ok(metadata) => metadata,
         Err(err) => {
             return OperationOutcome::failure(
@@ -1204,7 +1270,7 @@ fn run_transfer(
     let mut total_bytes = 0u64;
 
     for source in &sources {
-        match fs::symlink_metadata(source) {
+        match fs::symlink_metadata(to_fs_path(source)) {
             Ok(metadata) => {
                 let Some((items, bytes)) = scan_tree(source, &metadata, &session.cancel) else {
                     return cancelled_outcome(refresh_dirs, errors);
@@ -1433,14 +1499,16 @@ pub(crate) fn undo_move_pairs(
             }
         }
 
-        if fs::symlink_metadata(&actual_dst).is_err() {
+        if fs::symlink_metadata(to_fs_path(&actual_dst)).is_err() {
             push_error(
                 &mut errors,
                 format!("«{}» ya no existe.", actual_dst.display()),
             );
             continue;
         }
-        if !same_path(&actual_dst, &original_src) && fs::symlink_metadata(&original_src).is_ok() {
+        if !same_path(&actual_dst, &original_src)
+            && fs::symlink_metadata(to_fs_path(&original_src)).is_ok()
+        {
             push_error(
                 &mut errors,
                 format!(
@@ -1477,7 +1545,7 @@ fn run_trash(
     let mut errors = Vec::new();
     let mut existing = Vec::new();
     for path in paths {
-        match fs::symlink_metadata(&path) {
+        match fs::symlink_metadata(to_fs_path(&path)) {
             Ok(_) => existing.push(path),
             Err(err) => push_error(
                 &mut errors,
@@ -1554,7 +1622,7 @@ fn run_delete_permanent(
         if let Some(parent) = path.parent() {
             push_unique_path(&mut refresh_dirs, parent.to_path_buf());
         }
-        match fs::symlink_metadata(&path) {
+        match fs::symlink_metadata(to_fs_path(&path)) {
             Ok(metadata) => {
                 let items = count_items(&path, &metadata);
                 total = total.saturating_add(items);
@@ -1644,14 +1712,16 @@ fn run_rename(source: &Path, new_name: String) -> OperationOutcome {
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case(&new_name));
-    if destination.exists() && !same_name_ignoring_case {
+    let source_fs = to_fs_path(source);
+    let destination_fs = to_fs_path(&destination);
+    if fs::symlink_metadata(&destination_fs).is_ok() && !same_name_ignoring_case {
         return OperationOutcome::failure(
             format!("Ya existe «{}».", destination.display()),
             refresh_dirs,
         );
     }
 
-    match fs::rename(source, &destination) {
+    match fs::rename(&source_fs, &destination_fs) {
         Ok(()) => {
             let mut outcome =
                 OperationOutcome::success(format!("Renombrado a «{new_name}»."), refresh_dirs);
@@ -1679,14 +1749,15 @@ fn run_create_folder(parent: &Path, name: String) -> OperationOutcome {
     }
 
     let destination = parent.join(&name);
-    if destination.exists() {
+    let destination_fs = to_fs_path(&destination);
+    if fs::symlink_metadata(&destination_fs).is_ok() {
         return OperationOutcome::failure(
             format!("Ya existe «{}».", destination.display()),
             refresh_dirs,
         );
     }
 
-    match fs::create_dir(&destination) {
+    match fs::create_dir(&destination_fs) {
         Ok(()) => {
             let mut outcome =
                 OperationOutcome::success(format!("Carpeta «{name}» creada."), refresh_dirs);
@@ -1916,19 +1987,26 @@ fn scan_tree(path: &Path, metadata: &fs::Metadata, cancel: &AtomicBool) -> Optio
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    if is_reparse_point(metadata) {
+        return Some(if is_dir_reparse_point(metadata) {
+            (1, 0)
+        } else {
+            (1, metadata.len())
+        });
+    }
+    if !metadata.is_dir() {
         return Some((1, metadata.len()));
     }
 
     let mut items = 1usize;
     let mut bytes = 0u64;
-    if let Ok(entries) = fs::read_dir(path) {
+    if let Ok(entries) = fs::read_dir(to_fs_path(path)) {
         for entry in entries.flatten() {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let child = entry.path();
-            match fs::symlink_metadata(&child) {
+            let child = path.join(entry.file_name());
+            match fs::symlink_metadata(to_fs_path(&child)) {
                 Ok(metadata) => {
                     let (child_items, child_bytes) = scan_tree(&child, &metadata, cancel)?;
                     items = items.saturating_add(child_items);
@@ -2014,7 +2092,7 @@ fn copy_tree(
         return TreeResult::Cancelled;
     }
 
-    let metadata = match fs::symlink_metadata(source) {
+    let metadata = match fs::symlink_metadata(to_fs_path(source)) {
         Ok(metadata) => metadata,
         Err(err) => {
             push_error(
@@ -2030,10 +2108,29 @@ fn copy_tree(
     };
     session.set_current(source);
 
-    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+    if is_reparse_point(&metadata) {
+        if is_dir_reparse_point(&metadata) {
+            eprintln!(
+                "yex: se omite la carpeta enlazada «{}» durante la copia",
+                source.display()
+            );
+            session.advance_items(1);
+        } else {
+            eprintln!(
+                "yex: se omite el enlace simbólico «{}» durante la copia",
+                source.display()
+            );
+            session.advance_items(1);
+        }
+        return TreeResult::Skipped;
+    }
+
+    if metadata.is_dir() {
         let mut target = destination.to_path_buf();
-        if target.exists() {
-            let target_is_dir = fs::metadata(&target)
+        let is_top_level = record.is_some();
+        let mut created_target = false;
+        if fs::symlink_metadata(to_fs_path(&target)).is_ok() {
+            let target_is_dir = fs::metadata(to_fs_path(&target))
                 .map(|metadata| metadata.is_dir())
                 .unwrap_or(false);
             if !target_is_dir {
@@ -2060,7 +2157,7 @@ fn copy_tree(
                             session.skip_tree(source, &metadata);
                             return TreeResult::Failed;
                         }
-                        if let Err(err) = fs::create_dir(&target) {
+                        if let Err(err) = fs::create_dir(to_fs_path(&target)) {
                             push_error(
                                 errors,
                                 format!(
@@ -2079,7 +2176,7 @@ fn copy_tree(
                             record.destination = Some(target.clone());
                             record.created = true;
                         }
-                        if let Err(err) = fs::create_dir(&target) {
+                        if let Err(err) = fs::create_dir(to_fs_path(&target)) {
                             push_error(
                                 errors,
                                 format!(
@@ -2091,6 +2188,7 @@ fn copy_tree(
                             session.skip_tree(source, &metadata);
                             return TreeResult::Failed;
                         }
+                        created_target = true;
                     }
                 }
             } else if let Some(record) = record.as_deref_mut() {
@@ -2102,7 +2200,7 @@ fn copy_tree(
                 record.destination = Some(target.clone());
                 record.created = true;
             }
-            if let Err(err) = fs::create_dir(&target) {
+            if let Err(err) = fs::create_dir(to_fs_path(&target)) {
                 push_error(
                     errors,
                     format!(
@@ -2113,10 +2211,11 @@ fn copy_tree(
                 );
                 return TreeResult::Failed;
             }
+            created_target = true;
         }
         session.advance_items(1);
 
-        let entries = match fs::read_dir(source) {
+        let entries = match fs::read_dir(to_fs_path(source)) {
             Ok(entries) => entries,
             Err(err) => {
                 push_error(
@@ -2134,15 +2233,23 @@ fn copy_tree(
         let mut success = true;
         for entry in entries {
             if session.cancelled() {
+                if created_target && is_top_level {
+                    let _ = remove_any(&target);
+                }
                 return TreeResult::Cancelled;
             }
             match entry {
                 Ok(entry) => {
-                    let child_source = entry.path();
+                    let child_source = source.join(entry.file_name());
                     let child_destination = target.join(entry.file_name());
                     match copy_tree(session, &child_source, &child_destination, errors, None) {
                         TreeResult::Completed | TreeResult::Skipped => {}
-                        TreeResult::Cancelled => return TreeResult::Cancelled,
+                        TreeResult::Cancelled => {
+                            if created_target && is_top_level {
+                                let _ = remove_any(&target);
+                            }
+                            return TreeResult::Cancelled;
+                        }
                         TreeResult::Failed => success = false,
                     }
                 }
@@ -2167,7 +2274,7 @@ fn copy_tree(
         }
     } else {
         let mut target = destination.to_path_buf();
-        if target.exists() {
+        if fs::symlink_metadata(to_fs_path(&target)).is_ok() {
             let choice = session.resolve_conflict(conflict_info(source, &target, &metadata));
             match choice {
                 ConflictChoice::Skip => {
@@ -2180,7 +2287,7 @@ fn copy_tree(
                     if let Some(record) = record.as_deref_mut() {
                         record.overwrote = true;
                     }
-                    if fs::metadata(&target)
+                    if fs::metadata(to_fs_path(&target))
                         .map(|metadata| metadata.is_dir())
                         .unwrap_or(false)
                         && let Err(err) = remove_any(&target)
@@ -2262,10 +2369,11 @@ fn move_tree(
         return TreeResult::Cancelled;
     }
 
-    let destination_existed = destination.exists();
+    let destination_fs = to_fs_path(destination);
+    let destination_existed = fs::symlink_metadata(&destination_fs).is_ok();
     if !destination_existed
         && same_volume(source, destination)
-        && fs::rename(source, destination).is_ok()
+        && fs::rename(to_fs_path(source), &destination_fs).is_ok()
     {
         if let Some(record) = record.as_deref_mut() {
             record.destination = Some(destination.to_path_buf());
@@ -2312,17 +2420,16 @@ fn move_tree(
 }
 
 fn remove_any(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        fs::remove_dir_all(path)
-    } else if metadata.file_type().is_symlink()
-        && fs::metadata(path)
-            .map(|meta| meta.is_dir())
-            .unwrap_or(false)
-    {
-        fs::remove_dir(path)
+    let fs_path = to_fs_path(path);
+    let metadata = fs::symlink_metadata(&fs_path)?;
+    if is_dir_reparse_point(&metadata) {
+        fs::remove_dir(&fs_path)
+    } else if is_reparse_point(&metadata) {
+        fs::remove_file(&fs_path)
+    } else if metadata.is_dir() {
+        fs::remove_dir_all(&fs_path)
     } else {
-        fs::remove_file(path)
+        fs::remove_file(&fs_path)
     }
 }
 
@@ -2334,7 +2441,7 @@ pub(crate) fn remove_any_path(path: &Path) -> io::Result<()> {
 
 /// Copia un archivo o carpeta recursivamente sin sobrescribir el destino.
 pub(crate) fn copy_path_no_overwrite(source: &Path, destination: &Path) -> Result<(), String> {
-    if fs::symlink_metadata(destination).is_ok() {
+    if fs::symlink_metadata(to_fs_path(destination)).is_ok() {
         return Err(format!(
             "No se puede copiar «{}»: «{}» ya existe.",
             source.display(),
@@ -2345,7 +2452,7 @@ pub(crate) fn copy_path_no_overwrite(source: &Path, destination: &Path) -> Resul
 }
 
 fn copy_path_no_overwrite_inner(source: &Path, destination: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(source).map_err(|error| {
+    let metadata = fs::symlink_metadata(to_fs_path(source)).map_err(|error| {
         format!(
             "No se pudo leer «{}»: {}",
             source.display(),
@@ -2353,14 +2460,27 @@ fn copy_path_no_overwrite_inner(source: &Path, destination: &Path) -> Result<(),
         )
     })?;
 
-    if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        fs::create_dir(destination).map_err(|error| {
+    if is_dir_reparse_point(&metadata) {
+        return Err(format!(
+            "No se puede copiar «{}»: es una carpeta enlazada (punto de unión o símbolo).",
+            source.display()
+        ));
+    }
+    if is_reparse_point(&metadata) {
+        return Err(format!(
+            "No se puede copiar «{}»: es un enlace simbólico.",
+            source.display()
+        ));
+    }
+
+    if metadata.is_dir() {
+        fs::create_dir(to_fs_path(destination)).map_err(|error| {
             format!(
                 "No se pudo crear la carpeta «{}»: {error}",
                 destination.display()
             )
         })?;
-        let entries = match fs::read_dir(source) {
+        let entries = match fs::read_dir(to_fs_path(source)) {
             Ok(entries) => entries,
             Err(error) => {
                 let _ = remove_any(destination);
@@ -2381,7 +2501,7 @@ fn copy_path_no_overwrite_inner(source: &Path, destination: &Path) -> Result<(),
                     ));
                 }
             };
-            let child_source = entry.path();
+            let child_source = source.join(entry.file_name());
             let child_destination = destination.join(entry.file_name());
             if let Err(error) = copy_path_no_overwrite_inner(&child_source, &child_destination) {
                 let _ = remove_any(destination);
@@ -2390,17 +2510,18 @@ fn copy_path_no_overwrite_inner(source: &Path, destination: &Path) -> Result<(),
         }
         Ok(())
     } else {
-        let mut reader = fs::File::open(source).map_err(|error| {
+        let mut reader = fs::File::open(to_fs_path(source)).map_err(|error| {
             format!(
                 "No se pudo abrir «{}»: {}",
                 source.display(),
                 friendly_reason(&error)
             )
         })?;
+        let destination_fs = to_fs_path(destination);
         let mut writer = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(destination)
+            .open(&destination_fs)
             .map_err(|error| {
                 format!(
                     "No se pudo crear «{}»: {error}",
@@ -2409,7 +2530,7 @@ fn copy_path_no_overwrite_inner(source: &Path, destination: &Path) -> Result<(),
             })?;
         if let Err(error) = io::copy(&mut reader, &mut writer) {
             drop(writer);
-            let _ = fs::remove_file(destination);
+            let _ = fs::remove_file(&destination_fs);
             return Err(format!(
                 "No se pudo copiar «{}» a «{}»: {error}",
                 source.display(),
@@ -2424,14 +2545,16 @@ fn copy_path_no_overwrite_inner(source: &Path, destination: &Path) -> Result<(),
 /// volumen usa `fs::rename` solo si el destino no existe; entre volúmenes (o
 /// si el renombrado falla) copia y elimina el origen.
 pub(crate) fn move_path_no_overwrite(source: &Path, destination: &Path) -> Result<(), String> {
-    fs::symlink_metadata(source).map_err(|error| {
+    let source_fs = to_fs_path(source);
+    let destination_fs = to_fs_path(destination);
+    fs::symlink_metadata(&source_fs).map_err(|error| {
         format!(
             "«{}» ya no existe: {}",
             source.display(),
             friendly_reason(&error)
         )
     })?;
-    let destination_exists = fs::symlink_metadata(destination).is_ok();
+    let destination_exists = fs::symlink_metadata(&destination_fs).is_ok();
     if same_path(source, destination) {
         return Ok(());
     }
@@ -2442,7 +2565,7 @@ pub(crate) fn move_path_no_overwrite(source: &Path, destination: &Path) -> Resul
             destination.display()
         ));
     }
-    if same_volume(source, destination) && fs::rename(source, destination).is_ok() {
+    if same_volume(source, destination) && fs::rename(&source_fs, &destination_fs).is_ok() {
         return Ok(());
     }
 
@@ -2472,24 +2595,26 @@ where
         return Ok(CopyStatus::Cancelled);
     }
 
-    let mut reader = fs::File::open(source)?;
+    let source_fs = to_fs_path(source);
+    let destination_fs = to_fs_path(destination);
+    let mut reader = fs::File::open(&source_fs)?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(CopyStatus::Cancelled);
     }
-    let mut writer = fs::File::create(destination)?;
+    let mut writer = fs::File::create(&destination_fs)?;
     let mut buffer = vec![0u8; COPY_BUFFER_SIZE];
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             drop(writer);
-            let _ = fs::remove_file(destination);
+            let _ = fs::remove_file(&destination_fs);
             return Ok(CopyStatus::Cancelled);
         }
 
         while pause.load(Ordering::Relaxed) {
             if cancel.load(Ordering::Relaxed) {
                 drop(writer);
-                let _ = fs::remove_file(destination);
+                let _ = fs::remove_file(&destination_fs);
                 return Ok(CopyStatus::Cancelled);
             }
             thread::sleep(Duration::from_millis(50));
@@ -2499,7 +2624,7 @@ where
             Ok(read) => read,
             Err(err) => {
                 drop(writer);
-                let _ = fs::remove_file(destination);
+                let _ = fs::remove_file(&destination_fs);
                 return Err(err);
             }
         };
@@ -2509,7 +2634,7 @@ where
 
         if let Err(err) = writer.write_all(&buffer[..read]) {
             drop(writer);
-            let _ = fs::remove_file(destination);
+            let _ = fs::remove_file(&destination_fs);
             return Err(err);
         }
         on_bytes(read as u64);
@@ -2517,11 +2642,15 @@ where
 
     if cancel.load(Ordering::Relaxed) {
         drop(writer);
-        let _ = fs::remove_file(destination);
+        let _ = fs::remove_file(&destination_fs);
         return Ok(CopyStatus::Cancelled);
     }
 
-    writer.flush()?;
+    if let Err(err) = writer.flush() {
+        drop(writer);
+        let _ = fs::remove_file(&destination_fs);
+        return Err(err);
+    }
     Ok(CopyStatus::Completed)
 }
 
@@ -2530,7 +2659,7 @@ fn conflict_info(
     destination: &Path,
     source_metadata: &fs::Metadata,
 ) -> ConflictInfo {
-    let destination_metadata = fs::symlink_metadata(destination).ok();
+    let destination_metadata = fs::symlink_metadata(to_fs_path(destination)).ok();
     ConflictInfo {
         source: source.to_path_buf(),
         destination: destination.to_path_buf(),
@@ -2581,7 +2710,7 @@ pub(crate) fn keep_both_destination(destination: &Path, is_dir: bool) -> PathBuf
             None => format!("{stem} ({counter})"),
         };
         let candidate = parent.join(candidate_name);
-        if !candidate.exists() {
+        if fs::symlink_metadata(to_fs_path(&candidate)).is_err() {
             return candidate;
         }
     }
@@ -2590,8 +2719,8 @@ pub(crate) fn keep_both_destination(destination: &Path, is_dir: bool) -> PathBuf
 }
 
 fn target_is_inside_source(target_dir: &Path, source: &Path) -> bool {
-    let source = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-    let target = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+    let source = fs::canonicalize(to_fs_path(source)).unwrap_or_else(|_| source.to_path_buf());
+    let target = fs::canonicalize(to_fs_path(target_dir)).unwrap_or_else(|_| target_dir.to_path_buf());
     target.starts_with(&source)
 }
 
@@ -2660,12 +2789,13 @@ fn read_directory(
         return read_server_shares(path, visibility);
     }
 
-    let read_dir = fs::read_dir(path).map_err(|err| directory_error(path, &err))?;
+    let read_dir = fs::read_dir(to_fs_path(path)).map_err(|err| directory_error(path, &err))?;
 
     let mut entries = Vec::with_capacity(64);
 
     for entry in read_dir.flatten() {
-        let entry_path = entry.path();
+        let raw_entry_path = entry.path();
+        let entry_path = strip_extended_prefix(&raw_entry_path);
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.is_empty() {
             continue;
@@ -2695,7 +2825,7 @@ fn read_directory(
         entries.push(EntryInfo {
             name_lower: name.to_lowercase(),
             name,
-            is_mpeg_ts: !is_dir && crate::integrations::file_is_mpeg_ts(&entry_path),
+            is_mpeg_ts: !is_dir && crate::integrations::file_is_mpeg_ts(&raw_entry_path),
             path: entry_path,
             is_dir,
             size,
@@ -2846,7 +2976,7 @@ pub(crate) fn compute_sha256_streaming(
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let mut file = fs::File::open(path)
+    let mut file = fs::File::open(to_fs_path(path))
         .map_err(|err| format!("No se pudo abrir «{}»: {err}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 256 * 1024];
@@ -2921,6 +3051,30 @@ mod tests {
             std::env::temp_dir().join(format!("yex_test_{label}_{}_{}", std::process::id(), stamp));
         fs::create_dir_all(&path).expect("crear carpeta temporal");
         path
+    }
+
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) -> bool {
+        Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn wait_until_exists(path: &Path) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if fs::symlink_metadata(to_fs_path(path)).is_ok() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn transfer_request(
@@ -3807,5 +3961,401 @@ mod tests {
         assert_eq!(fs::read(&kept).unwrap(), b"nuevo");
 
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_removal_preserves_target_and_cycles_terminate() {
+        let dir = temp_dir("junction_safety");
+        let target = dir.join("destino_real");
+        fs::create_dir_all(target.join("sub")).expect("crear destino real");
+        fs::write(target.join("a.txt"), b"contenido-a").expect("escribir a");
+        fs::write(target.join("sub").join("b.txt"), b"contenido-b").expect("escribir b");
+
+        let link = dir.join("acceso");
+        assert!(make_junction(&link, &target), "no se pudo crear la junction");
+        assert!(
+            fs::symlink_metadata(&link).is_ok_and(|metadata| is_dir_reparse_point(&metadata)),
+            "la junction debe detectarse como punto de reanálisis de carpeta"
+        );
+
+        remove_any(&link).expect("eliminar junction");
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(
+            fs::read(target.join("a.txt")).expect("leer a"),
+            b"contenido-a"
+        );
+        assert_eq!(
+            fs::read(target.join("sub").join("b.txt")).expect("leer b"),
+            b"contenido-b"
+        );
+
+        let dir_a = dir.join("dir_a");
+        let sub = dir_a.join("sub");
+        fs::create_dir_all(&sub).expect("crear dir_a");
+        fs::write(dir_a.join("real.txt"), b"real").expect("escribir real");
+        let loop_link = sub.join("loop");
+        assert!(
+            make_junction(&loop_link, &dir_a),
+            "no se pudo crear la junction de ciclo"
+        );
+
+        let (props_tx, props_rx) = mpsc::channel();
+        let props_dir = dir_a.clone();
+        let props_thread = thread::spawn(move || {
+            let _ = props_tx.send(load_properties_blocking(&props_dir));
+        });
+        let props = props_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("load_properties_blocking no debe colgarse con un ciclo")
+            .expect("propiedades válidas");
+        props_thread.join().expect("hilo de propiedades");
+        assert!(props.is_dir);
+        assert_eq!(props.files, 1);
+        assert_eq!(props.folders, 1);
+        assert_eq!(props.size, 4);
+
+        let (multi_tx, multi_rx) = mpsc::channel();
+        let multi_dir = dir_a.clone();
+        let multi_thread = thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let _ = multi_tx.send(aggregate_multi_properties_blocking(&[multi_dir], &cancel));
+        });
+        let multi = multi_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("aggregate_multi_properties_blocking no debe colgarse con un ciclo")
+            .expect("propiedades múltiples válidas");
+        multi_thread.join().expect("hilo de propiedades múltiples");
+        assert!(multi.finished);
+        assert_eq!(multi.total_files, 1);
+        assert_eq!(multi.total_folders, 2);
+        assert_eq!(multi.total_size, 4);
+
+        remove_any(&loop_link).ok();
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transfer_copy_skips_directory_junction_without_recursing() {
+        let dir = temp_dir("junction_copy");
+        let source = dir.join("origen");
+        let destination = dir.join("destino");
+        let external = dir.join("externo");
+        fs::create_dir_all(source.join("sub")).expect("crear origen");
+        fs::write(source.join("a.txt"), b"a").expect("escribir a");
+        fs::write(source.join("sub").join("b.txt"), b"b").expect("escribir b");
+        fs::create_dir_all(&external).expect("crear externo");
+        fs::write(external.join("grande.txt"), vec![1u8; 2048]).expect("escribir externo");
+        fs::create_dir(&destination).expect("crear destino");
+
+        let link = source.join("node_modules");
+        assert!(make_junction(&link, &external), "no se pudo crear la junction");
+        assert!(
+            fs::symlink_metadata(&link).is_ok_and(|metadata| is_dir_reparse_point(&metadata)),
+            "la junction debe detectarse como punto de reanálisis de carpeta"
+        );
+
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let outcome = run_transfer_auto(
+            &ctx,
+            &tx,
+            1,
+            vec![source.clone()],
+            destination.clone(),
+            TransferMode::Copy,
+            ConflictChoice::Replace,
+        );
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(!outcome.cancelled);
+        assert_eq!(
+            fs::read(destination.join("origen").join("a.txt")).expect("leer copia a"),
+            b"a"
+        );
+        assert_eq!(
+            fs::read(destination.join("origen").join("sub").join("b.txt"))
+                .expect("leer copia b"),
+            b"b"
+        );
+        assert!(fs::symlink_metadata(destination.join("origen").join("node_modules")).is_err());
+        assert_eq!(
+            fs::read(external.join("grande.txt")).expect("leer externo").len(),
+            2048
+        );
+
+        remove_any(&link).ok();
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn chunked_copy_cancels_midway_with_four_megabytes() {
+        let dir = temp_dir("chunked_cancel_4mb");
+        let source = dir.join("grande.bin");
+        let destination = dir.join("copia.bin");
+        let size = 4 * 1024 * 1024;
+        fs::write(&source, vec![9u8; size]).expect("escribir archivo de 4 MB");
+
+        let cancel = AtomicBool::new(false);
+        let pause = AtomicBool::new(false);
+        let mut chunks = 0usize;
+        let status = copy_file_chunked(&source, &destination, &cancel, &pause, |_| {
+            chunks += 1;
+            if chunks == 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .expect("copiar por bloques");
+
+        assert_eq!(status, CopyStatus::Cancelled);
+        assert_eq!(chunks, 1);
+        assert!(fs::symlink_metadata(to_fs_path(&destination)).is_err());
+        assert_eq!(
+            fs::metadata(to_fs_path(&source)).expect("origen intacto").len(),
+            size as u64
+        );
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn transfer_cancellation_removes_partial_file_and_avoids_undo() {
+        let dir = temp_dir("transfer_cancel");
+        let source_dir = dir.join("origenes");
+        let source_file = source_dir.join("grande.bin");
+        let size = 4 * 1024 * 1024;
+        fs::create_dir_all(&source_dir).expect("crear origen");
+        fs::write(&source_file, vec![5u8; size]).expect("escribir archivo grande");
+
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+
+        let file_dest_dir = dir.join("destino_archivo");
+        fs::create_dir(&file_dest_dir).expect("crear destino archivo");
+        let pause = Arc::new(AtomicBool::new(true));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request = TransferRequest {
+            op_id: 1,
+            sources: vec![source_file.clone()],
+            target_dir: file_dest_dir.clone(),
+            mode: TransferMode::Copy,
+            cancel: cancel.clone(),
+            pause: pause.clone(),
+            telemetry: Arc::new(TransferTelemetry::new(pause.clone())),
+            ui_suspended: Arc::new(AtomicBool::new(false)),
+            in_flight: Arc::new(AtomicUsize::new(1)),
+            batch_failures: Arc::new(AtomicUsize::new(0)),
+        };
+        let worker = {
+            let ctx = ctx.clone();
+            let tx = tx.clone();
+            thread::spawn(move || run_transfer(&ctx, &tx, request, Some(ConflictChoice::Replace)))
+        };
+        let expected_file = file_dest_dir.join("grande.bin");
+        assert!(
+            wait_until_exists(&expected_file),
+            "no apareció el archivo parcial de destino"
+        );
+        cancel.store(true, Ordering::Relaxed);
+        let outcome = worker.join().expect("hilo de transferencia");
+        assert!(outcome.cancelled);
+        assert!(outcome.undo.is_none());
+        assert!(fs::symlink_metadata(to_fs_path(&expected_file)).is_err());
+        assert!(fs::symlink_metadata(to_fs_path(&source_file)).is_ok());
+
+        let folder_dest_dir = dir.join("destino_carpeta");
+        fs::create_dir(&folder_dest_dir).expect("crear destino carpeta");
+        let pause = Arc::new(AtomicBool::new(true));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request = TransferRequest {
+            op_id: 2,
+            sources: vec![source_dir.clone()],
+            target_dir: folder_dest_dir.clone(),
+            mode: TransferMode::Copy,
+            cancel: cancel.clone(),
+            pause: pause.clone(),
+            telemetry: Arc::new(TransferTelemetry::new(pause.clone())),
+            ui_suspended: Arc::new(AtomicBool::new(false)),
+            in_flight: Arc::new(AtomicUsize::new(1)),
+            batch_failures: Arc::new(AtomicUsize::new(0)),
+        };
+        let worker = {
+            let ctx = ctx.clone();
+            let tx = tx.clone();
+            thread::spawn(move || run_transfer(&ctx, &tx, request, Some(ConflictChoice::Replace)))
+        };
+        let expected_folder_file = folder_dest_dir.join("origenes").join("grande.bin");
+        assert!(
+            wait_until_exists(&expected_folder_file),
+            "no apareció el archivo parcial dentro de la carpeta"
+        );
+        cancel.store(true, Ordering::Relaxed);
+        let outcome = worker.join().expect("hilo de transferencia de carpeta");
+        assert!(outcome.cancelled);
+        assert!(outcome.undo.is_none());
+        assert!(fs::symlink_metadata(to_fs_path(&expected_folder_file)).is_err());
+        assert_eq!(
+            fs::metadata(to_fs_path(&source_file))
+                .expect("origen intacto")
+                .len(),
+            size as u64
+        );
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn long_paths_support_directory_properties_copy_rename_move_and_undo() {
+        let base = temp_dir("long_path");
+        let segment = "a".repeat(120);
+        let deep_dir = base.join(&segment).join(&segment);
+        assert!(
+            deep_dir.as_os_str().len() > 270,
+            "la ruta de prueba debe superar 270 caracteres"
+        );
+        fs::create_dir_all(to_fs_path(&deep_dir)).expect("crear ruta larga");
+        fs::create_dir_all(to_fs_path(&deep_dir.join("sub"))).expect("crear subcarpeta larga");
+        let file = deep_dir.join("archivo.txt");
+        let nested = deep_dir.join("sub").join("interno.txt");
+        fs::write(to_fs_path(&file), b"contenido-largo").expect("escribir archivo largo");
+        fs::write(to_fs_path(&nested), b"interno").expect("escribir interno largo");
+
+        let entries = read_directory_blocking(&deep_dir, VisibilityOptions::default())
+            .expect("leer directorio largo");
+        assert_eq!(entries.len(), 2);
+        for entry in &entries {
+            let text = entry.path.to_string_lossy();
+            assert!(!text.contains(r"\\?\"), "ruta expuesta con prefijo: {text}");
+            assert!(!text.contains(r"\\.\"), "ruta expuesta con prefijo: {text}");
+        }
+        let file_entry = entries
+            .iter()
+            .find(|entry| entry.name == "archivo.txt")
+            .expect("archivo listado");
+        assert_eq!(file_entry.path, file);
+        assert_eq!(file_entry.size, 15);
+
+        let props = load_properties_blocking(&deep_dir).expect("propiedades de ruta larga");
+        assert!(props.is_dir);
+        assert_eq!(props.files, 2);
+        assert_eq!(props.folders, 1);
+        assert_eq!(props.size, 22);
+
+        let copied = deep_dir.join("copia.txt");
+        copy_path_no_overwrite(&file, &copied).expect("copiar archivo de ruta larga");
+        assert_eq!(
+            fs::read(to_fs_path(&copied)).expect("leer copia"),
+            b"contenido-largo"
+        );
+        let undo_copy = crate::undo::execute_undo_for_test(UndoAction::CopyBatch {
+            entries: vec![(Some(file.clone()), copied.clone())],
+        });
+        assert!(undo_copy.error.is_none(), "{:?}", undo_copy.error);
+        assert_eq!(undo_copy.affected_count, 1);
+        assert!(fs::symlink_metadata(to_fs_path(&copied)).is_err());
+        assert!(fs::symlink_metadata(to_fs_path(&file)).is_ok());
+
+        let renamed = deep_dir.join("renombrado.txt");
+        let rename_outcome = run_rename(&file, "renombrado.txt".to_owned());
+        assert!(rename_outcome.error.is_none(), "{:?}", rename_outcome.error);
+        assert!(fs::symlink_metadata(to_fs_path(&renamed)).is_ok());
+        assert!(fs::symlink_metadata(to_fs_path(&file)).is_err());
+        let rename_action = rename_outcome.undo.expect("undo de renombrado");
+        let undo_rename = crate::undo::execute_undo_for_test(rename_action);
+        assert!(undo_rename.error.is_none(), "{:?}", undo_rename.error);
+        assert!(fs::symlink_metadata(to_fs_path(&file)).is_ok());
+        assert!(fs::symlink_metadata(to_fs_path(&renamed)).is_err());
+        let redo_rename = crate::undo::execute_redo_for_test(
+            undo_rename.next_action.expect("accion para rehacer renombrado"),
+        );
+        assert!(redo_rename.error.is_none(), "{:?}", redo_rename.error);
+        assert!(fs::symlink_metadata(to_fs_path(&renamed)).is_ok());
+        let undo_rename_again = crate::undo::execute_undo_for_test(
+            redo_rename.next_action.expect("accion para deshacer de nuevo"),
+        );
+        assert!(
+            undo_rename_again.error.is_none(),
+            "{:?}",
+            undo_rename_again.error
+        );
+        assert!(fs::symlink_metadata(to_fs_path(&file)).is_ok());
+
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let transfer_copy_dir = base.join(&segment).join(format!("{segment}_copia"));
+        fs::create_dir_all(to_fs_path(&transfer_copy_dir)).expect("crear destino copia largo");
+        let copy_outcome = run_transfer_auto(
+            &ctx,
+            &tx,
+            1,
+            vec![file.clone()],
+            transfer_copy_dir.clone(),
+            TransferMode::Copy,
+            ConflictChoice::Replace,
+        );
+        assert!(copy_outcome.error.is_none(), "{:?}", copy_outcome.error);
+        assert!(copy_outcome.errors.is_empty(), "{:?}", copy_outcome.errors);
+        let transferred_copy = transfer_copy_dir.join("archivo.txt");
+        assert_eq!(
+            fs::read(to_fs_path(&transferred_copy)).expect("leer copia transferida"),
+            b"contenido-largo"
+        );
+        let copy_action = copy_outcome.undo.expect("undo de copia transferida");
+        let undo_transfer_copy = crate::undo::execute_undo_for_test(copy_action);
+        assert!(
+            undo_transfer_copy.error.is_none(),
+            "{:?}",
+            undo_transfer_copy.error
+        );
+        assert!(fs::symlink_metadata(to_fs_path(&transferred_copy)).is_err());
+        assert!(fs::symlink_metadata(to_fs_path(&file)).is_ok());
+
+        let transfer_move_dir = base.join(&segment).join(format!("{segment}_movido"));
+        fs::create_dir_all(to_fs_path(&transfer_move_dir)).expect("crear destino mover largo");
+        let move_outcome = run_transfer_auto(
+            &ctx,
+            &tx,
+            2,
+            vec![file.clone()],
+            transfer_move_dir.clone(),
+            TransferMode::Move,
+            ConflictChoice::Replace,
+        );
+        assert!(move_outcome.error.is_none(), "{:?}", move_outcome.error);
+        assert!(move_outcome.errors.is_empty(), "{:?}", move_outcome.errors);
+        let moved = transfer_move_dir.join("archivo.txt");
+        assert!(fs::symlink_metadata(to_fs_path(&file)).is_err());
+        assert_eq!(
+            fs::read(to_fs_path(&moved)).expect("leer movido"),
+            b"contenido-largo"
+        );
+        let move_action = move_outcome.undo.expect("undo de movimiento");
+        let undo_move = crate::undo::execute_undo_for_test(move_action);
+        assert!(undo_move.error.is_none(), "{:?}", undo_move.error);
+        assert!(fs::symlink_metadata(to_fs_path(&file)).is_ok());
+        assert!(fs::symlink_metadata(to_fs_path(&moved)).is_err());
+
+        let extended = to_fs_path(&file);
+        assert!(extended.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(strip_extended_prefix(&extended), file);
+        let normalized = crate::shell::normalize_shell_path(&extended);
+        assert!(normalized.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(strip_extended_prefix(&normalized), file);
+        let short_extended = Path::new(r"\\?\C:\Users\Demo\corto.txt");
+        assert_eq!(
+            crate::shell::normalize_shell_path(short_extended),
+            PathBuf::from(r"C:\Users\Demo\corto.txt")
+        );
+        assert_eq!(
+            strip_extended_prefix(short_extended),
+            PathBuf::from(r"C:\Users\Demo\corto.txt")
+        );
+
+        remove_any(&deep_dir).ok();
+        remove_any(&transfer_copy_dir).ok();
+        remove_any(&transfer_move_dir).ok();
+        remove_any(&base.join(&segment)).ok();
+        remove_any(&base).ok();
     }
 }

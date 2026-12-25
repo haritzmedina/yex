@@ -592,23 +592,21 @@ fn blend(dst: &mut [f32; 3], src: [f32; 3], alpha: f32) {
     }
 }
 
-fn circle(
-    color: &mut [f32; 3],
-    fx: f32,
-    fy: f32,
-    aspect: f32,
+struct Circle {
     center_x: f32,
     center_y: f32,
     radius: f32,
     fill: [f32; 3],
     alpha: f32,
-) {
-    let dx = (fx - center_x) * aspect;
-    let dy = fy - center_y;
+}
+
+fn circle(color: &mut [f32; 3], fx: f32, fy: f32, aspect: f32, circle: Circle) {
+    let dx = (fx - circle.center_x) * aspect;
+    let dy = fy - circle.center_y;
     let distance = (dx * dx + dy * dy).sqrt();
-    let edge = (radius - distance).clamp(0.0, 1.0) / 0.015;
+    let edge = (circle.radius - distance).clamp(0.0, 1.0) / 0.015;
     if edge > 0.0 {
-        blend(color, fill, alpha * edge.min(1.0));
+        blend(color, circle.fill, circle.alpha * edge.min(1.0));
     }
 }
 
@@ -669,16 +667,43 @@ fn save_art(path: &Path, width: u32, height: u32, style: u8) {
                         blend(&mut color, [255.0, 236.0, 197.0], 0.22);
                     }
                     circle(
-                        &mut color, fx, fy, aspect, 0.72, 0.34, 0.21,
-                        [255.0, 205.0, 112.0], 0.92,
+                        &mut color,
+                        fx,
+                        fy,
+                        aspect,
+                        Circle {
+                            center_x: 0.72,
+                            center_y: 0.34,
+                            radius: 0.21,
+                            fill: [255.0, 205.0, 112.0],
+                            alpha: 0.92,
+                        },
                     );
                     circle(
-                        &mut color, fx, fy, aspect, 0.72, 0.34, 0.29,
-                        [255.0, 236.0, 197.0], 0.18,
+                        &mut color,
+                        fx,
+                        fy,
+                        aspect,
+                        Circle {
+                            center_x: 0.72,
+                            center_y: 0.34,
+                            radius: 0.29,
+                            fill: [255.0, 236.0, 197.0],
+                            alpha: 0.18,
+                        },
                     );
                     circle(
-                        &mut color, fx, fy, aspect, 0.22, 0.76, 0.17,
-                        [93.0, 214.0, 255.0], 0.35,
+                        &mut color,
+                        fx,
+                        fy,
+                        aspect,
+                        Circle {
+                            center_x: 0.22,
+                            center_y: 0.76,
+                            radius: 0.17,
+                            fill: [93.0, 214.0, 255.0],
+                            alpha: 0.35,
+                        },
                     );
                 }
                 1 => {
@@ -690,16 +715,43 @@ fn save_art(path: &Path, width: u32, height: u32, style: u8) {
                         }
                     }
                     circle(
-                        &mut color, fx, fy, aspect, 0.76, 0.36, 0.16,
-                        [255.0, 238.0, 170.0], 0.9,
+                        &mut color,
+                        fx,
+                        fy,
+                        aspect,
+                        Circle {
+                            center_x: 0.76,
+                            center_y: 0.36,
+                            radius: 0.16,
+                            fill: [255.0, 238.0, 170.0],
+                            alpha: 0.9,
+                        },
                     );
                     circle(
-                        &mut color, fx, fy, aspect, 0.30, 0.42, 0.23,
-                        [104.0, 72.0, 220.0], 0.3,
+                        &mut color,
+                        fx,
+                        fy,
+                        aspect,
+                        Circle {
+                            center_x: 0.30,
+                            center_y: 0.42,
+                            radius: 0.23,
+                            fill: [104.0, 72.0, 220.0],
+                            alpha: 0.3,
+                        },
                     );
                     circle(
-                        &mut color, fx, fy, aspect, 0.56, 0.76, 0.18,
-                        [255.0, 129.0, 132.0], 0.35,
+                        &mut color,
+                        fx,
+                        fy,
+                        aspect,
+                        Circle {
+                            center_x: 0.56,
+                            center_y: 0.76,
+                            radius: 0.18,
+                            fill: [255.0, 129.0, 132.0],
+                            alpha: 0.35,
+                        },
                     );
                 }
                 _ => {
@@ -708,16 +760,43 @@ fn save_art(path: &Path, width: u32, height: u32, style: u8) {
                         blend(&mut color, [173.0, 255.0, 236.0], 0.22);
                     }
                     circle(
-                        &mut color, fx, fy, aspect, 0.26, 0.34, 0.19,
-                        [131.0, 248.0, 210.0], 0.55,
+                        &mut color,
+                        fx,
+                        fy,
+                        aspect,
+                        Circle {
+                            center_x: 0.26,
+                            center_y: 0.34,
+                            radius: 0.19,
+                            fill: [131.0, 248.0, 210.0],
+                            alpha: 0.55,
+                        },
                     );
                     circle(
-                        &mut color, fx, fy, aspect, 0.72, 0.63, 0.24,
-                        [82.0, 176.0, 255.0], 0.45,
+                        &mut color,
+                        fx,
+                        fy,
+                        aspect,
+                        Circle {
+                            center_x: 0.72,
+                            center_y: 0.63,
+                            radius: 0.24,
+                            fill: [82.0, 176.0, 255.0],
+                            alpha: 0.45,
+                        },
                     );
                     circle(
-                        &mut color, fx, fy, aspect, 0.72, 0.63, 0.11,
-                        [238.0, 250.0, 255.0], 0.35,
+                        &mut color,
+                        fx,
+                        fy,
+                        aspect,
+                        Circle {
+                            center_x: 0.72,
+                            center_y: 0.63,
+                            radius: 0.11,
+                            fill: [238.0, 250.0, 255.0],
+                            alpha: 0.35,
+                        },
                     );
                 }
             }
