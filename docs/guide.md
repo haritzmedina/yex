@@ -4,6 +4,7 @@ A practical guide to navigating, searching, and working faster in **yex**.
 
 ## Contents
 
+- [What's New in v1.4.2](#whats-new-in-v142)
 - [Navigation & Titlebar Tabs](#navigation--titlebar-tabs)
 - [Views, Zoom & Columns](#views-zoom--columns)
 - [Filtering & Recursive Search](#filtering--recursive-search)
@@ -17,6 +18,56 @@ A practical guide to navigating, searching, and working faster in **yex**.
 
 ---
 
+## What's New in v1.4.2
+
+### Smart Address Bar with File Paths
+
+- Type or paste an existing file path into the address bar — with or without surrounding double quotes (for example `"C:\Users\me\report.txt"`) — and `yex` navigates to the file's parent folder, selects it, and opens it with its default application.
+- If the file does not exist but its parent folder does, `yex` opens the parent folder and shows a clean **Path not found** modal explaining that the item does not exist and that its containing folder has been opened. Closing the modal (`OK`, `Enter`, or `Esc`) leaves the folder view intact with no error state.
+- If neither the path nor its parent folder exists, the current folder and view stay untouched and the modal cleanly reports that the path and its containing folder do not exist.
+- Resolution runs off the UI thread; quoted paths are unquoted, `%VARIABLE%` environment variables are expanded, and relative paths resolve against the current folder.
+
+### Windows Explorer-Style Navigation & Selection
+
+- **Page navigation:** `Page Up` / `Page Down` (*RePág* / *AvPág*) move focus by one visible page according to the current view layout.
+- **Range selection:** `Shift` + any movement key (`Arrow` keys, `Home`, `End`, `Page Up`, `Page Down`) extends the selection from the anchor, and crossing the anchor reverses the range.
+- **Discontinuous selection:** `Ctrl` + movement moves focus without clearing the current selection; `Space` or `Ctrl+Space` toggles the focused item in or out of the selection.
+- **Type-ahead:** typing while the file list is focused selects the first item starting with the typed prefix; repeated identical letters cycle through matching items, and the buffer resets after a short pause.
+- **Marquee selection:** drag on empty space to select every item intersecting the rectangle. A plain drag replaces the selection, `Ctrl` toggles the intersected items against the existing selection, and `Shift` adds them. Dragging near a viewport edge auto-scrolls.
+- **Middle click:** middle-click a folder in any view, or a folder/drive/network/Recycle Bin entry in the sidebar, to open it in a new tab.
+- **Mouse side buttons:** `XButton1` navigates back and `XButton2` navigates forward.
+
+### Native Drag & Drop (Win32 OLE)
+
+- `yex` implements native Win32 OLE drag-and-drop (`IDropSource` / `IDropTarget` with `IDragSourceHelper` / `IDropTargetHelper` and Shell `IDataObject`), so files can be dragged between `yex` windows and other applications, with `Alt+Tab` available while dragging.
+- While dragging, a high-contrast badge shows the number of dragged items (`99+` above 99) in a blue-and-white pill rendered for light and dark themes.
+- Drop targets include folder rows and folder background, breadcrumbs, sidebar folders and the Recycle Bin, and tabs. Hovering an inactive tab for 500 ms spring-loads and switches to that tab so you can keep dragging into it.
+- During a drag, `Ctrl` forces copy, `Shift` forces move, same-volume drops default to move, and cross-volume drops default to copy.
+- Press `Esc` or the right mouse button to cancel a drag silently without starting an operation or showing an error.
+
+### Mouse-Wheel Scrolling
+
+- In **List** (*Lista*) view, the mouse wheel scrolls horizontally through the multi-column list.
+- In **Details** (*Detalles*) view, the mouse wheel scrolls vertically through rows; hold `Shift` while turning the wheel to scroll the columns horizontally.
+- `Ctrl` + mouse wheel continues to zoom across the five view modes.
+
+### Unified Undo/Redo
+
+- A single history of up to 50 actions backs both Undo and Redo:
+  - `Ctrl+Z` — Undo
+  - `Ctrl+Y` or `Ctrl+Shift+Z` — Redo
+  - `Ctrl+K` — contextual **Undo** / **Redo** palette actions (shown when available, with the action description and `Ctrl+Z` shortcut hint)
+- The unified history covers **Drag & Drop** moves/copies, **Cut/Paste** moves and **Copy/Paste** copies (including pasted virtual files), **Rename** (`F2` single rename, bulk rename, and case-only renames), **Create** (new folder and new text file), and **Recycle Bin** actions (Undo restores from the Recycle Bin; Redo sends back).
+- When a text field or modal has focus, `Ctrl+Z` stays with the text input and does not modify the file undo history.
+
+### Long Paths, Junctions & Symlinks
+
+- **Long paths:** paths longer than 260 characters are supported through the `longPathAware` application manifest and automatic internal `\\?\` / `\\?\UNC\` extended prefixes for long absolute paths. The extended prefix is stripped for display, so the address bar and tabs show clean paths. Directory listing, Properties, copy, rename, move, permanent delete, and Undo work with long paths.
+- **Safe junctions and symlinks:** removing a junction or symbolic link (for example with permanent delete or internal cleanup) deletes only the link itself and never the contents of its target.
+- **Cycle protection:** Properties (single and multi-selection), copy/transfer operations, and recursive search skip directory junctions and symbolic links instead of following them, so reparse-point cycles cannot hang the operation or inflate folder totals.
+
+---
+
 ## Navigation & Titlebar Tabs
 
 > **Quick tip:** Use `Ctrl+T` for a new tab, `Ctrl+L` (or `Alt+D` / `F4`) to type a path, and `Ctrl+W` to close the current tab.
@@ -24,8 +75,8 @@ A practical guide to navigating, searching, and working faster in **yex**.
 ### Everyday Use
 
 - **Titlebar-integrated tabs:** Open multiple folders in the same window (`Ctrl+T`), cycle with `Ctrl+Tab` / `Ctrl+Shift+Tab`, and close with `Ctrl+W`. You can also detach a tab into a new window or drag files between tabs.
-- **Address bar & breadcrumbs:** Click any breadcrumb segment to jump up the tree, or press `Ctrl+L` / `Alt+D` / `F4` (or click the bar) to edit the path directly. Supports local paths, UNC paths (`\\server\share`), and `smb://` URLs.
-- **Type-ahead selection:** Start typing characters while the file list is focused to jump directly to matching items.
+- **Address bar & breadcrumbs:** Click any breadcrumb segment to jump up the tree, or press `Ctrl+L` / `Alt+D` / `F4` (or click the bar) to edit the path directly. Supports local paths, UNC paths (`\\server\share`), `smb://` URLs, and existing file paths (with or without surrounding quotes), which navigate to their parent folder and select the file.
+- **Type-ahead selection:** Start typing characters while the file list is focused to jump directly to matching items; repeated letters cycle through matches.
 - **Quick deselect:** Press `Esc` when no modal, command palette, popup menu, inline input, or filter box is active to clear the current selection.
 
 ---
@@ -49,6 +100,7 @@ Switch views from the toolbar, **Settings → Appearance → Default view mode**
 | Giant icons | **Iconos gigantes** | `256 px` |
 
 - **View zoom:** Move through the ordered scale (`Detalles` → `Lista` → `Iconos pequeños` → `Iconos grandes` → `Iconos gigantes`) with `Ctrl` + mouse wheel over the file list, or with `Ctrl++` / `Ctrl+-`. Zoom applies to normal folder tabs (not to Recycle Bin or virtual `.zip` tabs), is blocked while a modal or palette overlay is open, and keyboard zoom is ignored while a text input is focused.
+- **Mouse-wheel scrolling:** In **Lista** view the wheel scrolls horizontally through the multi-column list; in **Detalles** view it scrolls vertically, and `Shift` + wheel scrolls the columns horizontally.
 - The selected mode is saved immediately to `view_mode` in `config.toml`.
 
 ### Resizable Columns in Details View (`Detalles`)
@@ -222,7 +274,7 @@ Settings is organized into five sections: **Appearance**, **Files & views**, **I
 
 ## Keyboard Shortcuts
 
-All shortcuts below are verified against `src/app.rs`:
+All shortcuts below are verified against the `src/` source code:
 
 | Shortcut | Action |
 |---|---|
@@ -237,8 +289,8 @@ All shortcuts below are verified against `src/app.rs`:
 | `Ctrl++` / `Ctrl+-` | Zoom view mode across the 5 views (normal folder tabs) |
 | `Ctrl` + `Mouse wheel` | Zoom view mode over the file list (normal folder tabs) |
 | `Alt+P` | Toggle preview pane |
-| `Alt+Left` / `Mouse Back` | Navigate back |
-| `Alt+Right` / `Mouse Forward` | Navigate forward |
+| `Alt+Left` / `XButton1` (Mouse Back) | Navigate back |
+| `Alt+Right` / `XButton2` (Mouse Forward) | Navigate forward |
 | `Alt+Up` / `Backspace` | Go to parent folder |
 | `F5` | Reload current folder |
 | `Enter` | Open selected file, folder, or `.zip` archive |
@@ -251,6 +303,14 @@ All shortcuts below are verified against `src/app.rs`:
 | `Esc` | Close active modal/popup/input, or clear selection |
 | `Delete` | Move selection to Recycle Bin |
 | `Shift+Delete` | Permanently delete selection (with confirmation) |
-| `Ctrl+Z` | Undo last create, rename, batch rename, move, or trash action |
-| `Arrow Up` / `Arrow Down` | Move selection |
-| `Home` / `End` | Select first / last item |
+| `Ctrl+Z` | Undo last action (Drag & Drop, cut/paste, copy, rename, create, or Recycle Bin) |
+| `Ctrl+Y` / `Ctrl+Shift+Z` | Redo last undone action |
+| `Arrow` keys / `Home` / `End` | Move selection |
+| `Page Up` / `Page Down` (*RePág* / *AvPág*) | Move focus by one visible page |
+| `Shift` + movement | Extend selection range from the anchor |
+| `Ctrl` + movement | Move focus without clearing the current selection |
+| `Space` / `Ctrl+Space` | Toggle focused item in or out of the selection |
+| `Ctrl` + marquee drag / `Shift` + marquee drag | Toggle / add items with marquee selection over empty space |
+| Middle click | Open the clicked folder (file list or sidebar) in a new tab |
+| `Ctrl` + `Mouse wheel` | Zoom view mode over the file list (normal folder tabs) |
+| `Shift` + `Mouse wheel` (Details view) | Scroll Details columns horizontally |

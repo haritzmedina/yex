@@ -20,11 +20,20 @@
 
 </div>
 
+## What's new in v1.4.2
+
+- **Smart address bar for file paths:** paste or type an existing file path (with or without surrounding quotes) to open its parent folder and select the file; missing files open their existing parent folder with a clean **Path not found** modal, and missing paths show a clean notice without disturbing the current view.
+- **Windows Explorer-style navigation & selection:** `Page Up` / `Page Down` (*RePág* / *AvPág*), `Shift` + movement range selection, `Ctrl` + movement with `Space` discontinuous selection, type-ahead, marquee selection with `Ctrl` (toggle) / `Shift` (add) and edge auto-scroll, middle-click to open folders in a new tab, and `XButton1` / `XButton2` for Back / Forward.
+- **Native Win32 OLE drag & drop:** drag files between windows and applications with `Alt+Tab` support, a high-contrast numeric drag badge, drop targets on breadcrumbs, sidebar and tabs (with 500 ms spring-loaded tabs), and silent cancel with `Esc` or right-click.
+- **Mouse-wheel scrolling:** horizontal in List (*Lista*) view, vertical in Details (*Detalles*) view, and `Shift` + wheel for Details columns.
+- **Unified Undo/Redo:** `Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`, and contextual `Ctrl+K` actions cover Drag & Drop, Cut/Paste, Copy, Rename (including case-only), Create and Recycle Bin operations (up to 50 actions).
+- **Long paths & safe junctions/symlinks:** paths longer than 260 characters are supported cleanly, while deleting a junction/symlink removes only the link and Properties, copy and recursive search are protected against cycles.
+
 ## Capabilities & Integrations
 
 - **Views & navigation:** five view modes (**Detalles**, **Lista**, **Iconos pequeños**, **Iconos grandes**, **Iconos gigantes**), zoom with `Ctrl` + mouse wheel or `Ctrl++` / `Ctrl+-`, resizable and auto-fit Details columns, titlebar tabs, and native video/document thumbnails up to `256 px`. See the [Views, Zoom & Columns](docs/guide.md#views-zoom--columns) guide.
 - **Fast everyday workflows:** `Ctrl+K` command palette with explicit commands, Settings shortcuts, and contextual actions; filtering (`Ctrl+F` / `F3`) and recursive search (`Ctrl+Shift+F`); bulk rename with live preview (`F2`); built-in Properties with streaming SHA-256 (`Alt+Enter`); preview pane (`Alt+P`); virtual `.zip` browsing; and Recycle Bin management.
-- **Windows-first integration:** PowerShell/CMD and Windows Terminal profiles, bidirectional OLE clipboard with Windows Explorer and Remote Desktop (RDP), Quick Access pin sync, SMB/UNC network shares, Per-Monitor V2 DPI support, and an opt-in default folder explorer for the standard installer and portable builds (per-user `HKCU` keys only; **disabled in Microsoft Store / MSIX**).
+- **Windows-first integration:** native Win32 OLE drag & drop across windows and apps, Windows Explorer-style keyboard/mouse selection, PowerShell/CMD and Windows Terminal profiles, bidirectional OLE clipboard with Windows Explorer and Remote Desktop (RDP), Quick Access pin sync, SMB/UNC network shares, Per-Monitor V2 DPI support, and an opt-in default folder explorer for the standard installer and portable builds (per-user `HKCU` keys only; **disabled in Microsoft Store / MSIX**).
 - **Built-in app integrations (zero setup):** auto-detected 7-Zip, Visual Studio Code, Notepad++ (with `notepad.exe` fallback), VLC, Windows Defender, Google Drive, and terminals.
 - **Custom integrations in `config.toml`:** declare `[[custom_integrations]]` (`executable`, `terminal`, or `uri`) for your own tools and AI agents, group them into context submenus, surface them in `Ctrl+K`, and manage them from **Settings → Integrations**. See [Custom Integrations & AI Setup](docs/custom-integrations.md) and the full [User Guide](docs/guide.md).
 

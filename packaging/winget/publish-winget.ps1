@@ -28,7 +28,7 @@ param(
     [ValidateSet("new", "update")]
     [string]$Mode = "new",
 
-    [string]$Version = "1.4.1",
+    [string]$Version = "1.4.2",
 
     [string]$PackageIdentifier = "hmsoft.yex",
 

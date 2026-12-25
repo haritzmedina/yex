@@ -1,12 +1,18 @@
-# yex — AI Agent Configuration & Automation Reference (v1.4.1)
+# yex — AI Agent Configuration & Automation Reference (v1.4.2)
 
 > **Note for AI Agents:** This specification is written in concise technical English for maximum accuracy across models. You should always reply to the user in the user's preferred language.
 
 ## 1. Overview
 
-`yex` **v1.4.1** is a fast, native, lightweight file explorer for Windows written in Rust (`0%` idle CPU, zero UI-thread I/O).
+`yex` **v1.4.2** is a fast, native, lightweight file explorer for Windows written in Rust (`0%` idle CPU, zero UI-thread I/O).
 
-Highlights in v1.4.1:
+Highlights in v1.4.2:
+- **Smart address bar with file paths:** entering or pasting an existing file path (with or without surrounding double quotes) navigates to its parent folder, selects the file, and opens it with the default application. A missing file opens its existing parent folder with a clean **Path not found** modal; if the parent folder is also missing, the current view is preserved and a clean modal reports it.
+- **Windows Explorer-style navigation & selection:** `Page Up` / `Page Down`, `Shift` + movement range selection, `Ctrl` + movement focus with `Space` / `Ctrl+Space` toggle for discontinuous selection, type-ahead, marquee selection over empty space (`Ctrl` toggles, `Shift` adds, auto-scroll near edges), middle-click a folder to open it in a new tab in the file list or sidebar, and `XButton1` / `XButton2` for back/forward.
+- **Native Win32 OLE drag-and-drop:** cross-window/application dragging (`Alt+Tab` supported while dragging), high-contrast numeric drag badge (`99+` cap), drop targets on folder rows/background, breadcrumbs, sidebar folders/Recycle Bin, and tabs with 500 ms spring-loaded tab activation; `Esc` or right-click cancels silently.
+- **Mouse-wheel scrolling:** horizontal in List (*Lista*) view, vertical in Details (*Detalles*) view, and `Shift` + wheel scrolls Details columns horizontally.
+- **Unified Undo/Redo:** `Ctrl+Z` (Undo), `Ctrl+Y` / `Ctrl+Shift+Z` (Redo), plus contextual Undo/Redo in `Ctrl+K`, covering Drag & Drop, Cut/Paste, Copy/Paste, Rename (single/bulk/case-only), Create, and Recycle Bin actions (history of 50 actions).
+- **Long paths & safe junctions/symlinks:** long paths beyond 260 characters via extended `\\?\` / `\\?\UNC\` prefixes (clean display in UI) and cycle-safe handling of directory junctions/symlinks in Properties, copy/transfer, and recursive search; deleting a link removes only the link and leaves its target untouched.
 - **Five view modes:** `Detalles` (Details), `Lista` (List), `Iconos pequeños` (Small icons), `Iconos grandes` (Large icons), and `Iconos gigantes` (Giant icons), with zoom via `Ctrl+Mouse wheel`, `Ctrl++`, and `Ctrl+-`.
 - **Resizable Details columns:** drag column borders to resize; double-click a border to auto-fit; widths persist in `[column_widths]`.
 - **Native thumbnails:** `IShellItemImageFactory` thumbnails for videos, documents, and extra image formats up to `256 px` (icon modes request 96/160/256 px).
@@ -346,7 +352,15 @@ show_in_palette = true
 - Paste reads native `CF_HDROP` file lists and OLE virtual file formats (`FileGroupDescriptorW` + `FileContents`, including `IStream` / `HGLOBAL`), extracting virtual files safely into the target folder and preserving `FILEDESCRIPTORW` timestamps when present.
 - Move effects follow the Windows delete-on-paste protocol: `yex` reads `Preferred DropEffect` and writes `Performed DropEffect` / `Paste Succeeded` on the clipboard `IDataObject`; after completing a move from a native clipboard file list it notifies the source and clears the clipboard only if the clipboard sequence number is unchanged.
 
-### Other v1.4.1 Windows Integration
+### v1.4.2 Navigation, Drag & Drop, Undo & Long Paths
+- **Smart address bar:** `resolve_address_target` classifies paths as directory, virtual `.zip`, existing file, missing-with-existing-parent, or missing-with-missing-parent. Existing files navigate to the parent folder, select the file, and open it with the default application; existing paths may be wrapped in double quotes and `%VARIABLE%` environment variables are expanded.
+- **Keyboard & selection model:** `Page Up`/`Page Down` page with view-aware step (`rows_per_page` in Details, visible columns × rows in List/icons); `Shift` + movement extends a range from `selection_anchor`; `Ctrl` + movement moves `focus_index` only and `Space`/`Ctrl+Space` toggles that item; marquee modes are `Replace` (plain), `Toggle` (`Ctrl`), and `Add` (`Shift`) with edge auto-scroll; `XButton1`/`XButton2` map to back/forward.
+- **Native drag & drop:** `native_dnd.rs` uses `DoDragDrop`/`IDropSource` (`DRAGDROP_S_CANCEL` on `Esc` or right mouse button), `IDropTarget` registered on the viewport HWND, `IDragSourceHelper`/`IDropTargetHelper`, `CF_HDROP` and virtual files, drop zones for folder rows/background, breadcrumbs, sidebar folders, Recycle Bin (`SidebarTrash`), and tabs (`SpringLoadedTabTracker` switches inactive tabs after 500 ms hover). The drag badge is a 32-bpp BGRA bitmap with white-on-blue pill and high-contrast outline; counts above 99 display `99+`.
+- **Wheel scrolling:** `resolve_wheel_scroll_delta` maps wheel input to horizontal scrolling in List view, vertical in Details view, and horizontal in Details when `Shift` is held; `Ctrl` + wheel remains reserved for view zoom.
+- **Unified Undo/Redo:** `UndoHistory` keeps up to `50` actions (`MoveBatch`, `CopyBatch`, `RenameBatch`, `CreateBatch`, `TrashBatch`) across undo and redo stacks; shortcuts are `Ctrl+Z`, `Ctrl+Y`, and `Ctrl+Shift+Z`, and `Ctrl+K` exposes contextual **Undo**/**Redo** actions with descriptions when available. Shortcuts are disabled while a text field, editable address bar, filter, popup, or modal overlay has focus.
+- **Long paths & reparse points:** `util::to_fs_path` prefixes absolute paths at/above 248 UTF-16 units with `\\?\` or `\\?\UNC\`; `strip_extended_prefix` cleans displayed paths. `fs_ops::remove_any` uses `symlink_metadata` and removes directory reparse points with `remove_dir` (file reparse points with `remove_file`) so junction/symlink targets remain intact. Properties (`WalkDir` with `follow_links(false)` plus reparse-point `filter_entry`), copy/transfer (skips reparse points), and recursive search (`ignore` walker with `follow_links(false)` and directory reparse `Skip`) avoid cycles.
+
+### Other Windows Integration
 - **Open in Windows Explorer / Abrir en Explorador de Windows:** context menu entry available for a single selected folder and in the empty-space context menu of a normal folder tab; launches the system `explorer.exe` resolved from `SystemRoot` (avoiding recursion when `yex` is the default folder explorer). The `Ctrl+K` action for a single item uses `explorer.exe /select,<path>`.
 - **Default folder explorer (opt-in):** **Settings → Integrations → Set yex as default folder explorer** modifies only per-user `HKCU\Software\Classes\Directory\shell` and `Drive\shell` (verb `yex_default`) after a confirmation dialog and can be reverted from Settings at any time. It is available only in the standard installer and portable builds; it is disabled in Microsoft Store / MSIX packages.
 - **Per-Monitor V2 DPI:** the process declares Per-Monitor V2 awareness (`SetProcessDpiAwarenessContext` + manifest) and scales titlebar hit-testing, minimum window size, maximize/restore bounds, and off-screen window recovery per monitor and DPI.

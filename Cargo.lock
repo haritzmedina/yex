@@ -4935,7 +4935,7 @@ checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yex"
-version = "1.4.1"
+version = "1.4.2"
 dependencies = [
  "arboard",
  "chrono",
@@ -4971,7 +4971,7 @@ dependencies = [
 
 [[package]]
 name = "yex-shell-ext"
-version = "1.4.1"
+version = "1.4.2"
 dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
