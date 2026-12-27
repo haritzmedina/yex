@@ -81,6 +81,7 @@ pub fn demo_drives() -> Option<Vec<crate::fs_ops::DriveInfo>> {
                 total_space: drive.total_space,
                 available_space: drive.available_space,
                 remote: drive.remote,
+                sleeping: false,
             })
             .collect(),
     )

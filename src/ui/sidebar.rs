@@ -30,25 +30,25 @@ pub(crate) struct QuickLink {
 pub(crate) fn default_quick_links() -> Vec<QuickLink> {
     let mut links = Vec::new();
 
-    if let Some(home) = dirs::home_dir().or_else(user_home) {
+    if let Some(home) = crate::shell::known_home_dir().or_else(user_home) {
         push_quick_link(&mut links, LinkIcon::Home, "Inicio", home);
     }
-    if let Some(path) = dirs::desktop_dir() {
+    if let Some(path) = crate::shell::known_desktop_dir() {
         push_quick_link(&mut links, LinkIcon::Desktop, "Escritorio", path);
     }
-    if let Some(path) = dirs::download_dir() {
+    if let Some(path) = crate::shell::known_downloads_dir() {
         push_quick_link(&mut links, LinkIcon::Downloads, "Descargas", path);
     }
-    if let Some(path) = dirs::document_dir() {
+    if let Some(path) = crate::shell::known_documents_dir() {
         push_quick_link(&mut links, LinkIcon::Documents, "Documentos", path);
     }
-    if let Some(path) = dirs::picture_dir() {
+    if let Some(path) = crate::shell::known_pictures_dir() {
         push_quick_link(&mut links, LinkIcon::Pictures, "Imágenes", path);
     }
-    if let Some(path) = dirs::audio_dir() {
+    if let Some(path) = crate::shell::known_music_dir() {
         push_quick_link(&mut links, LinkIcon::Music, "Música", path);
     }
-    if let Some(path) = dirs::video_dir() {
+    if let Some(path) = crate::shell::known_videos_dir() {
         push_quick_link(&mut links, LinkIcon::Videos, "Vídeos", path);
     }
 
@@ -529,6 +529,11 @@ impl YexApp {
                                         )
                                     })
                                 };
+                                let usage = if !drive.remote && drive.total_space == 0 {
+                                    None
+                                } else {
+                                    usage
+                                };
                                 let response = sidebar_drive_row(
                                     ui,
                                     &label,
@@ -647,7 +652,7 @@ impl YexApp {
             });
 
         if refresh_drives {
-            self.request_drives();
+            self.request_drives_refresh(true);
         }
         if open_network_dialog {
             self.open_network_dialog();
@@ -671,5 +676,26 @@ impl YexApp {
         if let Some(action) = sidebar_action {
             self.apply_context_action(action, self.active_tab);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_and_pinned_paths_on_sleeping_drive_do_not_trigger_disk_io() {
+        let config = Config {
+            favorites: vec![
+                PathBuf::from(r"F:\odrive"),
+                PathBuf::from(r"C:\Proyectos\yex"),
+            ],
+            ..Config::default()
+        };
+        let favorites = favorites_from_config(&config);
+        assert_eq!(favorites.len(), 2);
+        assert_eq!(favorites[0].path, PathBuf::from(r"F:\odrive"));
+        assert_eq!(favorites[0].label, "odrive");
+        assert_eq!(favorites[1].path, PathBuf::from(r"C:\Proyectos\yex"));
     }
 }

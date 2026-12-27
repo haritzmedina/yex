@@ -84,7 +84,7 @@ fn run_gui(
     win_frame::enable_per_monitor_dpi_awareness();
     let system_fonts = fonts::load_system_fonts();
     startup_profiler.mark_fonts_loaded();
-    let startup = app::Startup::load();
+    let startup = app::Startup::load(&mut startup_profiler);
     startup_profiler.mark_startup_load();
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("yex")

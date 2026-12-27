@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
@@ -13,8 +13,8 @@ use crate::archive::{self, ArchiveMessage};
 use crate::bulk_rename::BulkRenameSource;
 use crate::config::{Config, IntegrationEntry, ThemeMode, ViewMode};
 use crate::fs_ops::{
-    self, AddressResolution, ConflictChoice, ConflictResponse, DriveInfo, FsMessage,
-    OperationOutcome, TransferMode, TransferRequest, VisibilityOptions,
+    self, AddressResolution, CachedDriveMeta, ConflictChoice, ConflictResponse, DriveInfo,
+    FsMessage, OperationOutcome, TransferMode, TransferRequest, VisibilityOptions,
 };
 use crate::i18n::Lang;
 use crate::integrations::{
@@ -72,6 +72,8 @@ pub struct YexApp {
     pub(crate) drives: Vec<DriveInfo>,
     pub(crate) remote_drives: HashSet<char>,
     pub(crate) drives_loading: bool,
+    pub(crate) drives_generation: u64,
+    pub(crate) drives_refresh_in_flight: HashSet<char>,
     pub(crate) file_watcher: Option<FileWatcher>,
     pub(crate) network_poll_last: Option<Instant>,
     pub(crate) native_paste_down: bool,
@@ -168,13 +170,176 @@ pub(crate) struct Startup {
 }
 
 impl Startup {
-    pub(crate) fn load() -> Self {
+    pub(crate) fn load(profiler: &mut StartupProfiler) -> Self {
+        let config = {
+            let _span = StartupSpan::start("config_load", "Startup::load");
+            Config::load()
+        };
+        profiler.mark_config_load();
+
+        let quick_links = {
+            let _span = StartupSpan::start("quick_links", "Startup::load");
+            default_quick_links()
+        };
+        profiler.mark_quick_links();
+
+        let home_dir = {
+            let _span = StartupSpan::start("home_dir", "Startup::load");
+            user_home()
+                .or_else(|| env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from(r"C:\"))
+        };
+
+        let system_dark = {
+            let _span = StartupSpan::start("system_dark", "Startup::load");
+            detect_system_dark()
+        };
+        profiler.mark_theme_detect();
+
+        let system_lang = {
+            let _span = StartupSpan::start("system_lang", "Startup::load");
+            Lang::detect_system()
+        };
+        profiler.mark_lang_detect();
+
         Self {
-            config: Config::load(),
-            quick_links: default_quick_links(),
-            home_dir: user_home().or_else(|| env::current_dir().ok()).unwrap_or_else(|| PathBuf::from(r"C:\")),
-            system_dark: detect_system_dark(),
-            system_lang: Lang::detect_system(),
+            config,
+            quick_links,
+            home_dir,
+            system_dark,
+            system_lang,
+        }
+    }
+}
+
+const SLOW_OP_THRESHOLD_MS: f64 = 5.0;
+const MAX_SLOW_OPS: usize = 128;
+
+static TRACE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRACE_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static SLOW_OPS: std::sync::OnceLock<Mutex<Vec<SlowStartupOp>>> = std::sync::OnceLock::new();
+
+#[derive(Clone, Debug)]
+struct SlowStartupOp {
+    op: String,
+    thread: String,
+    target: String,
+    started_ms: f64,
+    duration_ms: f64,
+}
+
+/// Registra una operación del arranque que superó el umbral de 5 ms. Si el
+/// trazador no está activo solo realiza una carga atómica `Relaxed` sin
+/// reservar memoria ni tocar el mutex.
+pub(crate) fn record_slow_op(op: &str, target: &str, started_ms: f64, duration_ms: f64) {
+    if !TRACE_ACTIVE.load(AtomicOrdering::Relaxed) {
+        return;
+    }
+    let Some(ops) = SLOW_OPS.get() else {
+        return;
+    };
+    let Ok(mut guard) = ops.lock() else {
+        return;
+    };
+    if guard.len() >= MAX_SLOW_OPS {
+        return;
+    }
+    let thread = std::thread::current()
+        .name()
+        .map_or_else(|| format!("{:?}", std::thread::current().id()), str::to_owned);
+    guard.push(SlowStartupOp {
+        op: op.to_owned(),
+        thread,
+        target: target.to_owned(),
+        started_ms: (started_ms * 100.0).round() / 100.0,
+        duration_ms: (duration_ms * 100.0).round() / 100.0,
+    });
+}
+
+fn slow_ops_json() -> serde_json::Value {
+    let Some(ops) = SLOW_OPS.get() else {
+        return serde_json::Value::Array(Vec::new());
+    };
+    let Ok(guard) = ops.lock() else {
+        return serde_json::Value::Array(Vec::new());
+    };
+    serde_json::Value::Array(
+        guard
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "op": entry.op,
+                    "thread": entry.thread,
+                    "target": entry.target,
+                    "started_ms": entry.started_ms,
+                    "duration_ms": entry.duration_ms,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn enable_trace() {
+    let ops = SLOW_OPS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = ops.lock() {
+        guard.clear();
+    }
+    let _ = TRACE_START.set(Instant::now());
+    TRACE_ACTIVE.store(true, AtomicOrdering::Relaxed);
+}
+
+/// Medición RAII que registra la operación en el trazador global si tarda más
+/// de 5 ms. Cuando el trazador está desactivado no asigna memoria ni hace E/S.
+pub(crate) struct StartupSpan {
+    inner: Option<StartupSpanInner>,
+}
+
+struct StartupSpanInner {
+    op: &'static str,
+    target: String,
+    started: Instant,
+    started_ms: f64,
+}
+
+impl StartupSpan {
+    pub(crate) fn start(op: &'static str, target: &'static str) -> Self {
+        if !TRACE_ACTIVE.load(AtomicOrdering::Relaxed) {
+            return Self { inner: None };
+        }
+        Self::active(op, target.to_owned())
+    }
+
+    pub(crate) fn start_with(op: &'static str, target: impl FnOnce() -> String) -> Self {
+        if !TRACE_ACTIVE.load(AtomicOrdering::Relaxed) {
+            return Self { inner: None };
+        }
+        Self::active(op, target())
+    }
+
+    fn active(op: &'static str, target: String) -> Self {
+        let started = Instant::now();
+        let started_ms = TRACE_START
+            .get()
+            .map_or(0.0, |origin| started.duration_since(*origin).as_secs_f64() * 1000.0);
+        Self {
+            inner: Some(StartupSpanInner {
+                op,
+                target,
+                started,
+                started_ms,
+            }),
+        }
+    }
+}
+
+impl Drop for StartupSpan {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        let duration_ms = inner.started.elapsed().as_secs_f64() * 1000.0;
+        if duration_ms > SLOW_OP_THRESHOLD_MS {
+            record_slow_op(inner.op, &inner.target, inner.started_ms, duration_ms);
         }
     }
 }
@@ -191,26 +356,42 @@ struct StartupProfileState {
     path: PathBuf,
     fonts_loaded_ms: Option<f64>,
     startup_load_ms: Option<f64>,
+    config_load_ms: Option<f64>,
+    quick_links_ms: Option<f64>,
+    theme_detect_ms: Option<f64>,
+    lang_detect_ms: Option<f64>,
     app_new_done_ms: Option<f64>,
+    deferred_startup_ms: Option<f64>,
+    drives_loaded_ms: Option<f64>,
     first_frame_ms: Option<f64>,
     first_dir_loaded_ms: Option<f64>,
     written: bool,
+    drives_update_written: bool,
 }
 
 impl StartupProfiler {
     pub(crate) fn from_env() -> Self {
-        let state = env::var_os("YEX_STARTUP_PROFILE_PATH")
-            .filter(|path| !path.is_empty())
-            .map(|path| StartupProfileState {
-                started: Instant::now(),
-                path: PathBuf::from(path),
-                fonts_loaded_ms: None,
-                startup_load_ms: None,
-                app_new_done_ms: None,
-                first_frame_ms: None,
-                first_dir_loaded_ms: None,
-                written: false,
-            });
+        let path = env::var_os("YEX_STARTUP_PROFILE_PATH").filter(|path| !path.is_empty());
+        if path.is_some() {
+            enable_trace();
+        }
+        let state = path.map(|path| StartupProfileState {
+            started: Instant::now(),
+            path: PathBuf::from(path),
+            fonts_loaded_ms: None,
+            startup_load_ms: None,
+            config_load_ms: None,
+            quick_links_ms: None,
+            theme_detect_ms: None,
+            lang_detect_ms: None,
+            app_new_done_ms: None,
+            deferred_startup_ms: None,
+            drives_loaded_ms: None,
+            first_frame_ms: None,
+            first_dir_loaded_ms: None,
+            written: false,
+            drives_update_written: false,
+        });
         Self { state }
     }
 
@@ -233,10 +414,63 @@ impl StartupProfiler {
         }
     }
 
+    pub(crate) fn mark_config_load(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            let elapsed = state.elapsed_ms();
+            state.config_load_ms = Some(elapsed);
+        }
+    }
+
+    pub(crate) fn mark_quick_links(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            let elapsed = state.elapsed_ms();
+            state.quick_links_ms = Some(elapsed);
+        }
+    }
+
+    pub(crate) fn mark_theme_detect(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            let elapsed = state.elapsed_ms();
+            state.theme_detect_ms = Some(elapsed);
+        }
+    }
+
+    pub(crate) fn mark_lang_detect(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            let elapsed = state.elapsed_ms();
+            state.lang_detect_ms = Some(elapsed);
+        }
+    }
+
     pub(crate) fn mark_app_new_done(&mut self) {
         if let Some(state) = self.state.as_mut() {
             let elapsed = state.elapsed_ms();
             state.app_new_done_ms = Some(elapsed);
+        }
+    }
+
+    pub(crate) fn mark_deferred_startup(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            let elapsed = state.elapsed_ms();
+            state.deferred_startup_ms = Some(elapsed);
+        }
+    }
+
+    pub(crate) fn mark_drives_loaded(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            if state.drives_loaded_ms.is_some() {
+                return;
+            }
+            let elapsed = state.elapsed_ms();
+            state.drives_loaded_ms = Some(elapsed);
+            if state.written {
+                if !state.drives_update_written {
+                    state.drives_update_written = true;
+                    state.spawn_write();
+                }
+            } else {
+                state.maybe_write();
+            }
         }
     }
 
@@ -268,37 +502,90 @@ impl StartupProfileState {
         (self.started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
     }
 
+    fn payload(&self) -> String {
+        serde_json::json!({
+            "pid": std::process::id(),
+            "fonts_loaded_ms": self.fonts_loaded_ms,
+            "startup_load_ms": self.startup_load_ms,
+            "config_load_ms": self.config_load_ms,
+            "quick_links_ms": self.quick_links_ms,
+            "theme_detect_ms": self.theme_detect_ms,
+            "lang_detect_ms": self.lang_detect_ms,
+            "app_new_done_ms": self.app_new_done_ms,
+            "deferred_startup_ms": self.deferred_startup_ms,
+            "drives_loaded_ms": self.drives_loaded_ms,
+            "first_frame_ms": self.first_frame_ms,
+            "first_dir_loaded_ms": self.first_dir_loaded_ms,
+            "slow_ops": slow_ops_json(),
+        })
+        .to_string()
+    }
+
     fn maybe_write(&mut self) {
         if self.written {
             return;
         }
-        let (Some(first_frame_ms), Some(first_dir_loaded_ms)) =
-            (self.first_frame_ms, self.first_dir_loaded_ms)
-        else {
+        let (Some(_), Some(_)) = (self.first_frame_ms, self.first_dir_loaded_ms) else {
             return;
         };
         self.written = true;
-        let path = self.path.clone();
-        let payload = serde_json::json!({
-            "pid": std::process::id(),
-            "fonts_loaded_ms": self.fonts_loaded_ms,
-            "startup_load_ms": self.startup_load_ms,
-            "app_new_done_ms": self.app_new_done_ms,
-            "first_frame_ms": first_frame_ms,
-            "first_dir_loaded_ms": first_dir_loaded_ms,
-        })
-        .to_string();
-        let _ = std::thread::Builder::new()
-            .name("yex-startup-profile".to_owned())
-            .spawn(move || {
-                if let Err(error) = std::fs::write(&path, payload) {
-                    eprintln!(
-                        "yex: no se pudo escribir el perfil de arranque en {}: {error}",
-                        path.display()
-                    );
-                }
-            });
+        self.spawn_write();
     }
+
+    fn spawn_write(&self) {
+        let Some(sender) = profile_writer_sender() else {
+            return;
+        };
+        let _ = sender.send(ProfileWrite {
+            path: self.path.clone(),
+            payload: self.payload(),
+        });
+    }
+}
+
+struct ProfileWrite {
+    path: PathBuf,
+    payload: String,
+}
+
+static PROFILE_WRITER: std::sync::OnceLock<Option<Sender<ProfileWrite>>> =
+    std::sync::OnceLock::new();
+
+fn profile_writer_sender() -> Option<&'static Sender<ProfileWrite>> {
+    PROFILE_WRITER
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<ProfileWrite>();
+            std::thread::Builder::new()
+                .name("yex-startup-profile".to_owned())
+                .spawn(move || {
+                    while let Ok(write) = receiver.recv() {
+                        if let Err(error) = write_profile_atomic(&write.path, &write.payload) {
+                            eprintln!(
+                                "yex: no se pudo escribir el perfil de arranque en {}: {error}",
+                                write.path.display()
+                            );
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| sender)
+        })
+        .as_ref()
+}
+
+fn write_profile_atomic(path: &Path, payload: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut temp_os = path.as_os_str().to_os_string();
+    temp_os.push(".tmp");
+    let temp = PathBuf::from(temp_os);
+    std::fs::write(&temp, payload)?;
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn address_filter_hides_path(tab: &Tab, path: &Path) -> bool {
@@ -397,6 +684,8 @@ impl YexApp {
             drives: Vec::new(),
             remote_drives: HashSet::new(),
             drives_loading: false,
+            drives_generation: 0,
+            drives_refresh_in_flight: HashSet::new(),
             file_watcher,
             network_poll_last: None,
             native_paste_down: false,
@@ -549,6 +838,7 @@ impl YexApp {
         if self.config.auto_check_updates && !updater::is_packaged_msix() {
             self.start_update_check(true);
         }
+        self.startup_profiler.mark_deferred_startup();
     }
 
     pub(crate) fn active(&self) -> &Tab {
@@ -738,6 +1028,20 @@ impl YexApp {
         match location {
             TabLocation::Path(path) => {
                 self.record_recent_dir(&path);
+                if let Some(letter) = network::drive_letter(&path)
+                    && self.drives.iter().any(|drive| {
+                        network::drive_letter(&drive.path) == Some(letter)
+                            && (drive.sleeping || (!drive.remote && drive.total_space == 0))
+                    })
+                    && self.drives_refresh_in_flight.insert(letter)
+                {
+                    fs_ops::spawn_refresh_single_drive(
+                        self.ctx.clone(),
+                        self.fs_tx.clone(),
+                        self.drives_generation,
+                        letter,
+                    );
+                }
                 fs_ops::spawn_load_dir(
                     self.ctx.clone(),
                     self.fs_tx.clone(),
@@ -1051,11 +1355,19 @@ impl YexApp {
     }
 
     pub(crate) fn request_drives(&mut self) {
-        if self.drives_loading {
-            return;
-        }
-        self.drives_loading = true;
-        fs_ops::spawn_load_drives(self.ctx.clone(), self.fs_tx.clone());
+        self.request_drives_refresh(false);
+    }
+
+    pub(crate) fn request_drives_refresh(&mut self, force_wake: bool) {
+        self.drives_generation = self.drives_generation.wrapping_add(1);
+        self.drives_loading = self.drives.is_empty();
+        self.drives_refresh_in_flight.clear();
+        fs_ops::spawn_load_drives(
+            self.ctx.clone(),
+            self.fs_tx.clone(),
+            self.drives_generation,
+            force_wake,
+        );
     }
 
     pub(crate) fn import_windows_pins(&mut self, silent: bool) {
@@ -1258,7 +1570,10 @@ impl YexApp {
                         }
                     }
                 }
-                FsMessage::DrivesLoaded { drives } => {
+                FsMessage::DrivesLoaded { generation, drives } => {
+                    if generation != self.drives_generation {
+                        continue;
+                    }
                     self.drives = drives;
                     self.drives_loading = false;
                     self.remote_drives = self
@@ -1276,6 +1591,48 @@ impl YexApp {
                         watcher.set_network_drives(self.remote_drives.clone());
                     }
                     self.sync_file_watcher();
+                    self.startup_profiler.mark_drives_loaded();
+                }
+                FsMessage::DriveUpdated { generation, drive } => {
+                    if generation != self.drives_generation {
+                        continue;
+                    }
+                    if let Some(existing) = self
+                        .drives
+                        .iter_mut()
+                        .find(|existing| same_path(&existing.path, &drive.path))
+                    {
+                        *existing = drive.clone();
+                    } else {
+                        self.drives.push(drive.clone());
+                        self.drives.sort_by_key(|entry| {
+                            network::drive_letter(&entry.path).unwrap_or('Z')
+                        });
+                    }
+                    if let Some(letter) = network::drive_letter(&drive.path) {
+                        self.drives_refresh_in_flight.remove(&letter);
+                    }
+                    if !drive.sleeping && (!drive.label.is_empty() || drive.total_space > 0) {
+                        let mut entries = HashMap::new();
+                        for entry in &self.drives {
+                            if entry.label.is_empty() && entry.total_space == 0 {
+                                continue;
+                            }
+                            if let Some(letter) = network::drive_letter(&entry.path) {
+                                entries.insert(
+                                    letter,
+                                    CachedDriveMeta {
+                                        label: entry.label.clone(),
+                                        total_space: entry.total_space,
+                                        available_space: entry.available_space,
+                                    },
+                                );
+                            }
+                        }
+                        if !entries.is_empty() {
+                            fs_ops::spawn_save_drives_cache(entries);
+                        }
+                    }
                 }
                 FsMessage::OpenFinished { error } => {
                     if let Some(error) = error {
@@ -1727,7 +2084,11 @@ impl YexApp {
         }
         self.detecting_integrations = true;
         self.detecting_integrations_manual = manual;
-        integrations::spawn_detect_integrations(self.ctx.clone(), self.integration_tx.clone());
+        integrations::spawn_detect_integrations(
+            self.ctx.clone(),
+            self.integration_tx.clone(),
+            manual,
+        );
     }
 
     pub(crate) fn apply_detected_integrations(
@@ -6385,6 +6746,8 @@ mod tests {
             drives: Vec::new(),
             remote_drives: HashSet::new(),
             drives_loading: false,
+            drives_generation: 0,
+            drives_refresh_in_flight: HashSet::new(),
             file_watcher: None,
             network_poll_last: None,
             native_paste_down: false,

@@ -1,6 +1,7 @@
 //! Operaciones de sistema de archivos que nunca deben bloquear el hilo de la UI.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,9 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
-use sysinfo::Disks;
 use walkdir::WalkDir;
 
+use crate::app::StartupSpan;
 use crate::network::{self, SmbAuthRequest};
 use crate::taskbar::TransferTelemetry;
 use crate::undo::{CreateEntry, UndoAction, unix_now};
@@ -26,11 +27,22 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 
 #[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::Power::GetDevicePowerState;
 
-const DRIVE_UNKNOWN: u32 = 0;
-const DRIVE_NO_ROOT_DIR: u32 = 1;
-const DRIVE_REMOTE: u32 = 4;
+pub(crate) const DRIVE_UNKNOWN: u32 = 0;
+pub(crate) const DRIVE_NO_ROOT_DIR: u32 = 1;
+#[allow(dead_code)]
+pub(crate) const DRIVE_REMOVABLE: u32 = 2;
+pub(crate) const DRIVE_FIXED: u32 = 3;
+pub(crate) const DRIVE_REMOTE: u32 = 4;
+pub(crate) const DRIVE_CDROM: u32 = 5;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const COPY_BUFFER_SIZE: usize = 512 * 1024;
@@ -83,6 +95,7 @@ pub struct DriveInfo {
     pub total_space: u64,
     pub available_space: u64,
     pub remote: bool,
+    pub sleeping: bool,
 }
 
 impl DriveInfo {
@@ -235,7 +248,12 @@ pub enum FsMessage {
         resolution: AddressResolution,
     },
     DrivesLoaded {
+        generation: u64,
         drives: Vec<DriveInfo>,
+    },
+    DriveUpdated {
+        generation: u64,
+        drive: DriveInfo,
     },
     WindowsPinsImported {
         result: Result<Vec<PathBuf>, String>,
@@ -397,7 +415,13 @@ pub fn spawn_filter_session_tabs(ctx: egui::Context, tx: Sender<FsMessage>, path
         let mut seen = HashSet::new();
         let paths = paths
             .into_iter()
-            .filter(|path| path.is_dir())
+            .filter(|path| {
+                if is_path_on_sleeping_or_remote_drive(path) {
+                    true
+                } else {
+                    path.is_dir()
+                }
+            })
             .filter(|path| seen.insert(path.to_string_lossy().to_lowercase()))
             .collect();
         let _ = tx.send(FsMessage::SessionTabsLoaded { paths });
@@ -493,7 +517,9 @@ pub fn spawn_load_dir(
     visibility: VisibilityOptions,
 ) {
     thread::spawn(move || {
+        let span = StartupSpan::start_with("spawn_load_dir", || path.display().to_string());
         let result = read_directory(&path, visibility);
+        drop(span);
         let _ = tx.send(FsMessage::DirectoryLoaded {
             tab_id,
             request_id,
@@ -540,55 +566,456 @@ pub fn spawn_smb_connect(ctx: egui::Context, tx: Sender<FsMessage>, request: Smb
     });
 }
 
-/// Enumera las unidades y lee sus etiquetas de volumen en segundo plano.
-pub fn spawn_load_drives(ctx: egui::Context, tx: Sender<FsMessage>) {
-    thread::spawn(move || {
-        #[cfg(feature = "hidden-qa")]
-        if let Some(drives) = crate::hidden_qa::demo_drives() {
-            let _ = tx.send(FsMessage::DrivesLoaded { drives });
-            ctx.request_repaint();
-            return;
-        }
-        let disks = Disks::new_with_refreshed_list().ok();
-        let drives = ('A'..='Z')
-            .filter_map(|letter| {
-                let path = PathBuf::from(format!("{letter}:\\"));
-                let drive_type = drive_type_from_api(&path);
-                if matches!(drive_type, DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR) {
-                    return None;
-                }
-                let remote = drive_type == DRIVE_REMOTE;
-                let disk = disks.as_ref().and_then(|disks| {
-                    disks
-                        .iter()
-                        .find(|disk| same_path(disk.mount_point(), &path))
-                });
-                // En unidades remotas desconectadas no consultamos etiqueta ni
-                // espacio: la consulta puede quedarse esperando a la red.
-                let label = disk
-                    .map(|disk| disk.name().to_string_lossy().trim().to_owned())
-                    .filter(|label| !label.is_empty())
-                    .or_else(|| (!remote).then(|| volume_label_from_api(&path)).flatten())
-                    .unwrap_or_default();
-                let total_space = disk.map(|disk| disk.total_space()).unwrap_or(0);
-                let available_space = if total_space > 0 {
-                    disk.map(|disk| disk.available_space()).unwrap_or(0)
-                } else {
-                    0
-                };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrivePowerState {
+    On,
+    Sleeping,
+    Unknown,
+}
 
-                Some(DriveInfo {
-                    path,
-                    label,
-                    total_space,
-                    available_space,
-                    remote,
-                })
-            })
-            .collect();
-        let _ = tx.send(FsMessage::DrivesLoaded { drives });
+#[cfg(windows)]
+struct OwnedHandle(HANDLE);
+
+#[cfg(windows)]
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: `self.0` es un handle válido y propiedad exclusiva de esta guarda.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Consulta el estado de energía de una unidad abriendo su dispositivo con
+/// acceso 0 (sin emitir E/S ni despertar HDDs dormidos).
+#[cfg(windows)]
+pub(crate) fn query_drive_power_state(letter: char) -> DrivePowerState {
+    let letter = letter.to_ascii_uppercase();
+    let wide: Vec<u16> = format!(r"\\.\{letter}:")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `wide` es UTF-16 terminado en nulo; el acceso 0 no genera E/S,
+    // los punteros opcionales son nulos y el handle resultante se envuelve en `OwnedHandle`.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return DrivePowerState::Unknown;
+    }
+    let handle = OwnedHandle(raw);
+    let mut is_on: windows_sys::core::BOOL = 0;
+    // SAFETY: `handle.0` es un handle de dispositivo válido y `is_on` es escribible en pila.
+    let ok = unsafe { GetDevicePowerState(handle.0, &mut is_on) };
+    if ok != 0 {
+        if is_on != 0 {
+            DrivePowerState::On
+        } else {
+            DrivePowerState::Sleeping
+        }
+    } else {
+        DrivePowerState::Unknown
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn query_drive_power_state(_letter: char) -> DrivePowerState {
+    DrivePowerState::Unknown
+}
+
+pub(crate) fn drive_type_for_letter(letter: char) -> u32 {
+    let root = PathBuf::from(format!(r"{}:\", letter.to_ascii_uppercase()));
+    drive_type_from_api(&root)
+}
+
+pub(crate) fn is_path_on_sleeping_or_remote_drive(path: &Path) -> bool {
+    if network::is_unc_path(path) {
+        return true;
+    }
+    let Some(letter) = network::drive_letter(path) else {
+        return false;
+    };
+    let drive_type = drive_type_for_letter(letter);
+    drive_type == DRIVE_REMOTE
+        || (drive_type == DRIVE_FIXED && query_drive_power_state(letter) == DrivePowerState::Sleeping)
+}
+
+/// Metadatos de unidad persistidos en `%APPDATA%\yex\drives_cache.json` para
+/// mostrar la barra lateral sin despertar discos dormidos.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedDriveMeta {
+    pub label: String,
+    pub total_space: u64,
+    pub available_space: u64,
+}
+
+fn drives_cache_path() -> PathBuf {
+    let base = env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("USERPROFILE")
+                .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
+        })
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("yex").join("drives_cache.json")
+}
+
+fn load_drives_cache() -> HashMap<char, CachedDriveMeta> {
+    #[cfg(feature = "hidden-qa")]
+    if crate::hidden_qa::config_path().is_some() {
+        return HashMap::new();
+    }
+    let Ok(bytes) = fs::read(drives_cache_path()) else {
+        return HashMap::new();
+    };
+    let Ok(raw) = serde_json::from_slice::<HashMap<String, CachedDriveMeta>>(&bytes) else {
+        return HashMap::new();
+    };
+    raw.into_iter()
+        .filter_map(|(key, meta)| {
+            let mut chars = key.trim().chars();
+            let letter = chars.next()?.to_ascii_uppercase();
+            (chars.next().is_none() && letter.is_ascii_uppercase()).then_some((letter, meta))
+        })
+        .collect()
+}
+
+fn write_drives_cache_atomic(entries: &HashMap<String, CachedDriveMeta>) -> Result<(), String> {
+    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let json = serde_json::to_string(entries)
+        .map_err(|err| format!("no se pudo serializar la caché de unidades: {err}"))?;
+    let path = drives_cache_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("no se pudo crear «{}»: {err}", parent.display()))?;
+    }
+    let temp = path.with_file_name("drives_cache.json.tmp");
+    {
+        let mut file = fs::File::create(&temp)
+            .map_err(|err| format!("no se pudo crear «{}»: {err}", temp.display()))?;
+        file.write_all(json.as_bytes())
+            .map_err(|err| format!("no se pudo escribir «{}»: {err}", temp.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("no se pudo sincronizar «{}»: {err}", temp.display()))?;
+    }
+    if let Err(err) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!(
+            "no se pudo reemplazar «{}»: {err}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Guarda la caché de unidades de forma atómica en un hilo background.
+pub fn spawn_save_drives_cache(entries: HashMap<char, CachedDriveMeta>) {
+    #[cfg(feature = "hidden-qa")]
+    if crate::hidden_qa::config_path().is_some() {
+        return;
+    }
+    if entries.is_empty() {
+        return;
+    }
+    let serialized: HashMap<String, CachedDriveMeta> = entries
+        .into_iter()
+        .map(|(letter, meta)| (letter.to_ascii_uppercase().to_string(), meta))
+        .collect();
+    let _ = thread::Builder::new()
+        .name("yex-drives-cache".to_owned())
+        .spawn(move || {
+            if let Err(err) = write_drives_cache_atomic(&serialized) {
+                eprintln!("yex: no se pudo guardar la caché de unidades: {err}");
+            }
+        });
+}
+
+/// Proveedor inyectable de sondeos de unidades para pruebas deterministas.
+pub(crate) trait DriveProbeProvider: Send + Sync + 'static {
+    fn logical_drive_mask(&self) -> u32;
+    fn drive_type(&self, letter: char) -> u32;
+    fn power_state(&self, letter: char) -> DrivePowerState;
+    fn volume_label(&self, path: &Path) -> Option<String>;
+    fn disk_space(&self, path: &Path) -> Option<(u64, u64)>;
+}
+
+pub(crate) struct Win32DriveProbeProvider;
+
+impl DriveProbeProvider for Win32DriveProbeProvider {
+    fn logical_drive_mask(&self) -> u32 {
+        logical_drive_mask_from_api()
+    }
+
+    fn drive_type(&self, letter: char) -> u32 {
+        drive_type_for_letter(letter)
+    }
+
+    fn power_state(&self, letter: char) -> DrivePowerState {
+        query_drive_power_state(letter)
+    }
+
+    fn volume_label(&self, path: &Path) -> Option<String> {
+        volume_label_from_api(path)
+    }
+
+    fn disk_space(&self, path: &Path) -> Option<(u64, u64)> {
+        disk_space_from_api(path)
+    }
+}
+
+#[cfg(windows)]
+fn logical_drive_mask_from_api() -> u32 {
+    // SAFETY: `GetLogicalDrives` no requiere parámetros ni punteros y devuelve una máscara de bits.
+    unsafe { GetLogicalDrives() }
+}
+
+#[cfg(not(windows))]
+fn logical_drive_mask_from_api() -> u32 {
+    0
+}
+
+fn run_load_drives_with_provider<F>(
+    provider: Arc<dyn DriveProbeProvider>,
+    generation: u64,
+    force_wake: bool,
+    cached: HashMap<char, CachedDriveMeta>,
+    emit: Arc<F>,
+) where
+    F: Fn(FsMessage) + Send + Sync + 'static,
+{
+    let _span = StartupSpan::start("load_drives", "fs_ops::drives");
+    let mask = provider.logical_drive_mask();
+    let mut discovered: Vec<(char, u32, PathBuf)> = Vec::new();
+    for offset in 0..26u8 {
+        if mask & (1u32 << offset) == 0 {
+            continue;
+        }
+        let letter = char::from(b'A' + offset);
+        let drive_type = provider.drive_type(letter);
+        if matches!(drive_type, DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR) {
+            continue;
+        }
+        discovered.push((letter, drive_type, PathBuf::from(format!("{letter}:\\"))));
+    }
+
+    let drives: Vec<DriveInfo> = discovered
+        .iter()
+        .map(|(letter, drive_type, path)| {
+            let remote = *drive_type == DRIVE_REMOTE;
+            let cached_meta = cached.get(letter);
+            DriveInfo {
+                path: path.clone(),
+                label: cached_meta.map(|meta| meta.label.clone()).unwrap_or_default(),
+                total_space: cached_meta.map_or(0, |meta| meta.total_space),
+                available_space: cached_meta.map_or(0, |meta| meta.available_space),
+                remote,
+                sleeping: false,
+            }
+        })
+        .collect();
+
+    emit(FsMessage::DrivesLoaded { generation, drives });
+
+    for (letter, drive_type, path) in discovered {
+        if drive_type == DRIVE_REMOTE && !force_wake {
+            continue;
+        }
+        let provider = Arc::clone(&provider);
+        let emit = Arc::clone(&emit);
+        let cached_meta = cached.get(&letter).cloned();
+        let _ = thread::Builder::new()
+            .name(format!("yex-drive-{letter}"))
+            .spawn(move || {
+                let remote = drive_type == DRIVE_REMOTE;
+                let cached_label = cached_meta
+                    .as_ref()
+                    .map(|meta| meta.label.clone())
+                    .unwrap_or_default();
+                let cached_total = cached_meta.as_ref().map_or(0, |meta| meta.total_space);
+                let cached_available =
+                    cached_meta.as_ref().map_or(0, |meta| meta.available_space);
+
+                if !force_wake
+                    && drive_type == DRIVE_FIXED
+                    && provider.power_state(letter) == DrivePowerState::Sleeping
+                {
+                    emit(FsMessage::DriveUpdated {
+                        generation,
+                        drive: DriveInfo {
+                            path,
+                            label: cached_label,
+                            total_space: cached_total,
+                            available_space: cached_available,
+                            remote,
+                            sleeping: true,
+                        },
+                    });
+                    return;
+                }
+
+                let label_span = StartupSpan::start_with(
+                    "drive_volume_label",
+                    || format!("{letter}:\\"),
+                );
+                let label_result = provider.volume_label(&path);
+                drop(label_span);
+
+                let space_span =
+                    StartupSpan::start_with("drive_disk_space", || {
+                        format!("{letter}:\\")
+                    });
+                let space_result = provider.disk_space(&path);
+                drop(space_span);
+
+                let label = label_result.unwrap_or_else(|| {
+                    if remote {
+                        String::new()
+                    } else {
+                        cached_label
+                    }
+                });
+                let fallback_space = if remote {
+                    (0, 0)
+                } else {
+                    (cached_total, cached_available)
+                };
+                let (total_space, available_space) =
+                    space_result.unwrap_or(fallback_space);
+
+                emit(FsMessage::DriveUpdated {
+                    generation,
+                    drive: DriveInfo {
+                        path,
+                        label,
+                        total_space,
+                        available_space,
+                        remote,
+                        sleeping: false,
+                    },
+                });
+            });
+    }
+}
+
+/// Enumeración progresiva en dos fases: publica la lista de letras al instante
+/// y consulta los metadatos de cada unidad en su propio hilo.
+#[cfg(test)]
+pub(crate) fn spawn_load_drives_with_provider<F>(
+    provider: Arc<dyn DriveProbeProvider>,
+    generation: u64,
+    force_wake: bool,
+    cached: HashMap<char, CachedDriveMeta>,
+    emit: F,
+) where
+    F: Fn(FsMessage) + Send + Sync + 'static,
+{
+    let emit = Arc::new(emit);
+    let _ = thread::Builder::new()
+        .name("yex-drives-enum".to_owned())
+        .spawn(move || {
+            run_load_drives_with_provider(provider, generation, force_wake, cached, emit);
+        });
+}
+
+/// Enumera las unidades y publica primero la lista rápida; los metadatos se
+/// sondean en hilos dedicados por unidad.
+pub fn spawn_load_drives(
+    ctx: egui::Context,
+    tx: Sender<FsMessage>,
+    generation: u64,
+    force_wake: bool,
+) {
+    #[cfg(feature = "hidden-qa")]
+    if let Some(drives) = crate::hidden_qa::demo_drives() {
+        let _ = tx.send(FsMessage::DrivesLoaded { generation, drives });
         ctx.request_repaint();
-    });
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("yex-drives-enum".to_owned())
+        .spawn(move || {
+            let cached = {
+                let _span = StartupSpan::start("load_drives_cache", "fs_ops::drives");
+                load_drives_cache()
+            };
+            let emit_ctx = ctx.clone();
+            let emit = Arc::new(move |message: FsMessage| {
+                let _ = tx.send(message);
+                emit_ctx.request_repaint();
+            });
+            run_load_drives_with_provider(
+                Arc::new(Win32DriveProbeProvider),
+                generation,
+                force_wake,
+                cached,
+                emit,
+            );
+        });
+}
+
+/// Refresca los metadatos de una única unidad cuando el usuario entra en ella.
+pub fn spawn_refresh_single_drive(
+    ctx: egui::Context,
+    tx: Sender<FsMessage>,
+    generation: u64,
+    letter: char,
+) {
+    let letter = letter.to_ascii_uppercase();
+    let _ = thread::Builder::new()
+        .name(format!("yex-drive-refresh-{letter}"))
+        .spawn(move || {
+            let provider = Win32DriveProbeProvider;
+            let root = PathBuf::from(format!("{letter}:\\"));
+            let label_span =
+                StartupSpan::start_with("drive_volume_label", || format!("{letter}:\\"));
+            let label_result = provider.volume_label(&root);
+            drop(label_span);
+            let space_span =
+                StartupSpan::start_with("drive_disk_space", || format!("{letter}:\\"));
+            let space_result = provider.disk_space(&root);
+            drop(space_span);
+            let drive_type = provider.drive_type(letter);
+            let remote = drive_type == DRIVE_REMOTE;
+            let label = label_result.unwrap_or_default();
+            let (total_space, available_space) = space_result.unwrap_or((0, 0));
+            let drive = DriveInfo {
+                path: root,
+                label: label.clone(),
+                total_space,
+                available_space,
+                remote,
+                sleeping: false,
+            };
+            let _ = tx.send(FsMessage::DriveUpdated { generation, drive });
+            ctx.request_repaint();
+            if !label.is_empty() || total_space > 0 {
+                let mut cached = load_drives_cache();
+                cached.insert(
+                    letter,
+                    CachedDriveMeta {
+                        label,
+                        total_space,
+                        available_space,
+                    },
+                );
+                spawn_save_drives_cache(cached);
+            }
+        });
 }
 
 #[cfg(windows)]
@@ -627,14 +1054,20 @@ fn is_volume_root(path: &Path) -> bool {
 }
 
 fn disk_usage_for(path: &Path) -> Option<DiskUsage> {
-    let disks = Disks::new_with_refreshed_list().ok()?;
-    let disk = disks
-        .iter()
-        .find(|disk| same_path(disk.mount_point(), path))?;
-    Some(DiskUsage {
-        total: disk.total_space(),
-        available: disk.available_space(),
-    })
+    let root = volume_root_path(path)?;
+    let (total, available) = disk_space_from_api(&root)?;
+    Some(DiskUsage { total, available })
+}
+
+fn volume_root_path(path: &Path) -> Option<PathBuf> {
+    let mut root = path.components().next()?.as_os_str().to_string_lossy().into_owned();
+    if root.is_empty() {
+        return None;
+    }
+    if !root.ends_with(['\\', '/']) {
+        root.push('\\');
+    }
+    Some(PathBuf::from(root))
 }
 
 /// Calcula las propiedades de un archivo o carpeta en segundo plano. En
@@ -2761,6 +3194,38 @@ fn volume_label_from_api(_path: &Path) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
+fn disk_space_from_api(path: &Path) -> Option<(u64, u64)> {
+    let root = volume_root_path(path)?;
+    let wide: Vec<u16> = root
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut available: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    // SAFETY: `wide` es UTF-16 terminado en nulo y los tres punteros de salida apuntan a locales válidos.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            &mut total,
+            &mut total_free,
+        )
+    };
+    if ok != 0 {
+        Some((total, available))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn disk_space_from_api(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !paths.iter().any(|existing| same_path(existing, &path)) {
         paths.push(path);
@@ -4357,5 +4822,308 @@ mod tests {
         remove_any(&transfer_move_dir).ok();
         remove_any(&base.join(&segment)).ok();
         remove_any(&base).ok();
+    }
+
+    #[derive(Default)]
+    struct MockDriveProvider {
+        mask: u32,
+        types: HashMap<char, u32>,
+        power: HashMap<char, DrivePowerState>,
+        labels: HashMap<char, Option<String>>,
+        spaces: HashMap<char, Option<(u64, u64)>>,
+        delays: HashMap<char, u64>,
+        label_calls: HashMap<char, Arc<AtomicUsize>>,
+        space_calls: HashMap<char, Arc<AtomicUsize>>,
+        power_calls: HashMap<char, Arc<AtomicUsize>>,
+    }
+
+    impl MockDriveProvider {
+        fn new(mask: u32) -> Self {
+            Self {
+                mask,
+                ..Self::default()
+            }
+        }
+
+        fn with_drive(
+            mut self,
+            letter: char,
+            drive_type: u32,
+            power: DrivePowerState,
+            label: &str,
+            space: (u64, u64),
+        ) -> Self {
+            let letter = letter.to_ascii_uppercase();
+            self.types.insert(letter, drive_type);
+            self.power.insert(letter, power);
+            self.labels
+                .insert(letter, (!label.is_empty()).then_some(label.to_owned()));
+            self.spaces
+                .insert(letter, (space.0 > 0 || space.1 > 0).then_some(space));
+            self.label_calls.entry(letter).or_default();
+            self.space_calls.entry(letter).or_default();
+            self.power_calls.entry(letter).or_default();
+            self
+        }
+
+        fn with_delay(mut self, letter: char, delay_ms: u64) -> Self {
+            self.delays.insert(letter.to_ascii_uppercase(), delay_ms);
+            self
+        }
+
+        fn label_calls(&self, letter: char) -> usize {
+            self.label_calls
+                .get(&letter.to_ascii_uppercase())
+                .map_or(0, |counter| counter.load(Ordering::SeqCst))
+        }
+
+        fn space_calls(&self, letter: char) -> usize {
+            self.space_calls
+                .get(&letter.to_ascii_uppercase())
+                .map_or(0, |counter| counter.load(Ordering::SeqCst))
+        }
+
+        fn power_calls(&self, letter: char) -> usize {
+            self.power_calls
+                .get(&letter.to_ascii_uppercase())
+                .map_or(0, |counter| counter.load(Ordering::SeqCst))
+        }
+
+        fn letter_from_path(path: &Path) -> char {
+            network::drive_letter(path).unwrap_or('?')
+        }
+    }
+
+    impl DriveProbeProvider for MockDriveProvider {
+        fn logical_drive_mask(&self) -> u32 {
+            self.mask
+        }
+
+        fn drive_type(&self, letter: char) -> u32 {
+            self.types
+                .get(&letter.to_ascii_uppercase())
+                .copied()
+                .unwrap_or(DRIVE_UNKNOWN)
+        }
+
+        fn power_state(&self, letter: char) -> DrivePowerState {
+            let letter = letter.to_ascii_uppercase();
+            if let Some(counter) = self.power_calls.get(&letter) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            self.power
+                .get(&letter)
+                .copied()
+                .unwrap_or(DrivePowerState::Unknown)
+        }
+
+        fn volume_label(&self, path: &Path) -> Option<String> {
+            let letter = Self::letter_from_path(path);
+            if let Some(counter) = self.label_calls.get(&letter) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(delay) = self.delays.get(&letter) {
+                thread::sleep(Duration::from_millis(*delay));
+            }
+            self.labels.get(&letter).cloned().flatten()
+        }
+
+        fn disk_space(&self, path: &Path) -> Option<(u64, u64)> {
+            let letter = Self::letter_from_path(path);
+            if let Some(counter) = self.space_calls.get(&letter) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(delay) = self.delays.get(&letter) {
+                thread::sleep(Duration::from_millis(*delay));
+            }
+            self.spaces.get(&letter).copied().flatten()
+        }
+    }
+
+    fn drive_mask(letters: &[char]) -> u32 {
+        letters.iter().fold(0u32, |mask, letter| {
+            mask | (1u32 << (*letter as u32 - 'A' as u32))
+        })
+    }
+
+    fn collect_drive_updates(
+        rx: &std::sync::mpsc::Receiver<FsMessage>,
+        expected: &[char],
+        timeout: Duration,
+    ) -> (Vec<char>, HashMap<char, DriveInfo>, Duration) {
+        let started = Instant::now();
+        let mut initial_letters = Vec::new();
+        let mut updates = HashMap::new();
+        while expected.iter().any(|letter| !updates.contains_key(letter)) {
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                break;
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            match rx.recv_timeout(remaining) {
+                Ok(FsMessage::DrivesLoaded { drives, .. }) => {
+                    initial_letters = drives
+                        .iter()
+                        .filter_map(|drive| network::drive_letter(&drive.path))
+                        .collect();
+                }
+                Ok(FsMessage::DriveUpdated { drive, .. }) => {
+                    if let Some(letter) = network::drive_letter(&drive.path) {
+                        updates.insert(letter, drive);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        (initial_letters, updates, started.elapsed())
+    }
+
+    #[test]
+    fn slow_drive_does_not_block_fast_drives_or_initial_list() {
+        let provider = Arc::new(
+            MockDriveProvider::new(drive_mask(&['C', 'D', 'E', 'F']))
+                .with_drive('C', DRIVE_FIXED, DrivePowerState::On, "System", (100, 40))
+                .with_drive('D', DRIVE_FIXED, DrivePowerState::On, "Data", (200, 80))
+                .with_drive('E', DRIVE_FIXED, DrivePowerState::On, "Projects", (300, 120))
+                .with_drive('F', DRIVE_FIXED, DrivePowerState::On, "Slow", (400, 160))
+                .with_delay('F', 2500),
+        );
+        let (tx, rx) = mpsc::channel();
+        spawn_load_drives_with_provider(
+            provider,
+            7,
+            false,
+            HashMap::new(),
+            move |message| {
+                let _ = tx.send(message);
+            },
+        );
+
+        let (initial_letters, updates, elapsed) =
+            collect_drive_updates(&rx, &['C', 'D', 'E'], Duration::from_secs(2));
+        assert_eq!(initial_letters, vec!['C', 'D', 'E', 'F']);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "las unidades rápidas tardaron {elapsed:?}"
+        );
+        for letter in ['C', 'D', 'E'] {
+            let update = updates.get(&letter).expect("actualización rápida");
+            assert!(!update.sleeping);
+            assert!(!update.label.is_empty());
+            assert!(update.total_space > 0);
+        }
+        assert!(!updates.contains_key(&'F'), "F no debe completarse a tiempo");
+    }
+
+    #[test]
+    fn sleeping_fixed_drive_is_never_queried_for_volume_or_space_on_startup() {
+        let provider = Arc::new(
+            MockDriveProvider::new(drive_mask(&['C', 'F', 'Y']))
+                .with_drive('C', DRIVE_FIXED, DrivePowerState::On, "System", (100, 40))
+                .with_drive(
+                    'F',
+                    DRIVE_FIXED,
+                    DrivePowerState::Sleeping,
+                    "Archive",
+                    (500, 200),
+                )
+                .with_drive('Y', DRIVE_REMOTE, DrivePowerState::On, "Remote", (900, 300)),
+        );
+        let mut cached = HashMap::new();
+        cached.insert(
+            'F',
+            CachedDriveMeta {
+                label: "OldArchive".to_owned(),
+                total_space: 1000,
+                available_space: 400,
+            },
+        );
+        let (tx, rx) = mpsc::channel();
+        spawn_load_drives_with_provider(
+            Arc::clone(&provider) as Arc<dyn DriveProbeProvider>,
+            1,
+            false,
+            cached,
+            move |message| {
+                let _ = tx.send(message);
+            },
+        );
+
+        let (initial_letters, updates, _) =
+            collect_drive_updates(&rx, &['C', 'F'], Duration::from_secs(2));
+        assert_eq!(initial_letters, vec!['C', 'F', 'Y']);
+        let c = updates.get(&'C').expect("C actualizada");
+        assert_eq!(c.label, "System");
+        assert_eq!(c.total_space, 100);
+        assert_eq!(c.available_space, 40);
+        assert!(!c.sleeping);
+        let f = updates.get(&'F').expect("F actualizada como dormida");
+        assert!(f.sleeping);
+        assert_eq!(f.label, "OldArchive");
+        assert_eq!(f.total_space, 1000);
+        assert_eq!(f.available_space, 400);
+        assert_eq!(provider.label_calls('F'), 0);
+        assert_eq!(provider.space_calls('F'), 0);
+        assert_eq!(provider.label_calls('Y'), 0);
+        assert_eq!(provider.space_calls('Y'), 0);
+        assert_eq!(provider.label_calls('C'), 1);
+        assert_eq!(provider.space_calls('C'), 1);
+        assert_eq!(provider.power_calls('C'), 1);
+        assert_eq!(provider.power_calls('F'), 1);
+        assert_eq!(provider.power_calls('Y'), 0);
+    }
+
+    #[test]
+    fn explicit_refresh_wakes_sleeping_drive_on_demand() {
+        let provider = Arc::new(
+            MockDriveProvider::new(drive_mask(&['C', 'F', 'Y']))
+                .with_drive('C', DRIVE_FIXED, DrivePowerState::On, "System", (100, 40))
+                .with_drive(
+                    'F',
+                    DRIVE_FIXED,
+                    DrivePowerState::Sleeping,
+                    "Archive",
+                    (500, 200),
+                )
+                .with_drive('Y', DRIVE_REMOTE, DrivePowerState::On, "Remote", (900, 300)),
+        );
+        let mut cached = HashMap::new();
+        cached.insert(
+            'F',
+            CachedDriveMeta {
+                label: "OldArchive".to_owned(),
+                total_space: 1000,
+                available_space: 400,
+            },
+        );
+        let (tx, rx) = mpsc::channel();
+        spawn_load_drives_with_provider(
+            Arc::clone(&provider) as Arc<dyn DriveProbeProvider>,
+            2,
+            true,
+            cached,
+            move |message| {
+                let _ = tx.send(message);
+            },
+        );
+
+        let (_, updates, _) =
+            collect_drive_updates(&rx, &['F', 'Y'], Duration::from_secs(2));
+        let f = updates.get(&'F').expect("F despertada bajo demanda");
+        assert!(!f.sleeping);
+        assert_eq!(f.label, "Archive");
+        assert_eq!(f.total_space, 500);
+        assert_eq!(f.available_space, 200);
+        let y = updates.get(&'Y').expect("Y consultada con force_wake");
+        assert!(y.remote);
+        assert_eq!(y.label, "Remote");
+        assert_eq!(provider.label_calls('F'), 1);
+        assert_eq!(provider.space_calls('F'), 1);
+        assert_eq!(provider.label_calls('Y'), 1);
+        assert_eq!(provider.space_calls('Y'), 1);
+        assert_eq!(provider.power_calls('C'), 0);
+        assert_eq!(provider.power_calls('F'), 0);
+        assert_eq!(provider.power_calls('Y'), 0);
     }
 }

@@ -18,6 +18,7 @@ use eframe::egui;
 use crate::config::{
     CustomIntegration, CustomIntegrationKind, CustomTarget, IntegrationEntry, IntegrationsConfig,
 };
+use crate::fs_ops;
 use crate::shell;
 use crate::util::{path_is_within, same_path};
 
@@ -306,9 +307,13 @@ pub fn archive_name(path: &Path) -> String {
 
 /// Lanza la detección en segundo plano. Se consulta al arrancar y también desde
 /// el botón «Detectar programas».
-pub fn spawn_detect_integrations(ctx: egui::Context, tx: Sender<IntegrationMessage>) {
+pub fn spawn_detect_integrations(
+    ctx: egui::Context,
+    tx: Sender<IntegrationMessage>,
+    force_wake: bool,
+) {
     thread::spawn(move || {
-        let detected = detect_integrations();
+        let detected = detect_integrations(force_wake);
         let _ = tx.send(IntegrationMessage::Detected { detected });
         ctx.request_repaint();
     });
@@ -367,7 +372,9 @@ pub fn percent_encode_uri_component(input: &str) -> String {
     out
 }
 
-fn detect_integrations() -> DetectedIntegrations {
+fn detect_integrations(force_wake: bool) -> DetectedIntegrations {
+    let _span =
+        crate::app::StartupSpan::start("detect_integrations", "integrations::detect");
     let roots = standard_roots();
 
     DetectedIntegrations {
@@ -390,7 +397,7 @@ fn detect_integrations() -> DetectedIntegrations {
         .or_else(|| find_in_path(&["Code.exe", "code.cmd"])),
         windows_terminal: find_standard(&roots, &[r"Microsoft\WindowsApps\wt.exe"])
             .or_else(|| find_in_path(&["wt.exe"])),
-        google_drive_roots: detect_google_drive_roots(),
+        google_drive_roots: detect_google_drive_roots(force_wake),
     }
 }
 
@@ -404,55 +411,293 @@ fn find_windows_notepad() -> Option<PathBuf> {
     find_in_path(&["notepad.exe"])
 }
 
-fn detect_google_drive_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+fn normalize_mount_point(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let normalized = match bytes {
+        [letter] if letter.is_ascii_alphabetic() => {
+            format!("{}:\\", char::from(letter.to_ascii_uppercase()))
+        }
+        [letter, b':'] if letter.is_ascii_alphabetic() => {
+            format!("{}:\\", char::from(letter.to_ascii_uppercase()))
+        }
+        _ => trimmed.replace('/', "\\"),
+    };
+    let path = shell::normalize_shell_path(Path::new(&normalized));
+    (!path.as_os_str().is_empty()).then_some(path)
+}
 
-        for letter in b'C'..=b'Z' {
-            let root = PathBuf::from(format!("{}:\\", letter as char));
-            let wide: Vec<u16> = root
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            // SAFETY: `wide` es UTF-16 terminado en nulo válido durante `GetDriveTypeW`.
-            let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
-            if drive_type <= 1 {
-                continue;
+fn collect_mount_point_paths(value: &serde_json::Value, out: &mut Vec<PathBuf>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                if key.eq_ignore_ascii_case("mount_point_path") {
+                    if let Some(raw) = child.as_str()
+                        && let Some(path) = normalize_mount_point(raw)
+                    {
+                        out.push(path);
+                    }
+                } else {
+                    collect_mount_point_paths(child, out);
+                }
             }
-            let mut label = [0u16; 261];
-            // SAFETY: `wide` es UTF-16 terminado en nulo y `label` tiene capacidad `label.len()`.
-            let ok = unsafe {
-                GetVolumeInformationW(
-                    wide.as_ptr(),
-                    label.as_mut_ptr(),
-                    u32::try_from(label.len()).unwrap_or(261),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            if ok != 0 {
-                let end = label.iter().position(|&c| c == 0).unwrap_or(label.len());
-                let name = String::from_utf16_lossy(&label[..end]);
-                if name.to_ascii_lowercase().contains("google drive") {
-                    roots.push(root);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_mount_point_paths(item, out);
+            }
+        }
+        serde_json::Value::String(text)
+            if text.trim_start().starts_with(['{', '[']) =>
+        {
+            if let Ok(nested) = serde_json::from_str::<serde_json::Value>(text) {
+                collect_mount_point_paths(&nested, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_mount_point_path_fallback(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let lower = text.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(index) = lower[cursor..].find("mount_point_path") {
+        let after_key = cursor + index + "mount_point_path".len();
+        if let Some(colon) = text[after_key..].find(':') {
+            let after_colon = after_key + colon + 1;
+            if let Some(open_quote) = text[after_colon..].find('"') {
+                let value_start = after_colon + open_quote + 1;
+                if let Some(close_quote) = text[value_start..].find('"') {
+                    let raw = &text[value_start..value_start + close_quote];
+                    if let Some(path) = normalize_mount_point(raw) {
+                        out.push(path);
+                    }
+                    cursor = value_start + close_quote + 1;
+                    continue;
+                }
+            }
+        }
+        cursor = after_key;
+    }
+    out
+}
+
+fn extract_mount_points_from_preferences(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        collect_mount_point_paths(&value, &mut out);
+    }
+    if out.is_empty() {
+        out.extend(scan_mount_point_path_fallback(text));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn read_google_drive_registry_roots() -> Vec<PathBuf> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+
+    struct HkeyGuard(HKEY);
+
+    impl Drop for HkeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` es un HKEY abierto propiedad exclusiva de `HkeyGuard`.
+                unsafe {
+                    RegCloseKey(self.0);
                 }
             }
         }
     }
-    if let Some(home) = dirs::home_dir() {
+
+    fn query_string(hkey: HKEY, name: &str) -> Option<String> {
+        let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut value_type = 0u32;
+        let mut byte_len = 0u32;
+        // SAFETY: `wide_name` es UTF-16 terminado en nulo y los punteros de salida son válidos.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut value_type,
+                std::ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS
+            || !matches!(value_type, REG_SZ | REG_EXPAND_SZ)
+            || byte_len == 0
+            || byte_len > 64 * 1024
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let mut actual_len = u32::try_from(buf.len() * 2).unwrap_or(0);
+        // SAFETY: `buf` tiene capacidad `actual_len` bytes para la cadena UTF-16.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut value_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut actual_len,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let units = (actual_len as usize / 2).min(buf.len());
+        let end = buf[..units].iter().position(|&ch| ch == 0).unwrap_or(units);
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+
+    let subkey: Vec<u16> = r"Software\Google\DriveFS"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: `subkey` es UTF-16 terminado en nulo y `hkey` es un puntero de salida válido.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return Vec::new();
+    }
+    let _guard = HkeyGuard(hkey);
+
+    let mut roots = Vec::new();
+    if let Some(value) = query_string(hkey, "DefaultMountPoint")
+        && let Some(path) = normalize_mount_point(&value)
+    {
+        roots.push(path);
+    }
+    if let Some(value) = query_string(hkey, "PerAccountPreferences") {
+        roots.extend(extract_mount_points_from_preferences(&value));
+    }
+    roots
+}
+
+#[cfg(not(windows))]
+fn read_google_drive_registry_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn registry_root_available(
+    root: &Path,
+    provider: &dyn fs_ops::DriveProbeProvider,
+    mask: u32,
+) -> bool {
+    let Some(letter) = crate::network::drive_letter(root) else {
+        return false;
+    };
+    let letter = letter.to_ascii_uppercase();
+    let offset = u32::from(letter).saturating_sub(u32::from('A'));
+    if offset >= 26 {
+        return false;
+    }
+    let bit = 1u32 << offset;
+    if mask & bit == 0 {
+        return false;
+    }
+    let drive_type = provider.drive_type(letter);
+    !matches!(drive_type, fs_ops::DRIVE_UNKNOWN | fs_ops::DRIVE_NO_ROOT_DIR)
+}
+
+pub(crate) fn detect_google_drive_roots_with(
+    provider: &dyn fs_ops::DriveProbeProvider,
+    force_wake: bool,
+    registry_roots: Vec<PathBuf>,
+    home_dir: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let _span = crate::app::StartupSpan::start(
+        "detect_google_drive_roots",
+        "integrations::google_drive",
+    );
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mask = provider.logical_drive_mask();
+
+    for raw_root in registry_roots {
+        let Some(root) = normalize_mount_point(&raw_root.to_string_lossy()) else {
+            continue;
+        };
+        if !registry_root_available(&root, provider, mask) {
+            continue;
+        }
+        if !roots.iter().any(|existing| same_path(existing, &root)) {
+            roots.push(root);
+        }
+    }
+
+    for letter_byte in b'C'..=b'Z' {
+        let bit = 1u32 << u32::from(letter_byte - b'A');
+        if mask & bit == 0 {
+            continue;
+        }
+        let letter = char::from(letter_byte);
+        let drive_type = provider.drive_type(letter);
+        if matches!(
+            drive_type,
+            fs_ops::DRIVE_UNKNOWN
+                | fs_ops::DRIVE_NO_ROOT_DIR
+                | fs_ops::DRIVE_REMOTE
+                | fs_ops::DRIVE_CDROM
+        ) {
+            continue;
+        }
+        if drive_type == fs_ops::DRIVE_FIXED
+            && !force_wake
+            && provider.power_state(letter) == fs_ops::DrivePowerState::Sleeping
+        {
+            continue;
+        }
+        let root = PathBuf::from(format!("{letter}:\\"));
+        if roots.iter().any(|existing| same_path(existing, &root)) {
+            continue;
+        }
+        let label_span = crate::app::StartupSpan::start_with(
+            "google_drive_volume_label",
+            || format!("{letter}:\\"),
+        );
+        let label = provider.volume_label(&root);
+        drop(label_span);
+        if label.is_some_and(|label| label.to_ascii_lowercase().contains("google drive")) {
+            roots.push(root);
+        }
+    }
+
+    if let Some(home) = home_dir {
         let mirror = home.join("Google Drive");
-        if mirror.is_dir() && !roots.iter().any(|existing| same_path(existing, &mirror)) {
+        if !fs_ops::is_path_on_sleeping_or_remote_drive(&mirror)
+            && mirror.is_dir()
+            && !roots.iter().any(|existing| same_path(existing, &mirror))
+        {
             roots.push(mirror);
         }
     }
     roots
+}
+
+fn detect_google_drive_roots(force_wake: bool) -> Vec<PathBuf> {
+    let provider = fs_ops::Win32DriveProbeProvider;
+    let registry_roots = read_google_drive_registry_roots();
+    let home_dir = shell::known_home_dir();
+    detect_google_drive_roots_with(&provider, force_wake, registry_roots, home_dir)
 }
 
 pub fn is_google_drive_path(path: &Path, roots: &[PathBuf]) -> bool {
@@ -621,7 +866,10 @@ fn standard_roots() -> Vec<PathBuf> {
     ] {
         if let Some(value) = env::var_os(variable) {
             let path = PathBuf::from(value);
-            if path.is_dir() && !roots.iter().any(|root| same_path(root, &path)) {
+            if !fs_ops::is_path_on_sleeping_or_remote_drive(&path)
+                && path.is_dir()
+                && !roots.iter().any(|root| same_path(root, &path))
+            {
                 roots.push(path);
             }
         }
@@ -644,6 +892,9 @@ fn find_standard(roots: &[PathBuf], candidates: &[&str]) -> Option<PathBuf> {
 fn find_in_path(names: &[&str]) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     for directory in env::split_paths(&path) {
+        if fs_ops::is_path_on_sleeping_or_remote_drive(&directory) {
+            continue;
+        }
         for name in names {
             let candidate = directory.join(name);
             if candidate.is_file() {
@@ -675,7 +926,13 @@ fn find_defender_platform() -> Option<PathBuf> {
 }
 
 fn active_path(entry: &IntegrationEntry) -> Option<PathBuf> {
-    if !entry.enabled || !entry.path.is_file() {
+    if !entry.enabled || entry.path.as_os_str().is_empty() {
+        return None;
+    }
+    if fs_ops::is_path_on_sleeping_or_remote_drive(&entry.path) {
+        return Some(entry.path.clone());
+    }
+    if !entry.path.is_file() {
         return None;
     }
     Some(entry.path.clone())
@@ -684,6 +941,30 @@ fn active_path(entry: &IntegrationEntry) -> Option<PathBuf> {
 fn seven_zip_pair(entry: &IntegrationEntry) -> (Option<PathBuf>, Option<PathBuf>) {
     if !entry.enabled || entry.path.as_os_str().is_empty() {
         return (None, None);
+    }
+
+    if fs_ops::is_path_on_sleeping_or_remote_drive(&entry.path) {
+        let file_name = entry
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase());
+        let parent = entry.path.parent();
+        if file_name.as_deref() == Some("7zg.exe") {
+            return (
+                parent.map(|parent| parent.join("7zFM.exe")),
+                Some(entry.path.clone()),
+            );
+        }
+        if file_name.as_deref() == Some("7zfm.exe") || entry.path.extension().is_some() {
+            return (
+                Some(entry.path.clone()),
+                parent.map(|parent| parent.join("7zG.exe")),
+            );
+        }
+        return (
+            Some(entry.path.join("7zFM.exe")),
+            Some(entry.path.join("7zG.exe")),
+        );
     }
 
     if entry.path.is_dir() {
@@ -1526,5 +1807,132 @@ mod tests {
             }
             assert!(block_idx > 0, "expected TOML blocks in {rel}");
         }
+    }
+
+    struct GoogleDriveProbe {
+        mask: u32,
+        types: std::collections::HashMap<char, u32>,
+        power: std::collections::HashMap<char, fs_ops::DrivePowerState>,
+        labels: std::collections::HashMap<char, String>,
+        label_calls: std::collections::HashMap<char, std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+        space_calls: std::collections::HashMap<char, std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    }
+
+    impl GoogleDriveProbe {
+        fn new(mask: u32) -> Self {
+            Self {
+                mask,
+                types: std::collections::HashMap::new(),
+                power: std::collections::HashMap::new(),
+                labels: std::collections::HashMap::new(),
+                label_calls: std::collections::HashMap::new(),
+                space_calls: std::collections::HashMap::new(),
+            }
+        }
+
+        fn with_drive(
+            mut self,
+            letter: char,
+            drive_type: u32,
+            power: fs_ops::DrivePowerState,
+            label: &str,
+        ) -> Self {
+            let letter = letter.to_ascii_uppercase();
+            self.types.insert(letter, drive_type);
+            self.power.insert(letter, power);
+            self.labels.insert(letter, label.to_owned());
+            self.label_calls
+                .entry(letter)
+                .or_default()
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self.space_calls
+                .entry(letter)
+                .or_default()
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self
+        }
+
+        fn label_calls(&self, letter: char) -> usize {
+            self.label_calls
+                .get(&letter.to_ascii_uppercase())
+                .map_or(0, |counter| counter.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
+    impl fs_ops::DriveProbeProvider for GoogleDriveProbe {
+        fn logical_drive_mask(&self) -> u32 {
+            self.mask
+        }
+
+        fn drive_type(&self, letter: char) -> u32 {
+            self.types
+                .get(&letter.to_ascii_uppercase())
+                .copied()
+                .unwrap_or(fs_ops::DRIVE_UNKNOWN)
+        }
+
+        fn power_state(&self, letter: char) -> fs_ops::DrivePowerState {
+            self.power
+                .get(&letter.to_ascii_uppercase())
+                .copied()
+                .unwrap_or(fs_ops::DrivePowerState::Unknown)
+        }
+
+        fn volume_label(&self, path: &Path) -> Option<String> {
+            let letter = crate::network::drive_letter(path)?;
+            if let Some(counter) = self.label_calls.get(&letter) {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.labels.get(&letter).cloned()
+        }
+
+        fn disk_space(&self, path: &Path) -> Option<(u64, u64)> {
+            let letter = crate::network::drive_letter(path)?;
+            if let Some(counter) = self.space_calls.get(&letter) {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Some((100, 50))
+        }
+    }
+
+    fn test_drive_mask(letters: &[char]) -> u32 {
+        letters.iter().fold(0u32, |mask, letter| {
+            mask | (1u32 << (*letter as u32 - 'A' as u32))
+        })
+    }
+
+    #[test]
+    fn google_drive_detection_skips_sleeping_fixed_and_remote_drives() {
+        let probe = GoogleDriveProbe::new(test_drive_mask(&['C', 'F', 'G', 'Y']))
+            .with_drive(
+                'C',
+                fs_ops::DRIVE_FIXED,
+                fs_ops::DrivePowerState::On,
+                "Windows",
+            )
+            .with_drive(
+                'F',
+                fs_ops::DRIVE_FIXED,
+                fs_ops::DrivePowerState::Sleeping,
+                "Archive",
+            )
+            .with_drive(
+                'G',
+                fs_ops::DRIVE_FIXED,
+                fs_ops::DrivePowerState::On,
+                "Google Drive",
+            )
+            .with_drive(
+                'Y',
+                fs_ops::DRIVE_REMOTE,
+                fs_ops::DrivePowerState::On,
+                "Remote",
+            );
+
+        let roots = detect_google_drive_roots_with(&probe, false, Vec::new(), None);
+        assert_eq!(roots, vec![PathBuf::from(r"G:\")]);
+        assert_eq!(probe.label_calls('F'), 0);
+        assert_eq!(probe.label_calls('Y'), 0);
+        assert_eq!(probe.label_calls('G'), 1);
     }
 }

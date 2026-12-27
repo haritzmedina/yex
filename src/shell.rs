@@ -319,21 +319,137 @@ fn to_wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
         .collect()
 }
 
+#[cfg(windows)]
+fn known_folder_path(id: &windows::core::GUID) -> Option<PathBuf> {
+    use std::ffi::c_void;
+    use windows::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+
+    // SAFETY: `id` apunta a un GUID de carpeta conocida estático y válido durante la llamada;
+    // `KF_FLAG_DONT_VERIFY` evita consultar el disco (y despertar unidades dormidas).
+    // El `PWSTR` devuelto es propiedad del llamador y se libera con `CoTaskMemGuard`.
+    let pwstr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None) }.ok()?;
+    let _guard = CoTaskMemGuard(pwstr.0.cast::<c_void>());
+    // SAFETY: `pwstr` es una cadena UTF-16 terminada en nulo válida mientras vive `_guard`.
+    let text = unsafe { pwstr.to_string() }.ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+#[cfg(windows)]
+pub(crate) fn known_home_dir() -> Option<PathBuf> {
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Profile)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn known_home_dir() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
+#[cfg(windows)]
+pub(crate) fn known_desktop_dir() -> Option<PathBuf> {
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Desktop)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn known_desktop_dir() -> Option<PathBuf> {
+    dirs::desktop_dir()
+}
+
+#[cfg(windows)]
+pub(crate) fn known_downloads_dir() -> Option<PathBuf> {
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Downloads)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn known_downloads_dir() -> Option<PathBuf> {
+    dirs::download_dir()
+}
+
+#[cfg(windows)]
+pub(crate) fn known_documents_dir() -> Option<PathBuf> {
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Documents)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn known_documents_dir() -> Option<PathBuf> {
+    dirs::document_dir()
+}
+
+#[cfg(windows)]
+pub(crate) fn known_pictures_dir() -> Option<PathBuf> {
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Pictures)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn known_pictures_dir() -> Option<PathBuf> {
+    dirs::picture_dir()
+}
+
+#[cfg(windows)]
+pub(crate) fn known_music_dir() -> Option<PathBuf> {
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Music)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn known_music_dir() -> Option<PathBuf> {
+    dirs::audio_dir()
+}
+
+#[cfg(windows)]
+pub(crate) fn known_videos_dir() -> Option<PathBuf> {
+    known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Videos)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn known_videos_dir() -> Option<PathBuf> {
+    dirs::video_dir()
+}
+
 /// Carpetas estándar del usuario que ya se muestran en la sección
 /// *ACCESOS RÁPIDOS* y no deben duplicarse dentro de *FIJADOS*.
 pub fn standard_quick_access_dirs() -> Vec<PathBuf> {
     [
-        dirs::desktop_dir(),
-        dirs::download_dir(),
-        dirs::document_dir(),
-        dirs::picture_dir(),
-        dirs::audio_dir(),
-        dirs::video_dir(),
+        known_desktop_dir(),
+        known_downloads_dir(),
+        known_documents_dir(),
+        known_pictures_dir(),
+        known_music_dir(),
+        known_videos_dir(),
     ]
     .into_iter()
     .flatten()
     .filter(|path| !path.as_os_str().is_empty())
     .collect()
+}
+
+/// Filtra y normaliza candidatos de Acceso rápido sin consultar el disco en
+/// unidades dormidas o remotas. Las rutas en esas unidades se conservan tal
+/// cual para no despertar HDDs ni bloquearse esperando a SMB.
+pub(crate) fn filter_windows_quick_access_pins_with<F, V>(
+    candidates: Vec<PathBuf>,
+    is_sleeping_or_remote: F,
+    mut verify_is_dir: V,
+) -> Vec<PathBuf>
+where
+    F: Fn(&Path) -> bool,
+    V: FnMut(&Path) -> bool,
+{
+    let mut seen = std::collections::HashSet::new();
+    let mut paths = Vec::new();
+    for candidate in candidates {
+        let path = normalize_shell_path(&candidate);
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let key = crate::util::path_key(&path).to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        if is_sleeping_or_remote(&path) || verify_is_dir(&path) {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
 /// Fusiona en `existing` las carpetas fijadas detectadas en Windows Explorer,
@@ -369,7 +485,6 @@ pub fn merge_windows_pins(
 /// mediante Shell COM y devuelve únicamente las carpetas fijadas por el usuario.
 #[cfg(windows)]
 pub fn query_windows_quick_access_pins() -> Result<Vec<PathBuf>, String> {
-    use std::collections::HashSet;
     use std::ffi::c_void;
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::System::Com::{
@@ -381,6 +496,11 @@ pub fn query_windows_quick_access_pins() -> Result<Vec<PathBuf>, String> {
         SIGDN_FILESYSPATH,
     };
     use windows::core::{Interface, w};
+
+    let _trace = crate::app::StartupSpan::start(
+        "query_windows_quick_access_pins",
+        "shell::QuickAccess",
+    );
 
     // SAFETY: Inicialización COM estándar para el hilo actual; liberada por `ComGuard`.
     let initialized = unsafe {
@@ -408,8 +528,7 @@ pub fn query_windows_quick_access_pins() -> Result<Vec<PathBuf>, String> {
     let enumerator: IEnumShellItems = unsafe { quick_access.BindToHandler(None, &BHID_EnumItems) }
         .map_err(|err| format!("No se pudo enumerar Acceso rápido de Windows: {err}"))?;
 
-    let mut seen = HashSet::new();
-    let mut paths = Vec::new();
+    let mut candidates = Vec::new();
     let mut batch: [Option<IShellItem>; 16] = Default::default();
 
     loop {
@@ -443,18 +562,15 @@ pub fn query_windows_quick_access_pins() -> Result<Vec<PathBuf>, String> {
             if trimmed.is_empty() {
                 continue;
             }
-            let path = normalize_shell_path(Path::new(trimmed));
-            if !path.is_dir() {
-                continue;
-            }
-            let key = path.to_string_lossy().to_lowercase();
-            if seen.insert(key) {
-                paths.push(path);
-            }
+            candidates.push(PathBuf::from(trimmed));
         }
     }
 
-    Ok(paths)
+    Ok(filter_windows_quick_access_pins_with(
+        candidates,
+        crate::fs_ops::is_path_on_sleeping_or_remote_drive,
+        |path| path.is_dir(),
+    ))
 }
 
 #[cfg(not(windows))]
@@ -1390,5 +1506,38 @@ mod tests {
                 PathBuf::from(r"D:\Work\ClientB"),
             ]
         );
+    }
+
+    #[test]
+    fn recent_and_pinned_paths_on_sleeping_drive_do_not_trigger_disk_io() {
+        let mut verified = Vec::new();
+        let filtered = filter_windows_quick_access_pins_with(
+            vec![
+                PathBuf::from(r"F:\odrive"),
+                PathBuf::from(r"F:\odrive\"),
+                PathBuf::from(r"\\?\F:\odrive"),
+                PathBuf::from(r"C:\existing"),
+            ],
+            |path| crate::network::drive_letter(path) == Some('F'),
+            |path| {
+                verified.push(path.to_path_buf());
+                crate::util::same_path(path, Path::new(r"C:\existing"))
+            },
+        );
+
+        assert_eq!(
+            filtered,
+            vec![
+                PathBuf::from(r"F:\odrive"),
+                PathBuf::from(r"C:\existing"),
+            ]
+        );
+        assert!(
+            verified
+                .iter()
+                .all(|path| crate::network::drive_letter(path) != Some('F')),
+            "no debe verificarse el disco de una ruta dormida: {verified:?}"
+        );
+        assert_eq!(verified.len(), 1);
     }
 }

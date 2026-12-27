@@ -107,7 +107,7 @@ pub fn same_volume(left: &Path, right: &Path) -> bool {
 
 /// Carpeta personal del usuario, con `USERPROFILE` como respaldo.
 pub fn user_home() -> Option<PathBuf> {
-    dirs::home_dir()
+    crate::shell::known_home_dir()
         .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
         .filter(|path| !path.as_os_str().is_empty())
 }

@@ -375,4 +375,26 @@ mod tests {
                 .all(|e| !network::is_network_path(&e.path, &remote_drives))
         );
     }
+
+    #[test]
+    fn recent_and_pinned_paths_on_sleeping_drive_do_not_trigger_disk_io() {
+        let file = temp_recent_file("sleeping_drive");
+        let parent = file.parent().expect("carpeta temporal");
+        fs::create_dir_all(parent).expect("crear carpeta temporal");
+        let now = 5_000_000u64;
+        let entries = vec![RecentEntry {
+            path: PathBuf::from(r"F:\odrive\doc.txt"),
+            last_used: now - 10,
+            is_dir: false,
+        }];
+        let json = serde_json::to_string(&entries).expect("serializar recientes");
+        fs::write(&file, json).expect("escribir recientes");
+
+        let loaded = RecentHistory::load_from_path(&file, RecentRetention::Month, now);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.entries()[0].path, PathBuf::from(r"F:\odrive\doc.txt"));
+        assert!(!loaded.entries()[0].is_dir);
+
+        fs::remove_dir_all(parent).ok();
+    }
 }
