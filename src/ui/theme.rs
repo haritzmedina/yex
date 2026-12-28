@@ -87,6 +87,29 @@ pub(crate) fn text_edit_bg(dark_mode: bool) -> Color32 {
     }
 }
 
+/// Color de fondo del carril de la barra de almacenamiento en la barra lateral.
+pub(crate) fn drive_bar_track_fill(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(46, 52, 63)
+    } else {
+        Color32::from_rgb(212, 219, 230)
+    }
+}
+
+/// Color de relleno de la barra de almacenamiento (acento normal o rojo crítico >= 90%).
+pub(crate) fn drive_bar_fill(dark_mode: bool, critical: bool) -> Color32 {
+    let palette = if dark_mode {
+        &DARK_PALETTE
+    } else {
+        &LIGHT_PALETTE
+    };
+    if critical {
+        palette.drive_bar_critical
+    } else {
+        palette.hyperlink
+    }
+}
+
 struct ThemePalette {
     dark_mode: bool,
     window_stroke: Color32,
@@ -98,6 +121,7 @@ struct ThemePalette {
     selection_bg: Color32,
     selection_stroke: Color32,
     hyperlink: Color32,
+    drive_bar_critical: Color32,
     error_fg: Color32,
     warn_fg: Color32,
     inactive_weak_bg: Color32,
@@ -138,6 +162,7 @@ const DARK_PALETTE: ThemePalette = ThemePalette {
     selection_bg: Color32::from_rgb(38, 75, 118),
     selection_stroke: Color32::from_rgb(238, 245, 255),
     hyperlink: Color32::from_rgb(110, 168, 255),
+    drive_bar_critical: Color32::from_rgb(239, 68, 68),
     error_fg: Color32::from_rgb(248, 113, 113),
     warn_fg: Color32::from_rgb(251, 191, 36),
     inactive_weak_bg: Color32::from_rgb(43, 48, 57),
@@ -178,6 +203,7 @@ const LIGHT_PALETTE: ThemePalette = ThemePalette {
     selection_bg: Color32::from_rgb(214, 230, 250),
     selection_stroke: Color32::from_rgb(34, 53, 77),
     hyperlink: Color32::from_rgb(29, 78, 216),
+    drive_bar_critical: Color32::from_rgb(218, 38, 38),
     error_fg: Color32::from_rgb(198, 40, 40),
     warn_fg: Color32::from_rgb(161, 98, 7),
     inactive_weak_bg: Color32::from_rgb(242, 245, 249),
@@ -309,5 +335,18 @@ mod tests {
         assert!(!light_style.visuals.dark_mode);
         assert_eq!(light_style.visuals.panel_fill, surface_base(false));
         assert_eq!(light_style.visuals.window_fill, surface_raised(false));
+    }
+
+    #[test]
+    fn drive_bar_fill_uses_distinct_red_for_critical_in_dark_and_light_modes() {
+        for dark_mode in [true, false] {
+            let normal = drive_bar_fill(dark_mode, false);
+            let critical = drive_bar_fill(dark_mode, true);
+            assert_ne!(normal, critical);
+            assert!(
+                critical.r() > critical.g() && critical.r() > critical.b(),
+                "critical fill should be red in dark_mode={dark_mode}: {critical:?}"
+            );
+        }
     }
 }

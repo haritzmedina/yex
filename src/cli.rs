@@ -276,9 +276,21 @@ fn set_path(path: &mut Option<PathBuf>, value: OsString, command: &str) -> Resul
     Ok(())
 }
 
+/// Normaliza raíces de unidad truncadas por el escapado Win32 de `"%1"` / `"%V"`
+/// (p. ej. `"C:\"` recibido como `C:"` → `C:` → `C:\`).
+fn normalize_drive_root_arg(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    if matches!(trimmed.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic()) {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn resolve_cli_path(value: &OsStr) -> PathBuf {
     let text = value.to_string_lossy();
-    let normalized = network::normalize_path_input(&text);
+    let cleaned = normalize_drive_root_arg(&text);
+    let normalized = network::normalize_path_input(&cleaned);
     let path = PathBuf::from(&normalized);
     if path.is_absolute() || network::is_unc_path(&path) {
         path
@@ -299,15 +311,15 @@ fn gui_target_from_arg(argument: &str) -> Option<(Option<PathBuf>, Option<PathBu
         && prefix.trim().eq_ignore_ascii_case("/select")
     {
         select = true;
-        rest.trim().trim_matches('"')
+        normalize_drive_root_arg(rest)
     } else {
-        raw.trim_matches('"')
+        normalize_drive_root_arg(raw)
     };
     if target.is_empty() {
         return None;
     }
 
-    let normalized = network::normalize_path_input(target);
+    let normalized = network::normalize_path_input(&target);
     if normalized.is_empty() {
         return None;
     }
@@ -736,6 +748,29 @@ mod tests {
         };
         assert!(initial_path.is_some());
         assert!(initial_select.is_some());
+    }
+
+    #[test]
+    fn normalizes_explorer_quoted_drive_roots_and_folders_with_spaces() {
+        assert_eq!(normalize_drive_root_arg(r#"C:""#), r"C:\");
+        assert_eq!(normalize_drive_root_arg("C:"), r"C:\");
+        assert_eq!(normalize_drive_root_arg(r"C:\"), r"C:\");
+        assert_eq!(
+            normalize_drive_root_arg(r#""E:\Carpeta con espacios""#),
+            r"E:\Carpeta con espacios"
+        );
+
+        // Simula `"yex.exe" "%1"` cuando Explorer expande `%1` a `C:\` → argv `C:"`.
+        let launch = parse(os_args(&[r#"C:""#])).expect("raíz de unidad desde Explorer");
+        let Launch::Gui {
+            initial_path,
+            initial_select,
+        } = launch
+        else {
+            panic!("se esperaba la GUI");
+        };
+        assert_eq!(initial_path, Some(PathBuf::from(r"C:\")));
+        assert_eq!(initial_select, None);
     }
 
     #[test]

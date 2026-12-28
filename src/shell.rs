@@ -1133,10 +1133,48 @@ pub fn open_uri(uri: &str) -> Result<(), String> {
 }
 
 pub(crate) const DEFAULT_EXPLORER_VERB: &str = "yex_default";
+#[cfg(test)]
+pub(crate) const CONTEXT_MENU_VERB: &str = "OpenInYex";
 const DEFAULT_EXPLORER_ROOTS: [&str; 2] = [
     r"Software\Classes\Directory\shell",
     r"Software\Classes\Drive\shell",
 ];
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContextMenuRegistration {
+    pub(crate) subkey: &'static str,
+    pub(crate) command: String,
+    pub(crate) icon: String,
+}
+
+#[cfg(test)]
+pub(crate) fn build_context_menu_registrations(exe: &Path) -> [ContextMenuRegistration; 3] {
+    let exe_str = normalize_shell_path(exe).to_string_lossy().into_owned();
+    let icon = format!("{exe_str},0");
+    [
+        ContextMenuRegistration {
+            subkey: r"Software\Classes\Directory\shell\OpenInYex",
+            command: format!("\"{exe_str}\" \"%1\""),
+            icon: icon.clone(),
+        },
+        ContextMenuRegistration {
+            subkey: r"Software\Classes\Directory\Background\shell\OpenInYex",
+            command: format!("\"{exe_str}\" \"%V\""),
+            icon: icon.clone(),
+        },
+        ContextMenuRegistration {
+            subkey: r"Software\Classes\Drive\shell\OpenInYex",
+            command: format!("\"{exe_str}\" \"%1\""),
+            icon,
+        },
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn default_explorer_deleted_subkeys() -> [String; 2] {
+    DEFAULT_EXPLORER_ROOTS.map(|root| format!(r"{root}\{DEFAULT_EXPLORER_VERB}"))
+}
 
 #[cfg(windows)]
 struct OwnedHkey(windows_sys::Win32::System::Registry::HKEY);
@@ -1539,5 +1577,51 @@ mod tests {
             "no debe verificarse el disco de una ruta dormida: {verified:?}"
         );
         assert_eq!(verified.len(), 1);
+    }
+
+    #[test]
+    fn context_menu_registrations_cover_folder_background_drive_without_colliding_with_default_explorer()
+    {
+        let exe = Path::new(r"C:\Users\Demo User\AppData\Local\Programs\yex\yex.exe");
+        let entries = build_context_menu_registrations(exe);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].subkey, r"Software\Classes\Directory\shell\OpenInYex");
+        assert_eq!(
+            entries[0].command,
+            r#""C:\Users\Demo User\AppData\Local\Programs\yex\yex.exe" "%1""#
+        );
+        assert_eq!(
+            entries[1].subkey,
+            r"Software\Classes\Directory\Background\shell\OpenInYex"
+        );
+        assert_eq!(
+            entries[1].command,
+            r#""C:\Users\Demo User\AppData\Local\Programs\yex\yex.exe" "%V""#
+        );
+        assert_eq!(entries[2].subkey, r"Software\Classes\Drive\shell\OpenInYex");
+        assert_eq!(
+            entries[2].command,
+            r#""C:\Users\Demo User\AppData\Local\Programs\yex\yex.exe" "%1""#
+        );
+        for entry in &entries {
+            assert_eq!(
+                entry.icon,
+                r"C:\Users\Demo User\AppData\Local\Programs\yex\yex.exe,0"
+            );
+            assert!(entry.subkey.ends_with(CONTEXT_MENU_VERB));
+        }
+
+        // El toggle de explorador predeterminado solo toca `yex_default` y nunca borra `OpenInYex`.
+        let deleted_on_disable = default_explorer_deleted_subkeys();
+        assert_ne!(CONTEXT_MENU_VERB, DEFAULT_EXPLORER_VERB);
+        for entry in &entries {
+            assert!(
+                !deleted_on_disable
+                    .iter()
+                    .any(|deleted| deleted.eq_ignore_ascii_case(entry.subkey)),
+                "desactivar explorador predeterminado no debe borrar {}",
+                entry.subkey
+            );
+        }
     }
 }

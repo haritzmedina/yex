@@ -12,7 +12,9 @@ use crate::native_dnd::{self, DropTargetKind, ResolvedDropEffect};
 use crate::network;
 use crate::state::tab::{ContextAction, TabLocation};
 use crate::ui::icons::{LinkIcon, paint_link_icon};
-use crate::ui::theme::{secondary_text_color, surface_base};
+use crate::ui::theme::{
+    drive_bar_fill, drive_bar_track_fill, secondary_text_color, surface_base,
+};
 use crate::ui::views::{
     FolderMenuOptions, folder_context_menu, paint_drop_target, pinned_key, register_drop_zone,
 };
@@ -128,11 +130,37 @@ fn sidebar_row(ui: &mut egui::Ui, icon: LinkIcon, label: &str, selected: bool) -
     response
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DriveBarState {
+    Hidden,
+    Normal(f32),
+    Critical(f32),
+}
+
+/// Calcula el estado visual de la barra de almacenamiento de una unidad.
+///
+/// Usa aritmética entera exacta (`used * 10 >= total * 9`) para el umbral
+/// crítico (>= 90 % ocupado / <= 10 % libre) evitando errores de redondeo
+/// en coma flotante y divisiones por cero cuando `total_bytes == 0`.
+pub(crate) fn drive_bar_state(total_bytes: u64, available_bytes: u64) -> DriveBarState {
+    if total_bytes == 0 {
+        return DriveBarState::Hidden;
+    }
+    let used = total_bytes.saturating_sub(available_bytes);
+    let critical = u128::from(used) * 10 >= u128::from(total_bytes) * 9;
+    let fraction = (used as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32;
+    if critical {
+        DriveBarState::Critical(fraction)
+    } else {
+        DriveBarState::Normal(fraction)
+    }
+}
+
 fn sidebar_drive_row(
     ui: &mut egui::Ui,
     label: &str,
     usage: Option<&str>,
-    used_fraction: Option<f32>,
+    bar_state: DriveBarState,
     selected: bool,
     remote: bool,
 ) -> egui::Response {
@@ -194,7 +222,11 @@ fn sidebar_drive_row(
                 if selected { color } else { sub_text },
             );
 
-            if let Some(fraction) = used_fraction {
+            if let Some((fraction, critical)) = match bar_state {
+                DriveBarState::Hidden => None,
+                DriveBarState::Normal(fraction) => Some((fraction, false)),
+                DriveBarState::Critical(fraction) => Some((fraction, true)),
+            } {
                 let track = egui::Rect::from_min_size(
                     egui::Pos2::new(rect.left() + 34.0, rect.bottom() - 5.0),
                     Vec2::new((rect.width() - 44.0).max(20.0), 3.0),
@@ -202,17 +234,13 @@ fn sidebar_drive_row(
                 painter.rect_filled(
                     track,
                     egui::CornerRadius::same(2),
-                    if dark_mode {
-                        egui::Color32::from_rgb(46, 52, 63)
-                    } else {
-                        egui::Color32::from_rgb(212, 219, 230)
-                    },
+                    drive_bar_track_fill(dark_mode),
                 );
                 let used = track.width() * fraction.clamp(0.0, 1.0);
                 painter.rect_filled(
                     egui::Rect::from_min_size(track.min, Vec2::new(used, track.height())),
                     egui::CornerRadius::same(2),
-                    ui.visuals().hyperlink_color,
+                    drive_bar_fill(dark_mode, critical),
                 );
             }
         }
@@ -538,7 +566,7 @@ impl YexApp {
                                     ui,
                                     &label,
                                     usage.as_deref(),
-                                    drive.used_fraction(),
+                                    drive_bar_state(drive.total_space, drive.available_space),
                                     current_dir.is_some_and(|dir| same_path(&drive.path, dir)),
                                     drive.remote,
                                 );
@@ -697,5 +725,42 @@ mod tests {
         assert_eq!(favorites[0].path, PathBuf::from(r"F:\odrive"));
         assert_eq!(favorites[0].label, "odrive");
         assert_eq!(favorites[1].path, PathBuf::from(r"C:\Proyectos\yex"));
+    }
+
+    #[test]
+    fn drive_bar_state_switches_to_critical_at_ninety_percent_and_handles_zero_total() {
+        assert_eq!(drive_bar_state(0, 0), DriveBarState::Hidden);
+        assert_eq!(drive_bar_state(0, 100), DriveBarState::Hidden);
+
+        match drive_bar_state(1_000, 1_000) {
+            DriveBarState::Normal(fraction) => assert!((fraction - 0.0).abs() < 1e-6),
+            other => panic!("0% debe ser Normal, obtenido {other:?}"),
+        }
+
+        match drive_bar_state(1_000, 101) {
+            DriveBarState::Normal(fraction) => assert!((fraction - 0.899).abs() < 1e-4),
+            other => panic!("89.9% debe ser Normal, obtenido {other:?}"),
+        }
+
+        match drive_bar_state(1_000, 100) {
+            DriveBarState::Critical(fraction) => assert!((fraction - 0.9).abs() < 1e-6),
+            other => panic!("90.0% debe ser Critical, obtenido {other:?}"),
+        }
+
+        match drive_bar_state(1_000, 50) {
+            DriveBarState::Critical(fraction) => assert!((fraction - 0.95).abs() < 1e-6),
+            other => panic!("95.0% debe ser Critical, obtenido {other:?}"),
+        }
+
+        match drive_bar_state(1_000, 0) {
+            DriveBarState::Critical(fraction) => assert!((fraction - 1.0).abs() < 1e-6),
+            other => panic!("100.0% debe ser Critical, obtenido {other:?}"),
+        }
+
+        // Defensivo si available > total.
+        match drive_bar_state(1_000, 1_500) {
+            DriveBarState::Normal(fraction) => assert!((fraction - 0.0).abs() < 1e-6),
+            other => panic!("available > total debe ser Normal(0.0), obtenido {other:?}"),
+        }
     }
 }

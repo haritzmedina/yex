@@ -265,8 +265,8 @@ impl IExplorerCommand_Impl for OpenWithYexCommand_Impl {
 
         let mut cmd = Command::new(&exe_path);
         cmd.creation_flags(CREATE_NO_WINDOW);
-        if let Some(path) = target_dir {
-            cmd.arg(path);
+        for arg in build_launch_args(target_dir.as_deref()) {
+            cmd.arg(arg);
         }
 
         cmd.spawn().map_err(|_| Error::from_thread())?;
@@ -349,6 +349,23 @@ fn resolve_yex_exe_from_dll_path(dll_path: &Path) -> Option<PathBuf> {
 
 fn format_icon_location(exe_path: &Path) -> String {
     format!("{},0", exe_path.display())
+}
+
+fn build_launch_args(target_dir: Option<&Path>) -> Vec<OsString> {
+    let Some(path) = target_dir else {
+        return Vec::new();
+    };
+    let text = path.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let normalized = if matches!(trimmed.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic()) {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_owned()
+    };
+    vec![OsString::from(normalized)]
 }
 
 #[cfg(test)]
@@ -492,5 +509,27 @@ mod tests {
 
         drop(factory);
         assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn build_launch_args_handles_folders_with_spaces_drives_and_empty_targets() {
+        assert!(build_launch_args(None).is_empty());
+        assert!(build_launch_args(Some(Path::new("   "))).is_empty());
+        assert_eq!(
+            build_launch_args(Some(Path::new(r"C:\Users\Demo\Proyecto con espacios"))),
+            vec![OsString::from(r"C:\Users\Demo\Proyecto con espacios")]
+        );
+        assert_eq!(
+            build_launch_args(Some(Path::new(r"E:\"))),
+            vec![OsString::from(r"E:\")]
+        );
+        assert_eq!(
+            build_launch_args(Some(Path::new("F:"))),
+            vec![OsString::from(r"F:\")]
+        );
+        assert_eq!(
+            build_launch_args(Some(Path::new(r"\\nas\share\carpeta con espacios"))),
+            vec![OsString::from(r"\\nas\share\carpeta con espacios")]
+        );
     }
 }

@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 
 $ErrorActionPreference = 'Stop'
@@ -80,6 +80,9 @@ $Classes = 'HKCU:\Software\Classes'
 foreach ($key in @(
     "$Classes\Directory\shell\OpenInYex",
     "$Classes\Directory\Background\shell\OpenInYex",
+    "$Classes\Drive\shell\OpenInYex",
+    "$Classes\Directory\shell\yex_default",
+    "$Classes\Drive\shell\yex_default",
     "$Classes\Directory\shell\OpenInHexplorer",
     "$Classes\Directory\Background\shell\OpenInHexplorer"
 )) {
@@ -87,6 +90,28 @@ foreach ($key in @(
         Remove-Item -LiteralPath $key -Recurse -Force
         Write-Host "Eliminada la entrada del menú contextual: $key"
     }
+}
+
+foreach ($rootKey in @(
+    "$Classes\Directory\shell",
+    "$Classes\Drive\shell"
+)) {
+    if (Test-Path -LiteralPath $rootKey) {
+        $currentDefault = (Get-ItemProperty -LiteralPath $rootKey -ErrorAction SilentlyContinue).'(default)'
+        if ($currentDefault -ieq 'yex_default') {
+            Remove-ItemProperty -LiteralPath $rootKey -Name '(default)' -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+try {
+    $sparsePkg = Get-AppxPackage -Name 'hmsoft.yex.LocalShell' -ErrorAction SilentlyContinue
+    if ($sparsePkg) {
+        $sparsePkg | Remove-AppxPackage -ErrorAction Stop
+        Write-Host 'Eliminado paquete Sparse del menú contextual moderno de Windows 11 (hmsoft.yex.LocalShell).'
+    }
+} catch {
+    Write-Warning "No se pudo eliminar el paquete Sparse hmsoft.yex.LocalShell: $_"
 }
 
 Remove-FromUserPath -Directory $InstallDir

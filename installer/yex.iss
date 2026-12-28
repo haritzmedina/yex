@@ -64,6 +64,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\yex_shell_ext.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\packaging\msix\SparseAppxManifest.xml"; DestDir: "{app}"; DestName: "AppxManifest.xml"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\packaging\msix\Assets\*"; DestDir: "{app}\Assets"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Icons]
 Name: "{userprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Comment: "{cm:AppComment}"
@@ -76,6 +79,9 @@ Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInYex\command"; ValueT
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInYex"; ValueType: string; ValueName: ""; ValueData: "{cm:OpenWithYex}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInYex"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInYex\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%V"""
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\OpenInYex"; ValueType: string; ValueName: ""; ValueData: "{cm:OpenWithYex}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\OpenInYex"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\OpenInYex\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,yex}"; Flags: nowait postinstall skipifsilent
@@ -230,6 +236,41 @@ begin
   end;
 end;
 
+procedure TryRegisterWin11SparseShellExt;
+var
+  DevModeValue: Cardinal;
+  ResultCode: Integer;
+  AppDir, ManifestPath, Script: String;
+begin
+  AppDir := ExpandConstant('{app}');
+  ManifestPath := AppDir + '\AppxManifest.xml';
+  if (not FileExists(AppDir + '\yex_shell_ext.dll')) or (not FileExists(ManifestPath)) then
+    Exit;
+  if not RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock', 'AllowDevelopmentWithoutDevLicense', DevModeValue) then
+    Exit;
+  if DevModeValue <> 1 then
+    Exit;
+  Script :=
+    '-NoProfile -ExecutionPolicy Bypass -Command "' +
+    'if (-not (Get-AppxPackage -Name ''hmsoft.yex'' -ErrorAction SilentlyContinue)) { ' +
+    'Get-AppxPackage -Name ''hmsoft.yex.LocalShell'' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue; ' +
+    'Add-AppxPackage -Register ''' + ManifestPath + ''' -ExternalLocation ''' + AppDir + ''' -ErrorAction SilentlyContinue ' +
+    '}"';
+  Exec('powershell.exe', Script, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure UnregisterWin11SparseShellExt;
+var
+  ResultCode: Integer;
+  Script: String;
+begin
+  Script :=
+    '-NoProfile -ExecutionPolicy Bypass -Command "' +
+    'Get-AppxPackage -Name ''hmsoft.yex.LocalShell'' -ErrorAction SilentlyContinue | ' +
+    'Remove-AppxPackage -ErrorAction SilentlyContinue"';
+  Exec('powershell.exe', Script, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ShortcutPath: String;
@@ -238,6 +279,7 @@ begin
   begin
     AddToUserPath;
     RemoveLegacyEntries;
+    TryRegisterWin11SparseShellExt;
     ShortcutPath := ExpandConstant('{userprograms}\yex.lnk');
     if FileExists(ShortcutPath) then
       SetShortcutHotkey(ShortcutPath);
@@ -248,6 +290,7 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
   begin
+    UnregisterWin11SparseShellExt;
     RemoveFromUserPath;
     RemoveLegacyEntries;
     RemoveDefaultExplorerEntries;

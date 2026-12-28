@@ -3291,11 +3291,15 @@ impl YexApp {
         let mut close = false;
         let mut apply = false;
 
+        let content_rect = self.ctx.content_rect();
+        let (modal_width, preview_max_height, preview_col_width) =
+            bulk_rename_modal_layout(content_rect.size());
+
         let modal = egui::Modal::new(egui::Id::unique("yex_bulk_rename_modal"))
             .backdrop_color(Color32::from_black_alpha(120))
             .show(&self.ctx, |ui| {
                 let mut modal_focus = ModalFocus::default();
-                ui.set_width(560.0);
+                ui.set_width(modal_width);
 
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(s.bulk_rename_title).size(16.0).strong());
@@ -3482,7 +3486,7 @@ impl YexApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
-                                Vec2::new(240.0, 18.0),
+                                Vec2::new(preview_col_width, 18.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.label(
@@ -3505,13 +3509,13 @@ impl YexApp {
 
                         egui::ScrollArea::vertical()
                             .id_salt("yex_bulk_rename_preview")
-                            .max_height(210.0)
-                            .auto_shrink([false, false])
+                            .max_height(preview_max_height)
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 for row in &state.preview {
                                     ui.horizontal(|ui| {
                                         ui.allocate_ui_with_layout(
-                                            Vec2::new(240.0, 20.0),
+                                            Vec2::new(preview_col_width, 20.0),
                                             Layout::left_to_right(Align::Center),
                                             |ui| {
                                                 ui.add(
@@ -4098,6 +4102,16 @@ fn paint_palette_icon(
 }
 
 
+/// Calcula ancho del modal, altura máxima de la lista de vista previa y ancho de
+/// la columna de nombre original adaptados al viewport actual (evita que en
+/// ventanas compactas o DPI 150 % se recorten el título o los botones inferiores).
+pub(crate) fn bulk_rename_modal_layout(viewport: Vec2) -> (f32, f32, f32) {
+    let modal_width = (viewport.x - 32.0).clamp(320.0, 560.0);
+    let preview_max_height = (viewport.y - 260.0).clamp(84.0, 210.0);
+    let preview_col_width = ((modal_width - 80.0) * 0.48).clamp(120.0, 240.0);
+    (modal_width, preview_max_height, preview_col_width)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4179,5 +4193,29 @@ mod tests {
             Some("2 fijados importados")
         );
         assert!(settings_footer_notice(None).is_none());
+    }
+
+    #[test]
+    fn bulk_rename_modal_layout_fits_compact_hidpi_and_desktop_viewports() {
+        // Ventana 1080×650 px físicos al 150 % DPI => 720×433.3 pt lógicos.
+        let (width, preview_h, col_w) = bulk_rename_modal_layout(Vec2::new(720.0, 433.3));
+        assert_eq!(width, 560.0);
+        assert!(
+            (84.0..=175.0).contains(&preview_h),
+            "preview_h debe acotarse al viewport compacto: {preview_h}"
+        );
+        assert!((120.0..=240.0).contains(&col_w));
+
+        // Ventana muy estrecha (480×360 pt lógicos).
+        let (narrow_w, narrow_h, narrow_col) = bulk_rename_modal_layout(Vec2::new(480.0, 360.0));
+        assert_eq!(narrow_w, 448.0);
+        assert_eq!(narrow_h, 100.0);
+        assert!((120.0..240.0).contains(&narrow_col));
+
+        // Escritorio amplio (1280×800 pt lógicos).
+        let (wide_w, wide_h, wide_col) = bulk_rename_modal_layout(Vec2::new(1280.0, 800.0));
+        assert_eq!(wide_w, 560.0);
+        assert_eq!(wide_h, 210.0);
+        assert!(wide_col <= 240.0);
     }
 }

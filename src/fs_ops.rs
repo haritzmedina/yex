@@ -108,14 +108,6 @@ impl DriveInfo {
             format!("{} ({mount})", self.label)
         }
     }
-
-    pub fn used_space(&self) -> u64 {
-        self.total_space.saturating_sub(self.available_space)
-    }
-
-    pub fn used_fraction(&self) -> Option<f32> {
-        (self.total_space > 0).then(|| self.used_space() as f32 / self.total_space as f32)
-    }
 }
 
 /// Espacio total y disponible de una unidad.
