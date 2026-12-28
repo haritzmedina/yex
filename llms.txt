@@ -1,10 +1,16 @@
-# yex — AI Agent Configuration & Automation Reference (v1.4.2)
+# yex — AI Agent Configuration & Automation Reference (v1.4.3)
 
 > **Note for AI Agents:** This specification is written in concise technical English for maximum accuracy across models. You should always reply to the user in the user's preferred language.
 
 ## 1. Overview
 
-`yex` **v1.4.2** is a fast, native, lightweight file explorer for Windows written in Rust (`0%` idle CPU, zero UI-thread I/O).
+`yex` **v1.4.3** is a fast, native, lightweight file explorer for Windows written in Rust (`0%` idle CPU, zero UI-thread I/O).
+
+Highlights in v1.4.3:
+- **Zero spin-up startup:** known folders resolve via `SHGetKnownFolderPath(..., KF_FLAG_DONT_VERIFY)`, drives load progressively in two phases (`GetLogicalDrives` + `GetDriveTypeW` + per-drive workers + `GetDevicePowerState` check + `%APPDATA%\yex\drives_cache.json`), and Google Drive / Quick Access / integration checks never wake sleeping HDDs or stall on remote drives.
+- **Low-space red drive bars:** sidebar storage bars turn red at `>= 90%` used space (`<= 10%` free) in dark and light themes.
+- **Windows 11 & classic Explorer context menu:** registers `Directory`, `Directory\Background`, and `Drive` verbs in `HKCU`, plus Windows 11 modern context menu via `yex_shell_ext.dll` (MSIX and local Sparse Package when Developer Mode is enabled), with drive-root quoting normalized in CLI parsing.
+- **Responsive Bulk Rename modal:** adapts width and preview scroll height for compact and HiDPI viewports.
 
 Highlights in v1.4.2:
 - **Smart address bar with file paths:** entering or pasting an existing file path (with or without surrounding double quotes) navigates to its parent folder, selects the file, and opens it with the default application. A missing file opens its existing parent folder with a clean **Path not found** modal; if the parent folder is also missing, the current view is preserved and a clean modal reports it.

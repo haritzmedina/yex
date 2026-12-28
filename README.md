@@ -20,6 +20,13 @@
 
 </div>
 
+## What's new in v1.4.3
+
+- **Instant startup with sleeping HDDs & offline network drives:** known folders use `SHGetKnownFolderPath(..., KF_FLAG_DONT_VERIFY)`, drive enumeration is progressive (`GetLogicalDrives` + `GetDriveTypeW` + atomic `%APPDATA%\yex\drives_cache.json`) with per-drive threads and `GetDevicePowerState` spin-down detection, and Google Drive / Quick Access pin checks skip sleeping or remote drives.
+- **Low-space red drive bars:** sidebar drive usage bars automatically turn Explorer-style red when used space is `>= 90%` (`<= 10%` free) in both dark and light themes.
+- **Windows 11 & classic Explorer context menu («Open with yex»):** registers folders, folder background, and drives in `HKCU`, installs `yex_shell_ext.dll` with a Windows 11 Sparse Package manifest when Developer Mode is enabled, and fixes drive-root quoting (`"C:\"`).
+- **Responsive Bulk Rename modal:** adapts width and preview scroll height cleanly on compact and high-DPI windows.
+
 ## What's new in v1.4.2
 
 - **Smart address bar for file paths:** paste or type an existing file path (with or without surrounding quotes) to open its parent folder and select the file; missing files open their existing parent folder with a clean **Path not found** modal, and missing paths show a clean notice without disturbing the current view.
