@@ -62,9 +62,6 @@
             <desktop5:ItemType Type="Directory\Background">
               <desktop5:Verb Id="OpenWithYexBackground" Clsid="9F4E2B61-7C3A-4D85-A1B2-6E8F0C4D9A31" />
             </desktop5:ItemType>
-            <desktop5:ItemType Type="Drive">
-              <desktop5:Verb Id="OpenWithYexDrive" Clsid="9F4E2B61-7C3A-4D85-A1B2-6E8F0C4D9A31" />
-            </desktop5:ItemType>
           </desktop4:FileExplorerContextMenus>
         </desktop4:Extension>
 

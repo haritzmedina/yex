@@ -532,4 +532,51 @@ mod tests {
             vec![OsString::from(r"\\nas\share\carpeta con espacios")]
         );
     }
+
+    #[test]
+    fn msix_and_sparse_manifests_use_valid_desktop5_item_types_and_clsid() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("packaging")
+            .join("msix");
+        let expected_clsid = format!("{:?}", CLSID_OPEN_WITH_YEX).to_uppercase();
+
+        for file in ["AppxManifest.xml", "SparseAppxManifest.xml"] {
+            let content = std::fs::read_to_string(manifest_dir.join(file))
+                .expect("leer manifiesto Appx");
+            assert!(
+                content.contains(&expected_clsid),
+                "{file} debe referenciar el CLSID {expected_clsid}"
+            );
+
+            let mut found_types = Vec::new();
+            let mut rest = content.as_str();
+            while let Some(pos) = rest.find("<desktop5:ItemType") {
+                rest = &rest[pos..];
+                let tag_end = rest.find('>').expect("cierre de etiqueta ItemType");
+                let tag = &rest[..tag_end];
+                let type_start = tag.find("Type=\"").expect("atributo Type") + 6;
+                let type_end = tag[type_start..].find('"').expect("fin de Type");
+                let item_type = &tag[type_start..type_start + type_end];
+                let valid = item_type == "*"
+                    || item_type == "Directory"
+                    || item_type == r"Directory\Background"
+                    || (item_type.starts_with('.')
+                        && item_type.len() > 1
+                        && !item_type.contains('\\'));
+                assert!(
+                    valid,
+                    "{file}: Type=\"{item_type}\" viola el esquema XSD desktop5:ItemType"
+                );
+                found_types.push(item_type.to_owned());
+                rest = &rest[tag_end + 1..];
+            }
+            assert!(found_types.contains(&"Directory".to_owned()), "{file}");
+            assert!(
+                found_types.contains(&r"Directory\Background".to_owned()),
+                "{file}"
+            );
+        }
+    }
 }
